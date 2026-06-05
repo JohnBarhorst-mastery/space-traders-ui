@@ -3,7 +3,7 @@
 import { useState } from "react";
 import SystemMap from "./SystemMap";
 import type { components } from "@/lib/api/types";
-import type { ShipsByWaypoint, ContractsByWaypoint } from "./SystemView";
+import type { ShipsByWaypoint, ContractsByWaypoint } from "./types";
 
 type Waypoint = components["schemas"]["Waypoint"];
 
