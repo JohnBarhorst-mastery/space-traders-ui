@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { getMyShip, getSystemWaypoints } from "@/lib/dal";
 import NavControls from "./NavControls";
 import ETABanner from "./ETABanner";
@@ -40,13 +41,30 @@ function SectionLabel({ children }: { children: React.ReactNode }) {
   );
 }
 
-function DetailRow({ label, value }: { label: string; value: string }) {
+function DetailRow({
+  label,
+  value,
+  href,
+}: {
+  label: string;
+  value: string;
+  href?: string;
+}) {
   return (
     <div className="flex items-baseline gap-2">
       <span className="font-mono text-xs text-green-400/60 w-28 shrink-0">
         {label}
       </span>
-      <span className="font-mono text-sm text-zinc-300 break-all">{value}</span>
+      {href ? (
+        <Link
+          href={href}
+          className="font-mono text-sm text-green-400 hover:text-green-300 underline underline-offset-2 break-all transition-colors"
+        >
+          {value}
+        </Link>
+      ) : (
+        <span className="font-mono text-sm text-zinc-300 break-all">{value}</span>
+      )}
     </div>
   );
 }
@@ -265,13 +283,13 @@ export default async function ShipDetail({
 }: {
   shipSymbol: string;
 }) {
-  // Fetch ship first, then waypoints using the ship's system symbol.
-  // getSystemWaypoints is cached by system symbol so subsequent calls are free.
+  // Fetch ship first; only fetch waypoints when IN_ORBIT (navigation dropdown
+  // is shown). DOCKED and IN_TRANSIT ships don't need the waypoint list.
   const ship = await getMyShip(shipSymbol);
-  const { data: waypoints } = await getSystemWaypoints(
-    ship.nav.systemSymbol,
-    { limit: 20 }
-  );
+  const waypoints =
+    ship.nav.status === "IN_ORBIT"
+      ? (await getSystemWaypoints(ship.nav.systemSymbol)).data
+      : [];
 
   const shortName = ship.symbol.split("-").slice(1).join("-");
   const isTransit = ship.nav.status === "IN_TRANSIT";
@@ -305,7 +323,11 @@ export default async function ShipDetail({
         <div className="border-t border-zinc-800" />
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2">
-          <DetailRow label="System" value={ship.nav.systemSymbol} />
+          <DetailRow
+            label="System"
+            value={ship.nav.systemSymbol}
+            href={`/systems/${ship.nav.systemSymbol}`}
+          />
           <DetailRow label="Waypoint" value={ship.nav.waypointSymbol} />
           <DetailRow label="Frame" value={ship.frame.symbol} />
           <DetailRow label="Flight Mode" value={ship.nav.flightMode} />

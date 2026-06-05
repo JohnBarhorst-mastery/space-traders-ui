@@ -1,11 +1,12 @@
 import Link from "next/link";
 
-type Tab = "agent" | "contracts" | "fleet";
+type Tab = "agent" | "contracts" | "fleet" | "systems";
 
 const TABS: { id: Tab; label: string }[] = [
   { id: "agent", label: "Agent" },
   { id: "contracts", label: "Contracts" },
   { id: "fleet", label: "Fleet" },
+  { id: "systems", label: "Systems" },
 ];
 
 export default function TabBar({ activeTab }: { activeTab: Tab }) {

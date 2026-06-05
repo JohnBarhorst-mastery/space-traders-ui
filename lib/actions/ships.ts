@@ -2,6 +2,7 @@
 
 import { updateTag } from "next/cache";
 import { createApiClient } from "@/lib/api/client";
+import { formatApiError } from "@/lib/api/error";
 import type { components } from "@/lib/api/types";
 
 type ShipNavFlightMode = components["schemas"]["ShipNavFlightMode"];
@@ -25,7 +26,7 @@ export async function orbitShip(
     params: { path: { shipSymbol } },
   });
 
-  if (error) return { error: JSON.stringify(error) };
+  if (error) return { error: formatApiError(error) };
 
   updateTag("my-ships");
   return {};
@@ -44,7 +45,7 @@ export async function dockShip(
     params: { path: { shipSymbol } },
   });
 
-  if (error) return { error: JSON.stringify(error) };
+  if (error) return { error: formatApiError(error) };
 
   updateTag("my-ships");
   return {};
@@ -65,7 +66,7 @@ export async function navigateShip(
     body: { waypointSymbol },
   });
 
-  if (error) return { error: JSON.stringify(error) };
+  if (error) return { error: formatApiError(error) };
 
   updateTag("my-ships");
   return {};
@@ -86,7 +87,7 @@ export async function patchShipNav(
     body: { flightMode },
   });
 
-  if (error) return { error: JSON.stringify(error) };
+  if (error) return { error: formatApiError(error) };
 
   updateTag("my-ships");
   return {};
@@ -106,7 +107,7 @@ export async function refuelShip(
     body: {},
   });
 
-  if (error) return { error: JSON.stringify(error) };
+  if (error) return { error: formatApiError(error) };
 
   updateTag("my-ships");
   updateTag("my-agent"); // credits change

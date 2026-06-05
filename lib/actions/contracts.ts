@@ -2,6 +2,7 @@
 
 import { updateTag } from "next/cache";
 import { createApiClient } from "@/lib/api/client";
+import { formatApiError } from "@/lib/api/error";
 import { getMyContracts as queryGetMyContracts } from "@/lib/api/queries/contracts";
 import type { components } from "@/lib/api/types";
 
@@ -28,9 +29,7 @@ export async function acceptContract(
     { params: { path: { contractId } } }
   );
 
-  if (error) {
-    return { error: JSON.stringify(error) };
-  }
+  if (error) return { error: formatApiError(error) };
 
   updateTag("my-contracts");
   updateTag("my-agent"); // credits change on accept (onAccepted payment)
@@ -52,9 +51,7 @@ export async function fulfillContract(
     { params: { path: { contractId } } }
   );
 
-  if (error) {
-    return { error: JSON.stringify(error) };
-  }
+  if (error) return { error: formatApiError(error) };
 
   updateTag("my-contracts");
   updateTag("my-agent"); // credits change on fulfillment (onFulfilled payment)
@@ -77,9 +74,7 @@ export async function negotiateContract(
     { params: { path: { shipSymbol } } }
   );
 
-  if (error) {
-    return { error: JSON.stringify(error) };
-  }
+  if (error) return { error: formatApiError(error) };
 
   updateTag("my-contracts");
   return {};

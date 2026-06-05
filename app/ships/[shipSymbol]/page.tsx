@@ -2,6 +2,7 @@ import { Suspense } from "react";
 import Link from "next/link";
 import ShipDetail from "@/components/ships/ShipDetail";
 import ShipDetailSkeleton from "@/components/ships/ShipDetailSkeleton";
+import PanelErrorBoundary from "@/components/ui/PanelErrorBoundary";
 
 async function ShipDetailContent({
   paramsPromise,
@@ -18,7 +19,7 @@ export default function Page({
 }: PageProps<"/ships/[shipSymbol]">) {
   return (
     <main className="flex-1 flex flex-col">
-      {/* Static back-nav shell — always visible immediately */}
+      {/* Static back-nav shell — always visible, outside the error boundary */}
       <div className="border-b border-zinc-800 px-6 py-3">
         <Link
           href="/?tab=fleet"
@@ -29,9 +30,11 @@ export default function Page({
       </div>
 
       <div className="flex-1 px-6 py-8 max-w-4xl w-full mx-auto">
-        <Suspense fallback={<ShipDetailSkeleton />}>
-          <ShipDetailContent paramsPromise={params} />
-        </Suspense>
+        <PanelErrorBoundary label="Ship">
+          <Suspense fallback={<ShipDetailSkeleton />}>
+            <ShipDetailContent paramsPromise={params} />
+          </Suspense>
+        </PanelErrorBoundary>
       </div>
     </main>
   );

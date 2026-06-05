@@ -48,11 +48,10 @@ OAS spec at project root: `space-traders-oas.json` (OpenAPI 3.0.1, 78 schemas, 6
 ### 6. Ship detail page + navigation controls
 - `app/layout.tsx` — extracted header (Space Traders title + back-link to `/`) from `page.tsx`; shared across all routes
 - `lib/api/queries/ships.ts` — `getMyShip` (cached, `my-ships` tag), `getShipCooldown` (uncached)
-- `lib/api/queries/systems.ts` — `getSystemWaypoints` (cached by `system-{symbol}`, `hours` life)
 - `lib/dal.ts` — added `getMyShip`, `getSystemWaypoints` wrappers
 - `lib/actions/ships.ts` — `orbitShip`, `dockShip`, `navigateShip`, `patchShipNav`, `refuelShip`
   - All return `{ error?: string }` and call `updateTag('my-ships')`; refuel also busts `my-agent`
-- `components/ships/ShipDetail.tsx` — async Server Component; fetches ship then system waypoints; renders:
+- `components/ships/ShipDetail.tsx` — async Server Component; fetches ship then system waypoints (conditionally); renders:
   - Ship header: name, role badge, nav status badge, system/waypoint/frame/flight-mode detail rows
   - `ETABanner` (when IN_TRANSIT)
   - `NavControls`
@@ -70,6 +69,19 @@ OAS spec at project root: `space-traders-oas.json` (OpenAPI 3.0.1, 78 schemas, 6
 - `app/ships/[shipSymbol]/page.tsx` — `◐` Partial Prerender; static back-nav shell; `ShipDetailContent` async Server Component inside `<Suspense>` awaits `params`
 - `app/ships/[shipSymbol]/loading.tsx` — Next.js file convention skeleton (initial page navigation)
 
+### 7. SQLite waypoint cache (persistent DB)
+- Deployed target: VPS/Docker with persistent volume mount for `/data/`
+- Installed: `better-sqlite3`, `drizzle-orm` (prod), `@types/better-sqlite3`, `drizzle-kit` (dev)
+- `lib/db/schema.ts` — Drizzle table definitions:
+  - `waypoints` — symbol (PK), system_symbol (indexed), type (indexed), x, y, data (full JSON blob), cached_at (unix ms)
+  - `market_snapshots` — id (autoincrement PK), waypoint_symbol (indexed), snapshot_at, data (full JSON blob) — stubbed for P2
+  - `app_meta` — key/value pairs for e.g. server reset tracking
+- `lib/db/client.ts` — singleton `BetterSQLite3Database`; file path from `SQLITE_DB_PATH` env var (default `./data/cache.db`); WAL mode; creates tables + indexes via raw SQL on startup (no `drizzle-kit push` needed in container); `globalThis` singleton pattern to survive HMR restarts
+- `lib/db/waypoints.ts` — `getCachedSystemWaypoints(systemSymbol, ttlMs?)` + `setCachedSystemWaypoints(waypoints[])` helpers; TTL default 7 days
+- `lib/api/queries/systems.ts` — rewritten DB-backed; removed `'use cache'`; fetches ALL pages (loop until `meta.total` satisfied, max 20/page); stores full system in SQLite on cache miss; in-memory filter for `type`/`traits` opts; pagination applied in-memory
+- `components/ships/ShipDetail.tsx` — conditional waypoints fetch: only calls `getSystemWaypoints` when `ship.nav.status === 'IN_ORBIT'`; DOCKED and IN_TRANSIT get empty `[]`
+- `/data/` added to `.gitignore`
+
 ## Architecture decisions
 
 **Next.js 16 cacheComponents pattern:**
@@ -79,16 +91,16 @@ With `cacheComponents: true`, `await searchParams` / `await params` are dynamic 
 `app/layout.tsx` now holds the `<header>` (title + v2.3.0 badge; title is a home Link). All routes inherit it. The `min-h-screen bg-zinc-950 flex flex-col` wrapper also lives in layout.
 
 **Cache strategy:**
-| Query | cacheLife | cacheTag | Notes |
-|---|---|---|---|
-| getMyAgent | minutes | my-agent | bust after trades |
-| getMyAgentEvents | seconds | — | near real-time |
-| getMyAccount | hours | my-account | email/ID rarely change |
-| getMyContracts | minutes | my-contracts | bust on accept/fulfill/negotiate |
-| getMyShips | minutes | my-ships | bust after all fleet mutations |
-| getMyShip | minutes | my-ships | same tag; single ship fetch |
-| getSystemWaypoints | hours | system-{symbol} | systems don't change often |
-| getShipCooldown | none | — | uncached; real-time |
+| Query | Strategy | Notes |
+|---|---|---|
+| getMyAgent | `'use cache'` minutes / `my-agent` tag | bust after trades |
+| getMyAgentEvents | `'use cache'` seconds | near real-time |
+| getMyAccount | `'use cache'` hours / `my-account` tag | email/ID rarely change |
+| getMyContracts | `'use cache'` minutes / `my-contracts` tag | bust on accept/fulfill/negotiate |
+| getMyShips | `'use cache'` minutes / `my-ships` tag | bust after all fleet mutations |
+| getMyShip | `'use cache'` minutes / `my-ships` tag | same tag; single ship fetch |
+| getSystemWaypoints | **SQLite** 7-day TTL | persistent across restarts; full system cached |
+| getShipCooldown | uncached | real-time |
 
 **Key patterns:**
 - `router.refresh()` is required after `updateTag` — cache bust alone doesn't push to client
@@ -98,6 +110,7 @@ With `cacheComponents: true`, `await searchParams` / `await params` are dynamic 
 - `useTransition` + data-returning Server Action for "load more" (appends to client state)
 - `params` in dynamic routes is a `Promise<{...}>` — must be awaited inside `<Suspense>`
 - `PageProps<'/ships/[shipSymbol]'>` helper provides strong typed params
+- SQLite `globalThis` singleton survives Next.js HMR cycles without opening duplicate connections
 
 **Cooldown 204 type cast:**
 openapi-fetch unions 200 + 204 response bodies into `{}`. After the `response.status === 204` guard, cast with `data as { data: Cooldown } | undefined`.
@@ -113,11 +126,15 @@ lib/
       contracts.ts          ← getMyContracts
       fleet.ts              ← getMyShips
       ships.ts              ← getMyShip, getShipCooldown
-      systems.ts            ← getSystemWaypoints
+      systems.ts            ← getSystemWaypoints (DB-backed, all pages)
   dal.ts                    ← server-only React.cache wrappers
   actions/
     contracts.ts            ← acceptContract, fulfillContract, loadMoreContracts, negotiateContract
     ships.ts                ← orbitShip, dockShip, navigateShip, patchShipNav, refuelShip
+  db/
+    schema.ts               ← Drizzle table definitions (waypoints, market_snapshots, app_meta)
+    client.ts               ← singleton BetterSQLite3Database; auto-creates tables on startup
+    waypoints.ts            ← getCachedSystemWaypoints, setCachedSystemWaypoints
 
 components/dashboard/
   Dashboard.tsx             ← 'use client'; TabBar + children
@@ -134,7 +151,7 @@ components/dashboard/
   FleetPanelSkeleton.tsx
 
 components/ships/
-  ShipDetail.tsx            ← async Server Component; full ship detail layout
+  ShipDetail.tsx            ← async Server Component; full ship detail layout; conditional waypoints fetch
   NavControls.tsx           ← 'use client'; orbit/dock/navigate/flight-mode/refuel
   ETABanner.tsx             ← 'use client'; live countdown + router.refresh on arrival
   ShipDetailSkeleton.tsx    ← pulse skeleton
@@ -154,13 +171,87 @@ app/
 ◐ /ships/[shipSymbol]       Partial Prerender
 ```
 
+### 8. Rate limit retry + error boundaries
+
+**Rate limit retry + proactive throttle (`lib/api/rate-limit.ts`):**
+- `retryingFetch(input: Request): Promise<Response>` — custom fetch passed to `createClient`
+- **Proactive queue**: global promise-chain (`globalThis._apiRequestChain`) serializes all outgoing API calls at ≤1.5 req/sec (667ms between dispatches). Configurable via `SPACETRADERS_RATE_LIMIT_RPS` env var. Persists on `globalThis` to survive HMR cycles.
+- **Reactive retry**: if a 429 slips through despite the queue, retries up to 3 times inline (holds the queue slot, waits `retryAfter` seconds from the 429 body, min 100ms + 50ms buffer). After 3 failures returns the final 429 response for the caller to surface as an error.
+- **Dev logging**: `console.info` on each dispatch (`[rate-limit] dispatching METHOD /path`), `console.warn` on each 429 retry, `console.info` on retry recovery — all gated on `NODE_ENV === 'development'`
+- Clones the `Request` before each attempt to preserve the body stream for replay
+- Wired into `lib/api/client.ts` via `fetch: retryingFetch` on `createClient` — covers all queries and server actions automatically
+- **Why both**: queue prevents thundering-herd on cold cache (multiple concurrent requests racing); retry handles edge cases (another process sharing the IP, burst spike)
+- **DB caching note**: `getSystemWaypoints` uses SQLite (7-day TTL) and bypasses the queue entirely on cache hits. `getMyShips`/`getMyAgent`/etc. use `'use cache'` (in-memory); the queue only fires when that cache is cold (after dev restart)
+
+**Human-readable error messages (`lib/api/error.ts`):**
+- `formatApiError(error: unknown): string` — extracts `error.error.message` from the SpaceTraders error shape
+- Code 429 overridden to `"Rate limit reached — please try again."` (raw message mentions IP/burst details)
+- Falls back to `"Something went wrong. Please try again."` for unrecognized shapes
+- Replaces all `JSON.stringify(error)` calls in `lib/actions/ships.ts` and `lib/actions/contracts.ts`
+
+**`PanelErrorBoundary` (`components/ui/PanelErrorBoundary.tsx`):**
+- `'use client'` React class component (class required for error boundaries without a library)
+- Catches render errors from child async Server Components inside `<Suspense>`
+- Shows inline error card: `label — Error` heading + error message + "Try Again" button
+- "Try Again" calls `setState({ hasError: false })` — remounts child tree for immediate retry
+- Added to: `AgentPanel`, `ContractsPanel`, `FleetPanel` (wraps each `<Suspense>`)
+- Added to: `app/ships/[shipSymbol]/page.tsx` (wraps `<Suspense>` only; `← Fleet` back-nav is above it and unaffected)
+
+**Route-level fallback boundaries:**
+- `app/error.tsx` — last-resort for dashboard route; calls `router.refresh()` + `reset()` on retry
+- `app/ships/[shipSymbol]/error.tsx` — last-resort for ship route; includes `← Fleet` link since back-nav isn't in static shell at this level
+
+**Boundary hierarchy:**
+```
+app/error.tsx                          ← last resort: full page
+  └─ PanelErrorBoundary               ← inline: panel replaced, tab bar intact
+       └─ <Suspense> → AgentData | ContractsData | FleetData
+
+app/ships/[shipSymbol]/error.tsx       ← last resort: full page
+  └─ ← Fleet (static — outside all boundaries)
+  └─ PanelErrorBoundary               ← inline: back-nav preserved
+       └─ <Suspense> → ShipDetailContent
+```
+
+### 9. System/waypoint browser (`/systems/[systemSymbol]`)
+
+- `app/systems/[systemSymbol]/page.tsx` — `◐` PPR; static `← Fleet` back-nav; `SystemContent` async Server Component inside `<Suspense>` + `PanelErrorBoundary`; `toUpperCase()` normalises the symbol
+- `app/systems/[systemSymbol]/loading.tsx` — pulse skeleton: map placeholder + list rows
+- `app/systems/[systemSymbol]/error.tsx` — route-level error boundary; "Try Again" + `← Fleet` link
+- `components/systems/SystemView.tsx` — async Server Component; calls `getSystemWaypoints(systemSymbol)` from DAL (no filter, all waypoints); renders header, `<SystemMapClient>`, and waypoint list
+  - `WaypointRow` — symbol + type label, (x, y) coords, up to 4 trait badges, overflow count, "Under Construction" badge
+- `components/systems/SystemMap.tsx` — `'use client'`; SVG 600×600 coordinate normalisation (x/y → padding-inset canvas); star at (0,0); color-coded dots per type; hover tooltip (symbol, type, coords, traits); glow ring on highlight; dot radius varies by type importance; legend bar
+- `components/systems/SystemMapClient.tsx` — thin `'use client'` wrapper managing `highlighted` state; on hover scrolls matching `#wp-{symbol}` row into view via `document.getElementById`
+- `components/ships/ShipDetail.tsx` — "System" detail row now renders as a `<Link href="/systems/{systemSymbol}">` (green underlined text)
+
+**Build output after this step:**
+```
+◐ /                          Partial Prerender
+◐ /ships/[shipSymbol]        Partial Prerender
+◐ /systems/[systemSymbol]    Partial Prerender   ← new
+```
+
+**WaypointType colour mapping:**
+| Type | Colour |
+|---|---|
+| PLANET | green-400 |
+| GAS_GIANT | orange-400 |
+| MOON | slate-400 |
+| ORBITAL_STATION | sky-400 |
+| JUMP_GATE | violet-400 |
+| ASTEROID / ASTEROID_FIELD | stone |
+| ENGINEERED_ASTEROID | yellow-400 |
+| ASTEROID_BASE | orange-500 |
+| NEBULA | indigo-400 |
+| DEBRIS_FIELD | gray-500 |
+| GRAVITY_WELL / ARTIFICIAL_GRAVITY_WELL | pink / rose |
+| FUEL_STATION | teal-400 |
+
 ## Next steps (prioritized)
 
-- [ ] P1 — System/waypoint browser (`/systems/[systemSymbol]`)
-- [ ] P2 — Market view + buy/sell cargo
+- [ ] P2 — Market view + buy/sell cargo (uses SQLite market_snapshots table)
 - [ ] P3 — Contract delivery action (ship docked at destination with goods)
 - [ ] P4 — Mining / resource extraction (extract, survey, siphon)
 - [ ] P5 — Shipyard + ship purchase
 - [ ] P6 — Ship outfitting (install/remove mounts & modules)
 - [ ] Agent events display in Agent tab
-- [ ] Error boundaries (`app/error.tsx`, per-panel error states)
