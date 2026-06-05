@@ -13,9 +13,17 @@ import {
 } from "./api/queries/ships";
 import {
   getSystemWaypoints as queryGetSystemWaypoints,
+  getSystem as queryGetSystem,
   type GetSystemWaypointsOpts,
 } from "./api/queries/systems";
 import { getMarket as queryGetMarket } from "./api/queries/market";
+import { getJumpGate as queryGetJumpGate } from "./api/queries/jump-gate";
+import {
+  getSurveysForWaypoint as dbGetSurveysForWaypoint,
+} from "./db/surveys";
+import type { StoredSurvey } from "./mining-utils";
+
+export type { StoredSurvey };
 
 /**
  * Reads the Space Traders agent token from the environment.
@@ -103,3 +111,37 @@ export const getMarket = cache(async (waypointSymbol: string) => {
   const systemSymbol = waypointSymbol.split("-").slice(0, 2).join("-");
   return queryGetMarket(getToken(), systemSymbol, waypointSymbol);
 });
+
+/**
+ * Get a single star system by symbol.
+ * Used by the routing engine for galactic coordinate lookups (warp distance).
+ * SQLite-backed with 1-day TTL; React.cache deduplicates within a render.
+ */
+export const getSystem = cache(async (systemSymbol: string) => {
+  return queryGetSystem(getToken(), systemSymbol);
+});
+
+/**
+ * Get jump gate connections for a waypoint.
+ * SQLite-backed with 1-day TTL; React.cache deduplicates within a render.
+ * Derives systemSymbol from the first two dash-separated parts of waypointSymbol.
+ */
+export const getJumpGate = cache(async (waypointSymbol: string) => {
+  const systemSymbol = waypointSymbol.split("-").slice(0, 2).join("-");
+  return queryGetJumpGate(getToken(), systemSymbol, waypointSymbol);
+});
+
+/**
+ * Get all non-expired surveys for a waypoint from the local SQLite cache.
+ *
+ * Synchronous SQLite read wrapped in React.cache so multiple calls within
+ * the same render pass (e.g. ShipDetail + NavControls) share one read.
+ *
+ * Does NOT hit the SpaceTraders API — surveys are only created via
+ * `createSurvey` and persisted automatically by that server action.
+ */
+export const getSurveysForWaypoint = cache(
+  (waypointSymbol: string): StoredSurvey[] => {
+    return dbGetSurveysForWaypoint(waypointSymbol);
+  }
+);

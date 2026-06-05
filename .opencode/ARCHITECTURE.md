@@ -14,12 +14,13 @@ contracts, and star systems.
 **Stack:** Next.js 16 · React 19 · TypeScript · Tailwind v4 · `openapi-fetch` · Drizzle ORM +
 `better-sqlite3`
 
-**All three routes build as `◐` Partial Prerender (PPR):**
+**All routes build as `◐` Partial Prerender (PPR):**
 
 ```
-◐ /                        dashboard (agent / contracts / fleet tabs)
-◐ /ships/[shipSymbol]      ship detail + navigation controls
-◐ /systems/[systemSymbol]  system map + waypoint browser
+◐ /                          dashboard (agent / contracts / fleet tabs)
+◐ /ships/[shipSymbol]        ship detail + navigation controls
+◐ /systems/[systemSymbol]    system map + waypoint browser
+◐ /markets/[waypointSymbol]  market prices + trade + ship routing
 ```
 
 The static shell (header, tab bar, back-nav) streams immediately. Async data panels stream
@@ -42,14 +43,24 @@ space-traders-ui/
 │   │   ├── page.tsx                # ◐ PPR; static back-nav; ShipDetailContent in <Suspense>
 │   │   ├── loading.tsx             # Next.js file-convention skeleton
 │   │   └── error.tsx
-│   └── systems/[systemSymbol]/
-│       ├── page.tsx                # ◐ PPR; SystemContent in <Suspense>
+│   ├── systems/[systemSymbol]/
+│   │   ├── page.tsx                # ◐ PPR; SystemContent in <Suspense>
+│   │   ├── loading.tsx
+│   │   └── error.tsx
+│   └── markets/[waypointSymbol]/
+│       ├── page.tsx                # ◐ PPR; MarketView in <Suspense>
 │       ├── loading.tsx
 │       └── error.tsx
 ├── components/
 │   ├── dashboard/                  # AgentPanel/Data/Skeleton, ContractsPanel/Data/List/Skeleton, FleetPanel/Data/Skeleton
 │   ├── ships/                      # ShipDetail, NavControls, ETABanner, ShipDetailSkeleton
 │   ├── systems/                    # SystemView, SystemMap, SystemMapClient
+│   ├── markets/
+│   │   ├── MarketView.tsx          # async RSC; rich/sparse mode; embeds ShipRoutingSection
+│   │   ├── MarketViewSkeleton.tsx
+│   │   ├── TradePanel.tsx          # 'use client'; buy/sell inputs per trade good row
+│   │   ├── ShipRoutingSection.tsx  # async RSC; runs findRoute per ship; renders SendShipPanel
+│   │   └── SendShipPanel.tsx       # 'use client'; ship list + route summaries + Send buttons
 │   └── ui/
 │       └── PanelErrorBoundary.tsx  # reusable inline error boundary
 ├── lib/
@@ -63,16 +74,28 @@ space-traders-ui/
 │   │       ├── contracts.ts        # getMyContracts
 │   │       ├── fleet.ts            # getMyShips
 │   │       ├── ships.ts            # getMyShip, getShipCooldown
-│   │       └── systems.ts          # getSystemWaypoints (SQLite-backed)
+│   │       ├── systems.ts          # getSystemWaypoints (SQLite-backed), getSystem (SQLite-backed)
+│   │       ├── market.ts           # getMarket ('use cache' + SQLite snapshot on each fetch)
+│   │       └── jump-gate.ts        # getJumpGate (SQLite-backed)
 │   ├── dal.ts                      # React.cache wrappers; token resolution; server-only
 │   ├── actions/
 │   │   ├── contracts.ts            # acceptContract, fulfillContract, negotiateContract, loadMoreContracts
-│   │   └── ships.ts                # orbitShip, dockShip, navigateShip, patchShipNav, refuelShip
+│   │   ├── ships.ts                # orbitShip, dockShip, navigateShip, patchShipNav, refuelShip,
+│   │   │                           #   extractResources, siphonResources, createSurvey,
+│   │   │                           #   warpShip, jumpShip, sendShipToWaypoint
+│   │   ├── market.ts               # purchaseCargo, sellCargo
+│   │   └── mining.ts               # startMiningJob, stopMiningJob, recordExtraction
 │   ├── db/
 │   │   ├── schema.ts               # Drizzle table definitions
 │   │   ├── client.ts               # SQLite singleton (globalThis pattern)
-│   │   └── waypoints.ts            # getCachedSystemWaypoints, setCachedSystemWaypoints
-│   └── nav-estimates.ts            # pure client-safe travel time + fuel math
+│   │   ├── waypoints.ts            # getCachedSystemWaypoints, setCachedSystemWaypoints
+│   │   ├── market.ts               # saveMarketSnapshot, getLatestMarketSnapshot
+│   │   ├── systems.ts              # getCachedSystem, setCachedSystem
+│   │   ├── jump-gates.ts           # getCachedJumpGate, setCachedJumpGate
+│   │   └── mining-jobs.ts          # getActiveMiningJob, createMiningJob, stopMiningJobById, incrementJobExtractions
+│   ├── routing.ts                  # findRoute() — Dijkstra routing engine (server-only)
+│   ├── nav-estimates.ts            # pure client-safe travel time + fuel math
+│   └── ship-capabilities.ts        # pure functions: canExtract, canWarp, canJump, etc.
 ├── data/
 │   └── cache.db                    # SQLite file (gitignored)
 └── space-traders-oas.json          # OpenAPI 3.0.1 spec — source of truth for types
@@ -166,11 +189,17 @@ export async function getMyShips(token: string, opts = {}): Promise<ShipsPage> {
 | `getMyContracts` | `'use cache'` | `my-contracts` | `minutes` |
 | `getMyShips` | `'use cache'` | `my-ships` | `minutes` |
 | `getMyShip` | `'use cache'` | `my-ships` | `minutes` |
+| `getMarket` | `'use cache'` + **SQLite snapshot** | `market-{symbol}` | `minutes` |
 | `getSystemWaypoints` | **SQLite 7-day TTL** | _(none)_ | — |
+| `getSystem` | **SQLite 1-day TTL** | _(none)_ | — |
+| `getJumpGate` | **SQLite 1-day TTL** | _(none)_ | — |
 | `getShipCooldown` | **uncached** | _(none)_ | — |
 
-`getSystemWaypoints` uses SQLite instead of `'use cache'` because waypoint data must survive
-process restarts. `getShipCooldown` is uncached because it's real-time.
+`getSystemWaypoints`, `getSystem`, and `getJumpGate` use SQLite instead of `'use cache'`
+because their data must survive process restarts (waypoints/system coords/jump connections are
+static within a weekly server reset cycle). `getMarket` uses both: `'use cache'` is the hot
+path (sub-minute revalidation); SQLite snapshots are the persistent history used by the
+routing engine for fuel-source detection. `getShipCooldown` is uncached because it's real-time.
 
 ---
 
@@ -415,14 +444,60 @@ data          TEXT  NOT NULL           full serialized Waypoint JSON
 cached_at     INT   NOT NULL           unix ms — used for TTL checks
 ```
 
-**`market_snapshots`** — Market price snapshots. **Stubbed — not yet implemented (P2).**
-Schema is defined so the table exists when `waypoints` is first created.
+TTL: **7 days** (aligns with SpaceTraders weekly server reset cycle).
+
+**`market_snapshots`** — Append-only market price snapshots. Written every time `getMarket`
+fetches live data from the API. Used by the routing engine for fuel-source detection (no live
+API calls needed during route planning).
 
 ```
 id               INT  PRIMARY KEY AUTOINCREMENT
 waypoint_symbol  TEXT NOT NULL (indexed)
 snapshot_at      INT  NOT NULL (unix ms)
 data             TEXT NOT NULL (full serialized Market JSON)
+```
+
+No TTL — rows are never deleted. The routing engine queries the latest snapshot per waypoint
+via `ORDER BY snapshot_at DESC LIMIT 1`.
+
+**`systems`** — Cached star system data, primarily for galactic `x/y` coordinates used in
+warp distance calculations.
+
+```
+symbol        TEXT  PRIMARY KEY        e.g. "X1-ABCD"
+sector_symbol TEXT  NOT NULL           e.g. "X1"
+type          TEXT  NOT NULL           SystemType enum
+x             INT   NOT NULL           galactic x coordinate
+y             INT   NOT NULL           galactic y coordinate
+data          TEXT  NOT NULL           full serialized System JSON
+cached_at     INT   NOT NULL           unix ms
+```
+
+TTL: **1 day**.
+
+**`jump_gates`** — Cached jump gate connection lists. Each row maps a JUMP_GATE waypoint
+symbol to its array of connected waypoint symbols (in other systems).
+
+```
+symbol      TEXT  PRIMARY KEY   e.g. "X1-ABCD-JG01" (the local gate waypoint)
+connections TEXT  NOT NULL      JSON-serialized string[] of connected waypoint symbols
+cached_at   INT   NOT NULL      unix ms
+```
+
+TTL: **1 day**.
+
+**`mining_jobs`** — Persistent auto-extract job state. Survives browser reloads and server
+restarts. At most one `running` row per `ship_symbol` (enforced in `startMiningJob` action).
+
+```
+id             INT  PRIMARY KEY AUTOINCREMENT
+ship_symbol    TEXT NOT NULL (indexed with status)
+contract_id    TEXT nullable
+deliver_symbol TEXT nullable           trade symbol to accumulate
+status         TEXT NOT NULL           'running' | 'stopped'
+extractions    INT  NOT NULL           running count; incremented atomically
+created_at     INT  NOT NULL           unix ms
+updated_at     INT  NOT NULL           unix ms
 ```
 
 **`app_meta`** — Arbitrary key-value pairs (e.g. last known server reset timestamp).
@@ -432,26 +507,27 @@ key    TEXT PRIMARY KEY
 value  TEXT NOT NULL
 ```
 
-### Cache helpers — `lib/db/waypoints.ts`
+### Cache helpers
 
-```ts
-// Returns Waypoint[] if cache is fresh, null on miss or TTL expiry
-getCachedSystemWaypoints(systemSymbol: string, ttlMs?: number): Waypoint[] | null
+| File | Functions |
+|---|---|
+| `lib/db/waypoints.ts` | `getCachedSystemWaypoints(symbol, ttlMs?)`, `setCachedSystemWaypoints(waypoints[])` |
+| `lib/db/market.ts` | `saveMarketSnapshot(market)`, `getLatestMarketSnapshot(waypointSymbol)` |
+| `lib/db/systems.ts` | `getCachedSystem(symbol, ttlMs?)`, `setCachedSystem(system)` |
+| `lib/db/jump-gates.ts` | `getCachedJumpGate(symbol, ttlMs?)`, `setCachedJumpGate(symbol, connections[])` |
+| `lib/db/mining-jobs.ts` | `getActiveMiningJob(shipSymbol)`, `createMiningJob(params)`, `stopMiningJobById(id)`, `incrementJobExtractions(id)` |
 
-// Upsert a batch — single prepared statement, onConflictDoUpdate
-setCachedSystemWaypoints(waypoints: Waypoint[]): void
-```
+All helpers are synchronous (`better-sqlite3` is sync-only). Upserts use Drizzle's
+`onConflictDoUpdate` with `sql\`excluded.*\`` references.
 
-- Default TTL: **7 days** — aligns with the SpaceTraders weekly server reset cycle
-- Upsert uses `onConflictDoUpdate` with `sql\`excluded.*\`` references (Drizzle pattern for
-  SQLite upserts)
+### SQLite-backed query flow
 
-### Waypoints cache flow — `lib/api/queries/systems.ts`
+All SQLite-backed queries follow the same pattern (shown here for `getSystemWaypoints`):
 
 ```
 1. getCachedSystemWaypoints(systemSymbol)
         ↓ fresh rows found?
-   YES → return cached data
+   YES → return cached data (bypasses retryingFetch entirely)
         ↓ null (miss or expired)
 2. fetchAllSystemWaypoints()
    • loops API pages (max 20 per page) until fetched >= meta.total
@@ -466,6 +542,119 @@ setCachedSystemWaypoints(waypoints: Waypoint[]): void
         ↓
 return { data: paginated, meta: { total: filtered.length, page, limit } }
 ```
+
+`getSystem` and `getJumpGate` follow the same DB-first pattern (single-row lookups, 1-day TTL).
+
+`getMarket` uses a hybrid approach: `'use cache'` for the hot path (minutes TTL, in-memory)
+plus `saveMarketSnapshot(market)` on every live fetch to keep SQLite up-to-date. The routing
+engine reads from SQLite directly (via `getLatestMarketSnapshot`) to detect fuel sources
+without triggering live API calls during route planning.
+
+---
+
+## Routing Engine — `lib/routing.ts`
+
+Server-only. Computes the fastest route from a ship's current position to a destination
+waypoint, accounting for fuel stops, cross-system travel, and available ship hardware.
+
+### Public API
+
+```ts
+export type LegType = "navigate" | "warp" | "jump";
+
+export type RouteLeg = {
+  waypointSymbol: string;      // destination of this leg
+  legType: LegType;
+  flightMode: ShipNavFlightMode; // effective mode (CRUISE, DRIFT, etc.)
+  fuelCost: number;
+  travelSecs: number;
+};
+
+export type RouteResult = {
+  legs: RouteLeg[];
+  viable: boolean;             // false = no path found
+  totalSecs: number;
+  totalFuelCost: number;
+};
+
+// Entry point — called from ShipRoutingSection for each ship
+export async function findRoute(
+  token: string,
+  ship: Ship,
+  destinationWaypointSymbol: string
+): Promise<RouteResult>
+```
+
+### Same-system routing — Dijkstra
+
+State: `{ waypointSymbol, fuelLevel }` (both stored as-is; no quantization needed for
+typical SpaceTraders system sizes of 10–50 waypoints).
+
+- **Cost metric**: minimize total travel seconds
+- **Edges**: navigate legs between every pair of waypoints in the system
+- **Per edge**: try ship's current flight mode first; DRIFT (1 fuel) is always available as
+  fallback (the unconditional escape hatch for low-fuel situations)
+- **At fuel-source waypoints**: `fuelLevel` resets to `ship.fuel.capacity`
+- Returns `viable: false` if no path exists (e.g. stranded with 0 fuel, no FUEL_STATION
+  reachable even via DRIFT)
+
+### Fuel source detection
+
+Done entirely from SQLite — no live API calls during routing:
+
+```ts
+isFuelSource(waypoint) =
+  waypoint.type === "FUEL_STATION"
+  || (waypoint has MARKETPLACE trait
+      && getLatestMarketSnapshot(waypoint.symbol)?.tradeGoods
+           ?.some(g => g.symbol === "FUEL" && (g.type === "EXPORT" || g.type === "EXCHANGE")))
+```
+
+If no market snapshot exists for a MARKETPLACE waypoint, it is not counted as a fuel source
+(conservative). Snapshots are written every time `getMarket` fetches live data.
+
+### Cross-system routing
+
+Tried in priority order:
+
+**1. Jump (preferred — instantaneous travel)**
+- Find all `JUMP_GATE` waypoints in origin system
+- For each gate, fetch connections via `getJumpGate` (SQLite-backed)
+- If a connected waypoint is in the destination system:
+  - Navigate to gate (same-system Dijkstra from current position)
+  - Jump leg: `fuelCost=0`, `travelSecs = round(15 + 0.3 × galacticDist)` (cooldown, not transit)
+  - Navigate within destination system (same-system Dijkstra from the destination gate)
+- Only **direct** connections supported (one hop). Multi-hop BFS deferred.
+
+**2. Warp (fallback — requires `MODULE_WARP_DRIVE_*` installed)**
+- Fetch both system objects for galactic `x/y` coordinates (SQLite-backed)
+- `galacticDist = sqrt((sx2-sx1)² + (sy2-sy1)²)`
+- Warp time: `round(round(max(1,d)) × (warpMultiplier / engineSpeed) + 15)`
+- Warp multipliers differ from navigate multipliers:
+
+| Mode | Navigate | Warp |
+|---|---|---|
+| CRUISE | 25 | 50 |
+| DRIFT | 250 | 300 |
+| BURN | 12.5 | 25 |
+| STEALTH | 30 | 60 |
+
+- Warp fuel: same formula as navigate (`max(1, round(d))` for CRUISE/STEALTH)
+- Warp goes directly to the destination waypoint — no navigate leg needed after
+
+If neither jump nor warp is viable: `RouteResult.viable = false`.
+
+### Data fetched during routing
+
+| Data | Source | API calls? |
+|---|---|---|
+| Origin system waypoints | SQLite (7-day TTL) | Only on miss |
+| Dest system waypoints | SQLite (7-day TTL) | Only on miss |
+| Fuel-source detection | SQLite market snapshots | Never |
+| Jump gate connections | SQLite (1-day TTL) | Only on miss |
+| System galactic coords | SQLite (1-day TTL) | Only on miss |
+
+On a warm SQLite cache (normal after first market visit), `findRoute` makes zero API calls.
 
 ---
 
@@ -488,6 +677,31 @@ XxxPanel.tsx       sync Server Component
   (`"use client"`, handles accept/fulfill/negotiate/load-more)
 - `FleetPanel` → `FleetData` → ship cards (static, no client component needed)
 - `AgentPanel` → `AgentData` (parallel fetch agent + account) → stat cards (static)
+
+---
+
+### Streaming within an async RSC — `MarketView` + `ShipRoutingSection`
+
+An async Server Component can contain its own `<Suspense>` boundary wrapping another async
+Server Component. This lets part of the response render immediately while a slower section
+streams in.
+
+```
+MarketView.tsx          async RSC — fetches market + ships (fast, 'use cache' hot path)
+  ├─ <PriceTable>       renders immediately with market data
+  └─ <Suspense fallback={<SendShipPanelSkeleton />}>
+       └─ ShipRoutingSection.tsx   async RSC — runs findRoute() per ship (may hit SQLite/API)
+            └─ <SendShipPanel>     'use client' — Send buttons
+```
+
+When the user visits a market page, the trade table and header appear instantly. The "Send a
+Ship Here" panel streams in once route planning completes (typically fast from SQLite cache,
+slower on first visit per system when jump gate / system coords need fetching).
+
+This pattern is distinct from the three-layer panel pattern — there is no `PanelErrorBoundary`
+wrapping `ShipRoutingSection` because routing errors are silent (a ship just shows
+"No route found" instead of a full error card). The outer `MarketView` `PanelErrorBoundary`
+still catches any error from the top-level page.
 
 ---
 
@@ -563,12 +777,12 @@ required.
 | Pattern | Examples |
 |---|---|
 | Panel wrappers | `AgentPanel`, `ContractsPanel`, `FleetPanel` |
-| Async RSCs (data fetching) | `AgentData`, `ContractsData`, `FleetData`, `ShipDetail`, `SystemView` |
-| Skeleton fallbacks | `AgentPanelSkeleton`, `ContractsPanelSkeleton`, `ShipDetailSkeleton` |
-| Client components | `NavControls`, `ContractsList`, `ETABanner`, `SystemMapClient` |
-| Query functions | `getMyAgent`, `getMyShips`, `getSystemWaypoints` |
-| Server Actions | `orbitShip`, `acceptContract`, `refuelShip` |
-| Cache tags | `"my-agent"`, `"my-ships"`, `"my-contracts"` |
+| Async RSCs (data fetching) | `AgentData`, `ContractsData`, `FleetData`, `ShipDetail`, `SystemView`, `MarketView`, `ShipRoutingSection` |
+| Skeleton fallbacks | `AgentPanelSkeleton`, `ContractsPanelSkeleton`, `ShipDetailSkeleton`, `MarketViewSkeleton` |
+| Client components | `NavControls`, `ContractsList`, `ETABanner`, `SystemMapClient`, `TradePanel`, `SendShipPanel` |
+| Query functions | `getMyAgent`, `getMyShips`, `getSystemWaypoints`, `getMarket`, `getSystem`, `getJumpGate` |
+| Server Actions | `orbitShip`, `acceptContract`, `refuelShip`, `warpShip`, `jumpShip`, `sendShipToWaypoint` |
+| Cache tags | `"my-agent"`, `"my-ships"`, `"my-contracts"`, `"market-{waypointSymbol}"` |
 
 ---
 
@@ -608,10 +822,21 @@ required.
    local state, and resets any pending/error state. Without this, the UI can show stale
    pending state after a successful mutation.
 
-8. **`getSystemWaypoints` bypasses the rate-limit queue on cache hits.** It reads directly
-   from SQLite and never calls `createApiClient` for cached systems. Only a cache miss
-   triggers API calls (which do go through the queue).
+8. **`getSystemWaypoints`, `getSystem`, and `getJumpGate` bypass the rate-limit queue on
+   cache hits.** They read directly from SQLite and never call `createApiClient` for cached
+   data. Only a cache miss triggers API calls (which do go through the queue).
 
 9. **Symbols in URL params should be uppercased.** `app/systems/[systemSymbol]/page.tsx`
    calls `.toUpperCase()` on the symbol before passing it to the DAL, as URL params may
    arrive lowercase from links.
+
+10. **`sendShipToWaypoint` dispatches the first leg only.** For multi-hop routes (e.g.
+    navigate to jump gate → jump → navigate in destination system), the UI shows the full
+    route plan but the Send button only dispatches the next immediate leg. The user re-triggers
+    subsequent legs manually after each arrival. Full automation is deferred.
+
+11. **Fuel-source detection during routing never makes live API calls.** It reads only from
+    SQLite market snapshots written by previous `getMarket` fetches. If no snapshot exists
+    for a MARKETPLACE waypoint, it is conservatively excluded from fuel sources. Visiting any
+    market page populates its snapshot; `FUEL_STATION` type waypoints are always included
+    regardless of snapshot availability.

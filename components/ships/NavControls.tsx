@@ -9,10 +9,20 @@ import {
   patchShipNav,
   refuelShip,
   extractResources,
+  extractResourcesWithSurvey,
   siphonResources,
   createSurvey,
 } from "@/lib/actions/ships";
 import type { ActionResult } from "@/lib/actions/ships";
+import {
+  startMiningJob,
+  stopMiningJob,
+  recordExtraction,
+} from "@/lib/actions/mining";
+import { removeSurvey } from "@/lib/actions/surveys";
+import type { MiningJob } from "@/lib/db/mining-jobs";
+import type { StoredSurvey } from "@/lib/mining-utils";
+import { pickBestSurvey, storedSurveyToApiSurvey } from "@/lib/mining-utils";
 import type { components } from "@/lib/api/types";
 import {
   calcDistance,
@@ -23,18 +33,18 @@ import {
 import {
   canOrbit,
   canDock,
-  canNavigate,
-  canRefuel,
   canExtract,
   canSiphon,
   canSurvey,
   canJump,
   canWarp,
   canScan,
+  canRefuel,
   getCooldownRemaining,
 } from "@/lib/ship-capabilities";
 
 type Ship = components["schemas"]["Ship"];
+type Contract = components["schemas"]["Contract"];
 type Cooldown = components["schemas"]["Cooldown"];
 type ShipNavFlightMode = components["schemas"]["ShipNavFlightMode"];
 type Waypoint = components["schemas"]["Waypoint"];
@@ -76,7 +86,6 @@ function ActionButton({
       "bg-green-400/10 text-green-400 border border-green-400/30 hover:bg-green-400/20",
     danger:
       "bg-red-400/10 text-red-400 border border-red-400/30 hover:bg-red-400/20",
-    // shown-but-disabled style: visible, clearly inactive
     dim: "bg-zinc-900 text-zinc-600 border border-zinc-800 cursor-not-allowed",
   };
   return (
@@ -169,9 +178,7 @@ function ResultToast({
 function CooldownIndicator({ seconds }: { seconds: number }) {
   if (seconds <= 0) return null;
   return (
-    <p className="font-mono text-xs text-yellow-400/70">
-      Cooldown: {seconds}s
-    </p>
+    <p className="font-mono text-xs text-yellow-400/70">Cooldown: {seconds}s</p>
   );
 }
 
@@ -273,31 +280,291 @@ function NavigatePicker({
   );
 }
 
+// ─── Auto-extract panel ───────────────────────────────────────────────────────
+
+/**
+ * Flatten accepted contracts into single-dropdown options.
+ * Value format: "{contractId}::{tradeSymbol}" — empty string = cargo-full only.
+ */
+function buildDropdownOptions(
+  acceptedContracts: Contract[]
+): { value: string; label: string }[] {
+  const options: { value: string; label: string }[] = [
+    { value: "", label: "— stop when cargo full —" },
+  ];
+  for (const contract of acceptedContracts) {
+    for (const term of contract.terms.deliver ?? []) {
+      if (term.unitsFulfilled >= term.unitsRequired) continue;
+      const remaining = term.unitsRequired - term.unitsFulfilled;
+      options.push({
+        value: `${contract.id}::${term.tradeSymbol}`,
+        label: `${contract.type}: ${remaining}× ${term.tradeSymbol} → ${term.destinationSymbol}`,
+      });
+    }
+  }
+  return options;
+}
+
+/** Returns a human-readable relative time for a future timestamp (ms). */
+function relativeMinutes(expirationMs: number): string {
+  const diff = expirationMs - Date.now();
+  if (diff <= 0) return "expired";
+  const mins = Math.ceil(diff / 60_000);
+  return `${mins}m`;
+}
+
+function AutoExtractPanel({
+  ship,
+  activeJob,
+  activeJobContract,
+  liveTargetUnits,
+  inCargoUnits,
+  cooldownRemaining,
+  isExtracting,
+  isSurveying,
+  isNavigating,
+  acceptedContracts,
+  surveys,
+  onStart,
+  onStop,
+  error,
+}: {
+  ship: Ship;
+  activeJob: MiningJob | null;
+  activeJobContract: Contract | null;
+  liveTargetUnits: number | null;
+  inCargoUnits: number;
+  cooldownRemaining: number;
+  isExtracting: boolean;
+  isSurveying: boolean;
+  isNavigating: boolean;
+  acceptedContracts: Contract[];
+  surveys: StoredSurvey[];
+  onStart: (contractId?: string, deliverSymbol?: string) => void;
+  onStop: () => void;
+  error: string | undefined;
+}) {
+  const [open, setOpen] = useState(false);
+  const [selectedValue, setSelectedValue] = useState("");
+
+  const dropdownOptions = buildDropdownOptions(acceptedContracts);
+  const hasContractOptions = dropdownOptions.length > 1;
+
+  // ── Running state ──────────────────────────────────────────────────────────
+  if (activeJob?.status === "running") {
+    const cargoFull = ship.cargo.units >= ship.cargo.capacity;
+    const contractMet =
+      liveTargetUnits !== null && inCargoUnits >= liveTargetUnits;
+
+    // Survey summary line (only shown for contract jobs)
+    const surveyCount = surveys.filter((s) => s.expiration > Date.now()).length;
+    const bestSurveyExpiry =
+      surveys.length > 0
+        ? Math.max(...surveys.map((s) => s.expiration))
+        : null;
+
+    let statusLine: React.ReactNode;
+    if (isNavigating) {
+      statusLine = (
+        <span className="text-yellow-400/70 animate-pulse">
+          Navigating to target…
+        </span>
+      );
+    } else if (isSurveying) {
+      statusLine = (
+        <span className="text-blue-400/70 animate-pulse">Surveying…</span>
+      );
+    } else if (isExtracting) {
+      statusLine = (
+        <span className="text-green-400/70 animate-pulse">Extracting…</span>
+      );
+    } else if (cooldownRemaining > 0) {
+      statusLine = (
+        <span className="text-yellow-400/70">Next in {cooldownRemaining}s</span>
+      );
+    } else {
+      statusLine = <span className="text-green-400/70">Ready…</span>;
+    }
+
+    return (
+      <div className="flex flex-col gap-3 rounded bg-green-400/5 border border-green-400/20 px-4 py-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <span className="inline-block w-2 h-2 rounded-full bg-green-400 animate-pulse" />
+            <span className="font-mono text-xs tracking-widest uppercase text-green-400 font-semibold">
+              Auto-Extract
+            </span>
+            <span className="font-mono text-xs text-green-400/60">Running</span>
+          </div>
+          <button
+            onClick={onStop}
+            className="font-mono text-xs tracking-wider uppercase px-3 py-1 rounded bg-red-400/10 text-red-400 border border-red-400/30 hover:bg-red-400/20 transition-all"
+          >
+            Stop
+          </button>
+        </div>
+
+        <div className="flex flex-wrap gap-x-4 gap-y-1">
+          <span className="font-mono text-xs text-zinc-400">
+            {activeJob.extractions.toLocaleString()} extraction
+            {activeJob.extractions !== 1 ? "s" : ""}
+          </span>
+          <span className="font-mono text-xs text-zinc-400">
+            cargo{" "}
+            <span
+              className={cargoFull ? "text-yellow-400" : "text-zinc-200"}
+            >
+              {ship.cargo.units} / {ship.cargo.capacity}
+            </span>
+          </span>
+          {statusLine}
+        </div>
+
+        {/* Target waypoint (contract jobs only) */}
+        {activeJob.targetWaypoint && (
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-xs text-zinc-500">Target</span>
+            <span className="font-mono text-xs text-zinc-300">
+              {activeJob.targetWaypoint}
+            </span>
+            {ship.nav.waypointSymbol !== activeJob.targetWaypoint && (
+              <span className="font-mono text-xs text-yellow-400/70">
+                (not at target)
+              </span>
+            )}
+          </div>
+        )}
+
+        {/* Survey summary (contract jobs only) */}
+        {activeJob.deliverSymbol && (
+          <div className="font-mono text-xs text-zinc-500">
+            {surveyCount > 0 && bestSurveyExpiry !== null ? (
+              <>
+                {surveyCount} survey{surveyCount !== 1 ? "s" : ""} held, best
+                expires {relativeMinutes(bestSurveyExpiry)}
+              </>
+            ) : (
+              "No surveys held"
+            )}
+          </div>
+        )}
+
+        {/* Contract delivery progress */}
+        {activeJob.deliverSymbol && liveTargetUnits !== null && (
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center justify-between">
+              <span className="font-mono text-xs text-zinc-500">
+                {activeJob.deliverSymbol} in cargo
+              </span>
+              <span
+                className={`font-mono text-xs ${contractMet ? "text-green-400" : "text-zinc-200"}`}
+              >
+                {inCargoUnits} / {liveTargetUnits}
+                {contractMet && " ✓"}
+              </span>
+            </div>
+            <div className="h-1 w-full rounded-full bg-zinc-800 overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all duration-500 ${contractMet ? "bg-green-400" : "bg-blue-400"}`}
+                style={{
+                  width: `${Math.min((inCargoUnits / liveTargetUnits) * 100, 100)}%`,
+                }}
+              />
+            </div>
+          </div>
+        )}
+
+        {error && <ErrorLine message={error} />}
+      </div>
+    );
+  }
+
+  // ── Creation form ──────────────────────────────────────────────────────────
+  return (
+    <div className="flex flex-col gap-2">
+      <button
+        onClick={() => setOpen((o) => !o)}
+        className="flex items-center gap-1.5 font-mono text-xs tracking-widest uppercase text-green-400/60 hover:text-green-400/80 transition-colors w-fit"
+      >
+        <span>{open ? "▾" : "▸"}</span>
+        <span>Auto-Extract</span>
+      </button>
+
+      {open && (
+        <div className="flex flex-col gap-3 rounded bg-zinc-800/50 border border-zinc-700/50 px-4 py-3">
+          {hasContractOptions ? (
+            <div className="flex flex-col gap-1.5">
+              <SectionLabel>Stop when</SectionLabel>
+              <select
+                value={selectedValue}
+                onChange={(e) => setSelectedValue(e.target.value)}
+                className="font-mono text-xs bg-zinc-800 border border-zinc-700 text-zinc-200 rounded px-3 py-2 focus:outline-none focus:border-zinc-500 w-full"
+              >
+                {dropdownOptions.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          ) : (
+            <p className="font-mono text-xs text-zinc-500">
+              Will stop when cargo is full.
+            </p>
+          )}
+
+          <button
+            onClick={() => {
+              if (selectedValue) {
+                const [contractId, deliverSymbol] =
+                  selectedValue.split("::");
+                onStart(contractId, deliverSymbol);
+              } else {
+                onStart();
+              }
+            }}
+            className="font-mono text-xs tracking-wider uppercase px-4 py-2 rounded bg-green-400/10 text-green-400 border border-green-400/30 hover:bg-green-400/20 transition-all w-fit"
+          >
+            Start Auto-Extract
+          </button>
+
+          {error && <ErrorLine message={error} />}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ─── Main component ───────────────────────────────────────────────────────────
 
 export default function NavControls({
   ship,
   waypoints,
   currentWaypoint,
+  activeJob,
+  activeJobContract,
+  acceptedContracts,
+  surveys,
 }: {
   ship: Ship;
   waypoints: Waypoint[];
   currentWaypoint: Waypoint | undefined;
+  activeJob: MiningJob | null;
+  activeJobContract: Contract | null;
+  acceptedContracts: Contract[];
+  surveys: StoredSurvey[];
 }) {
   const router = useRouter();
 
-  // One pending key per action so buttons disable independently.
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | undefined>();
 
-  // Track selected flight mode locally so estimate labels update immediately
-  // when the user changes the dropdown (before the API call resolves).
   const [selectedFlightMode, setSelectedFlightMode] =
     useState<ShipNavFlightMode>(ship.nav.flightMode);
 
-  // Last extraction/survey result — shown as a dismissable toast.
-  // Intentionally NOT cleared by the ship-sync useEffect so the toast persists
-  // across router.refresh() calls.
+  // Last extraction / survey result — shown as a dismissable toast.
+  // Intentionally NOT cleared by the ship-sync useEffect so the toast
+  // persists across router.refresh() calls.
   const [lastResult, setLastResult] = useState<ActionResult | null>(null);
 
   // Cooldown as a future timestamp (ms). Null = no active cooldown.
@@ -306,12 +573,11 @@ export default function NavControls({
     return rem > 0 ? Date.now() + rem * 1000 : null;
   });
 
-  // Countdown timer — ticks every second while cooldown is active.
-  const [cooldownRemaining, setCooldownRemaining] = useState<number>(() => {
-    const rem = getCooldownRemaining(ship);
-    return rem > 0 ? rem : 0;
-  });
+  const [cooldownRemaining, setCooldownRemaining] = useState<number>(() =>
+    getCooldownRemaining(ship)
+  );
 
+  // Countdown ticker — updates every second while cooldown is active.
   useEffect(() => {
     if (cooldownExpiry === null) {
       setCooldownRemaining(0);
@@ -331,8 +597,8 @@ export default function NavControls({
   }, [cooldownExpiry]);
 
   // Sync fresh server data (after router.refresh).
-  // Resets pending/error/flight-mode and re-initialises cooldown from server
-  // state. Does NOT touch lastResult — the toast should survive a refresh.
+  // Resets pending / error / flight-mode and re-initialises cooldown from the
+  // latest ship data. Does NOT touch lastResult — toast survives a refresh.
   useEffect(() => {
     setPending(null);
     setError(undefined);
@@ -341,14 +607,73 @@ export default function NavControls({
     setCooldownExpiry(rem > 0 ? Date.now() + rem * 1000 : null);
   }, [ship]);
 
+  // ── Derived values ──────────────────────────────────────────────────────────
+
   const status = ship.nav.status;
   const isTransit = status === "IN_TRANSIT";
   const isAnyPending = pending !== null;
   const isCooldown = cooldownRemaining > 0;
 
-  // Current waypoint coords for navigate estimate calculations.
+  // Current waypoint coords for navigate estimates (present when IN_ORBIT).
   const currentWpX = currentWaypoint?.x ?? 0;
   const currentWpY = currentWaypoint?.y ?? 0;
+
+  const wp = currentWaypoint as Waypoint; // only accessed when not IN_TRANSIT
+
+  // Capability flags
+  const showExtract = !!currentWaypoint && canExtract(ship, wp);
+  const showSiphon  = !!currentWaypoint && canSiphon(ship, wp);
+  const showSurvey  = !!currentWaypoint && canSurvey(ship, wp);
+  const showJump    = !!currentWaypoint && canJump(ship, wp);
+  const showWarp    = canWarp(ship);
+  const showScan    = canScan(ship);
+  const showRefuel  = !!currentWaypoint && canRefuel(ship, wp);
+
+  // Shown-but-disabled: hardware qualifies but action not yet implemented
+  const dimJump = !showJump && currentWaypoint?.type === "JUMP_GATE" && status === "IN_ORBIT";
+  const dimWarp = !showWarp && status === "IN_ORBIT";
+  const dimScan = !showScan && status === "IN_ORBIT";
+
+  // Auto-extract: live contract stats
+  const liveTargetUnits: number | null =
+    activeJob?.deliverSymbol && activeJobContract
+      ? (() => {
+          const term = (activeJobContract.terms.deliver ?? []).find(
+            (t) => t.tradeSymbol === activeJob.deliverSymbol
+          );
+          return term ? term.unitsRequired - term.unitsFulfilled : null;
+        })()
+      : null;
+
+  const inCargoUnits =
+    activeJob?.deliverSymbol
+      ? (ship.cargo.inventory.find(
+          (i) => i.symbol === activeJob.deliverSymbol
+        )?.units ?? 0)
+      : 0;
+
+  // Whether the ship needs to navigate to the job's target waypoint.
+  const shouldNavigateToTarget =
+    activeJob?.status === "running" &&
+    !!activeJob.targetWaypoint &&
+    ship.nav.waypointSymbol !== activeJob.targetWaypoint &&
+    status !== "IN_TRANSIT" &&
+    !isAnyPending;
+
+  // Main loop fires when ship is in orbit at the correct waypoint (or no
+  // target required), cooldown is done, and nothing else is pending.
+  const atTarget =
+    !activeJob?.targetWaypoint ||
+    ship.nav.waypointSymbol === activeJob.targetWaypoint;
+
+  const shouldAutoExtract =
+    activeJob?.status === "running" &&
+    status === "IN_ORBIT" &&
+    atTarget &&
+    cooldownRemaining === 0 &&
+    !isAnyPending &&
+    !!currentWaypoint &&
+    canExtract(ship, wp);
 
   // ── Action runners ──────────────────────────────────────────────────────────
 
@@ -361,7 +686,6 @@ export default function NavControls({
       setPending(null);
     } else {
       router.refresh();
-      // pending is cleared by the ship-sync useEffect
     }
   }
 
@@ -371,7 +695,9 @@ export default function NavControls({
       result?: ActionResult;
       cooldown?: Cooldown;
       error?: string;
-    }>
+    }>,
+    onSuccess?: () => void,
+    onError?: (errorMsg: string) => void
   ) {
     setError(undefined);
     setPending(key);
@@ -379,6 +705,7 @@ export default function NavControls({
     if (res.error) {
       setError(res.error);
       setPending(null);
+      onError?.(res.error);
     } else {
       if (res.result) setLastResult(res.result);
       if (res.cooldown) {
@@ -386,8 +713,8 @@ export default function NavControls({
           Date.now() + res.cooldown.remainingSeconds * 1000
         );
       }
+      onSuccess?.();
       router.refresh();
-      // pending is cleared by the ship-sync useEffect
     }
   }
 
@@ -397,25 +724,179 @@ export default function NavControls({
     await run("flightMode", () => patchShipNav(ship.symbol, mode));
   }
 
-  // ── Capability flags ────────────────────────────────────────────────────────
+  // ── Auto-extract loop effects ───────────────────────────────────────────────
 
-  // currentWaypoint may be undefined only for IN_TRANSIT (where we don't show
-  // these buttons anyway). Safe to pass undefined — capability functions check
-  // nav.status first.
-  const wp = currentWaypoint as Waypoint; // only accessed when not IN_TRANSIT
+  // Navigate to mining target when ship is not at the right waypoint.
+  // Orbit first if DOCKED, then navigate.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!shouldNavigateToTarget || !activeJob?.targetWaypoint) return;
 
-  const showExtract = currentWaypoint ? canExtract(ship, wp) : false;
-  const showSiphon  = currentWaypoint ? canSiphon(ship, wp)  : false;
-  const showSurvey  = currentWaypoint ? canSurvey(ship, wp)  : false;
-  const showJump    = currentWaypoint ? canJump(ship, wp)     : false;
-  const showWarp    = canWarp(ship);
-  const showScan    = canScan(ship);
-  const showRefuel  = currentWaypoint ? canRefuel(ship, wp)  : false;
+    async function goToTarget() {
+      const target = activeJob!.targetWaypoint!;
 
-  // "Shown but disabled" — hardware qualifies but action not yet implemented.
-  const notImplJump = !showJump && currentWaypoint?.type === "JUMP_GATE" && status === "IN_ORBIT";
-  const notImplWarp = !showWarp && ship.nav.status === "IN_ORBIT";
-  const notImplScan = !showScan && ship.nav.status === "IN_ORBIT";
+      if (status === "DOCKED") {
+        // Orbit first, then the next shouldNavigateToTarget tick will navigate.
+        setPending("auto-nav");
+        const res = await orbitShip(ship.symbol);
+        if (res.error) {
+          setError(res.error);
+          setPending(null);
+        } else {
+          router.refresh();
+        }
+        return;
+      }
+
+      // IN_ORBIT → navigate
+      setPending("auto-nav");
+      const res = await navigateShip(ship.symbol, target);
+      if (res.error) {
+        setError(res.error);
+        setPending(null);
+      } else {
+        router.refresh();
+      }
+    }
+
+    goToTarget();
+  }, [shouldNavigateToTarget]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Arrival watcher: when IN_TRANSIT with an active job, refresh 500ms after
+  // the arrival timestamp so the loop resumes automatically.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!isTransit || !activeJob) return;
+
+    const arrivalMs = new Date(ship.nav.route.arrival).getTime();
+    const delay = Math.max(0, arrivalMs - Date.now()) + 500;
+
+    const id = setTimeout(() => {
+      router.refresh();
+    }, delay);
+
+    return () => clearTimeout(id);
+  }, [ship.nav.route.arrival, isTransit]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Main extraction loop.
+  // Branches:
+  //   A — no deliverSymbol → plain extract unchanged
+  //   B — deliverSymbol + valid bestSurvey → extractResourcesWithSurvey
+  //   C — deliverSymbol + no surveys → createSurvey if capable, else plain extract
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (!shouldAutoExtract || !activeJob) return;
+
+    // Stop condition 1: cargo full
+    if (ship.cargo.units >= ship.cargo.capacity) {
+      stopMiningJob(activeJob.id).then(() => router.refresh());
+      return;
+    }
+    // Stop condition 2: contract delivery met (live units from fresh contract)
+    if (
+      activeJob.deliverSymbol &&
+      liveTargetUnits !== null &&
+      inCargoUnits >= liveTargetUnits
+    ) {
+      stopMiningJob(activeJob.id).then(() => router.refresh());
+      return;
+    }
+
+    // Branch A: no deliverSymbol — plain extract
+    if (!activeJob.deliverSymbol) {
+      runExtraction(
+        "auto-extract",
+        () => extractResources(ship.symbol),
+        () => recordExtraction(activeJob.id),
+        () => stopMiningJob(activeJob.id).then(() => router.refresh())
+      );
+      return;
+    }
+
+    // Branches B & C: contract job — pick best survey
+    const bestSurvey = pickBestSurvey(surveys, activeJob.deliverSymbol);
+
+    if (bestSurvey) {
+      // Branch B: use survey
+      const apiSurvey = storedSurveyToApiSurvey(bestSurvey);
+      runExtraction(
+        "auto-extract",
+        () => extractResourcesWithSurvey(ship.symbol, apiSurvey),
+        () => recordExtraction(activeJob.id),
+        (errMsg) => {
+          // Survey exhaustion — remove and let next tick re-survey or plain extract
+          const isExhausted =
+            errMsg.toLowerCase().includes("exhaust") ||
+            errMsg.toLowerCase().includes("expir");
+          if (isExhausted) {
+            removeSurvey(bestSurvey.signature).then(() => {
+              setError(undefined); // clear exhaustion error — not fatal
+              router.refresh();
+            });
+          } else {
+            stopMiningJob(activeJob.id).then(() => router.refresh());
+          }
+        }
+      );
+      return;
+    }
+
+    // Branch C: no valid survey
+    const shipCanSurvey = !!currentWaypoint && canSurvey(ship, wp);
+    if (shipCanSurvey) {
+      // Re-survey at current waypoint
+      runExtraction(
+        "auto-survey",
+        () => createSurvey(ship.symbol),
+        () => {
+          // surveys are persisted inside createSurvey; router.refresh() in
+          // runExtraction will re-render with new surveys prop from ShipDetail.
+        },
+        () => stopMiningJob(activeJob.id).then(() => router.refresh())
+      );
+    } else {
+      // No surveyor — fall back to plain extract
+      runExtraction(
+        "auto-extract",
+        () => extractResources(ship.symbol),
+        () => recordExtraction(activeJob.id),
+        () => stopMiningJob(activeJob.id).then(() => router.refresh())
+      );
+    }
+  }, [shouldAutoExtract]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Guard: stop job if ship leaves orbit while running (e.g. manual navigate).
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (activeJob?.status === "running" && ship.nav.status !== "IN_ORBIT") {
+      // Don't stop when IN_TRANSIT with an active job — that's intentional
+      // (auto-navigation to target). The arrival watcher will resume the loop.
+      if (ship.nav.status !== "IN_TRANSIT") {
+        stopMiningJob(activeJob.id).then(() => router.refresh());
+      }
+    }
+  }, [ship.nav.status]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // ── Auto-extract handlers ───────────────────────────────────────────────────
+
+  async function handleStartJob(
+    contractId?: string,
+    deliverSymbol?: string
+  ) {
+    setError(undefined);
+    const res = await startMiningJob(ship.symbol, { contractId, deliverSymbol });
+    if (res.error) {
+      setError(res.error);
+    } else {
+      router.refresh();
+    }
+  }
+
+  async function handleStopJob() {
+    if (!activeJob) return;
+    await stopMiningJob(activeJob.id);
+    router.refresh();
+  }
 
   // ── Render ──────────────────────────────────────────────────────────────────
 
@@ -430,8 +911,8 @@ export default function NavControls({
         <ResultToast result={lastResult} onDismiss={() => setLastResult(null)} />
       )}
 
-      {/* Cooldown indicator */}
-      <CooldownIndicator seconds={cooldownRemaining} />
+      {/* Cooldown indicator (single-extraction mode only — loop has its own) */}
+      {!activeJob && <CooldownIndicator seconds={cooldownRemaining} />}
 
       {isTransit ? (
         <p className="font-mono text-xs text-yellow-400/70">
@@ -446,7 +927,6 @@ export default function NavControls({
             onChange={handleFlightModeChange}
           />
 
-          {/* Status-gated controls */}
           <div className="flex flex-col gap-4">
             {/* ── DOCKED actions ───────────────────────────────────────── */}
             {status === "DOCKED" && (
@@ -492,70 +972,72 @@ export default function NavControls({
                       pendingLabel="Docking…"
                     />
 
-                    {/* Extraction — only when hardware + waypoint match */}
-                    {showExtract && (
-                      <ActionButton
-                        onClick={() =>
-                          runExtraction("extract", () =>
-                            extractResources(ship.symbol)
-                          )
-                        }
-                        disabled={isAnyPending || isCooldown}
-                        pending={pending === "extract"}
-                        label="Extract"
-                        pendingLabel="Extracting…"
-                        variant="primary"
-                        title={
-                          isCooldown
-                            ? `Cooldown: ${cooldownRemaining}s`
-                            : undefined
-                        }
-                      />
+                    {/* Manual extraction — hidden while auto-extract job is running */}
+                    {!activeJob && (
+                      <>
+                        {showExtract && (
+                          <ActionButton
+                            onClick={() =>
+                              runExtraction("extract", () =>
+                                extractResources(ship.symbol)
+                              )
+                            }
+                            disabled={isAnyPending || isCooldown}
+                            pending={pending === "extract"}
+                            label="Extract"
+                            pendingLabel="Extracting…"
+                            variant="primary"
+                            title={
+                              isCooldown
+                                ? `Cooldown: ${cooldownRemaining}s`
+                                : undefined
+                            }
+                          />
+                        )}
+
+                        {showSiphon && (
+                          <ActionButton
+                            onClick={() =>
+                              runExtraction("siphon", () =>
+                                siphonResources(ship.symbol)
+                              )
+                            }
+                            disabled={isAnyPending || isCooldown}
+                            pending={pending === "siphon"}
+                            label="Siphon"
+                            pendingLabel="Siphoning…"
+                            variant="primary"
+                            title={
+                              isCooldown
+                                ? `Cooldown: ${cooldownRemaining}s`
+                                : undefined
+                            }
+                          />
+                        )}
+
+                        {showSurvey && (
+                          <ActionButton
+                            onClick={() =>
+                              runExtraction("survey", () =>
+                                createSurvey(ship.symbol)
+                              )
+                            }
+                            disabled={isAnyPending || isCooldown}
+                            pending={pending === "survey"}
+                            label="Survey"
+                            pendingLabel="Surveying…"
+                            title={
+                              isCooldown
+                                ? `Cooldown: ${cooldownRemaining}s`
+                                : undefined
+                            }
+                          />
+                        )}
+                      </>
                     )}
 
-                    {/* Siphon — gas giant only */}
-                    {showSiphon && (
-                      <ActionButton
-                        onClick={() =>
-                          runExtraction("siphon", () =>
-                            siphonResources(ship.symbol)
-                          )
-                        }
-                        disabled={isAnyPending || isCooldown}
-                        pending={pending === "siphon"}
-                        label="Siphon"
-                        pendingLabel="Siphoning…"
-                        variant="primary"
-                        title={
-                          isCooldown
-                            ? `Cooldown: ${cooldownRemaining}s`
-                            : undefined
-                        }
-                      />
-                    )}
-
-                    {/* Survey */}
-                    {showSurvey && (
-                      <ActionButton
-                        onClick={() =>
-                          runExtraction("survey", () =>
-                            createSurvey(ship.symbol)
-                          )
-                        }
-                        disabled={isAnyPending || isCooldown}
-                        pending={pending === "survey"}
-                        label="Survey"
-                        pendingLabel="Surveying…"
-                        title={
-                          isCooldown
-                            ? `Cooldown: ${cooldownRemaining}s`
-                            : undefined
-                        }
-                      />
-                    )}
-
-                    {/* Jump — shown but disabled (not yet implemented) */}
-                    {(showJump || notImplJump) && (
+                    {/* Shown-but-disabled: hardware present, not yet implemented */}
+                    {(showJump || dimJump) && (
                       <ActionButton
                         disabled
                         pending={false}
@@ -565,9 +1047,7 @@ export default function NavControls({
                         title="Jump gate navigation not yet implemented"
                       />
                     )}
-
-                    {/* Warp — shown but disabled */}
-                    {(showWarp || notImplWarp) && (
+                    {(showWarp || dimWarp) && (
                       <ActionButton
                         disabled
                         pending={false}
@@ -577,9 +1057,7 @@ export default function NavControls({
                         title="Warp drive navigation not yet implemented"
                       />
                     )}
-
-                    {/* Scan — shown but disabled */}
-                    {(showScan || notImplScan) && (
+                    {(showScan || dimScan) && (
                       <ActionButton
                         disabled
                         pending={false}
@@ -591,6 +1069,26 @@ export default function NavControls({
                     )}
                   </div>
                 </div>
+
+                {/* Auto-extract panel — shown whenever the ship can extract */}
+                {showExtract && (
+                  <AutoExtractPanel
+                    ship={ship}
+                    activeJob={activeJob}
+                    activeJobContract={activeJobContract}
+                    liveTargetUnits={liveTargetUnits}
+                    inCargoUnits={inCargoUnits}
+                    cooldownRemaining={cooldownRemaining}
+                    isExtracting={pending === "auto-extract"}
+                    isSurveying={pending === "auto-survey"}
+                    isNavigating={pending === "auto-nav"}
+                    acceptedContracts={acceptedContracts}
+                    surveys={surveys}
+                    onStart={handleStartJob}
+                    onStop={handleStopJob}
+                    error={error}
+                  />
+                )}
 
                 {/* Navigate picker */}
                 <NavigatePicker
@@ -612,7 +1110,8 @@ export default function NavControls({
         </>
       )}
 
-      {error && <ErrorLine message={error} />}
+      {/* Top-level error (non-job errors only — job errors surface inside the panel) */}
+      {!activeJob && error && <ErrorLine message={error} />}
     </div>
   );
 }

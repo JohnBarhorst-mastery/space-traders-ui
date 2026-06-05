@@ -1,6 +1,6 @@
 import "server-only";
 
-import { eq, desc } from "drizzle-orm";
+import { eq, desc, gt } from "drizzle-orm";
 import { db } from "./client";
 import { marketSnapshots } from "./schema";
 import type { components } from "@/lib/api/types";
@@ -26,20 +26,30 @@ export function saveMarketSnapshot(market: Market): void {
 /**
  * Retrieve the most recent Market snapshot for a waypoint from SQLite.
  *
- * Returns null if no snapshot exists (first visit or post-reset).
- * Callers should prefer the live API response; use this only as a fallback.
+ * Only returns a snapshot that was taken after `resetDate` — pre-reset
+ * snapshots would contain wrong-universe trade goods (e.g. fuel sources that
+ * no longer exist) and must be treated as a cache miss.
+ *
+ * Returns null if no post-reset snapshot exists.
  */
 export function getLatestMarketSnapshot(
-  waypointSymbol: string
+  waypointSymbol: string,
+  resetDate: Date
 ): Market | null {
   const row = db
     .select()
     .from(marketSnapshots)
-    .where(eq(marketSnapshots.waypointSymbol, waypointSymbol))
+    .where(
+      eq(marketSnapshots.waypointSymbol, waypointSymbol)
+    )
     .orderBy(desc(marketSnapshots.snapshotAt))
     .limit(1)
     .get();
 
   if (!row) return null;
+
+  // Reject snapshots taken before the last reset
+  if (row.snapshotAt <= resetDate.getTime()) return null;
+
   return JSON.parse(row.data) as Market;
 }

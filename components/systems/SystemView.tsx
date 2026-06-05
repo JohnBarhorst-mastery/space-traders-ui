@@ -1,138 +1,11 @@
 import Link from "next/link";
 import { getSystemWaypoints, getMyShips, getMyContracts } from "@/lib/dal";
 import SystemMapClient from "./SystemMapClient";
-import type { components } from "@/lib/api/types";
+import WaypointItem from "./WaypointItem";
+import type { ShipsByWaypoint, ContractsByWaypoint } from "./types";
 
-type Waypoint = components["schemas"]["Waypoint"];
-type WaypointType = components["schemas"]["WaypointType"];
-
-// ─── Overlay types (shared with SystemMapClient / SystemMap) ──────────────────
-
-export interface ShipInfo {
-  shortName: string;
-  status: "DOCKED" | "IN_ORBIT" | "IN_TRANSIT";
-}
-
-export interface ContractInfo {
-  tradeSymbol: string;
-  remaining: number;
-}
-
-export type ShipsByWaypoint     = Record<string, ShipInfo[]>;
-export type ContractsByWaypoint = Record<string, ContractInfo[]>;
-
-// ─── Helpers ─────────────────────────────────────────────────────────────────
-
-const TYPE_LABEL: Record<WaypointType, string> = {
-  PLANET:                  "Planet",
-  GAS_GIANT:               "Gas Giant",
-  MOON:                    "Moon",
-  ORBITAL_STATION:         "Orbital Station",
-  JUMP_GATE:               "Jump Gate",
-  ASTEROID_FIELD:          "Asteroid Field",
-  ASTEROID:                "Asteroid",
-  ENGINEERED_ASTEROID:     "Engineered Asteroid",
-  ASTEROID_BASE:           "Asteroid Base",
-  NEBULA:                  "Nebula",
-  DEBRIS_FIELD:            "Debris Field",
-  GRAVITY_WELL:            "Gravity Well",
-  ARTIFICIAL_GRAVITY_WELL: "Artificial Gravity Well",
-  FUEL_STATION:            "Fuel Station",
-};
-
-// ─── WaypointRow ─────────────────────────────────────────────────────────────
-
-function TraitBadge({ name }: { name: string }) {
-  return (
-    <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700/60 text-zinc-400 whitespace-nowrap">
-      {name}
-    </span>
-  );
-}
-
-function WaypointRow({
-  wp,
-  ships,
-  contracts,
-}: {
-  wp: Waypoint;
-  ships: ShipInfo[];
-  contracts: ContractInfo[];
-}) {
-  const traits = wp.traits.slice(0, 4);
-  const extra  = wp.traits.length - traits.length;
-
-  return (
-    <div
-      id={`wp-${wp.symbol}`}
-      className="flex flex-col sm:flex-row sm:items-center gap-2 py-3 border-b border-zinc-800 last:border-0 scroll-mt-4"
-    >
-      {/* Symbol + type */}
-      <div className="flex flex-col gap-0.5 sm:w-56 shrink-0">
-        <span className="font-mono text-xs font-semibold text-zinc-100 tracking-wide">
-          {wp.symbol}
-        </span>
-        <span className="font-mono text-xs text-zinc-500">
-          {TYPE_LABEL[wp.type] ?? wp.type}
-        </span>
-      </div>
-
-      {/* Coordinates */}
-      <div className="sm:w-24 shrink-0">
-        <span className="font-mono text-xs text-zinc-500">
-          ({wp.x}, {wp.y})
-        </span>
-      </div>
-
-      {/* Traits + overlays */}
-      <div className="flex flex-wrap gap-1 flex-1">
-        {traits.map((t) => (
-          <TraitBadge key={t.symbol} name={t.name} />
-        ))}
-        {extra > 0 && (
-          <span className="font-mono text-xs text-zinc-600 self-center">
-            +{extra} more
-          </span>
-        )}
-        {wp.isUnderConstruction && (
-          <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-yellow-400/10 border border-yellow-400/20 text-yellow-400 whitespace-nowrap">
-            Under Construction
-          </span>
-        )}
-
-        {/* Ship indicator */}
-        {ships.length === 1 && (
-          <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700/60 text-zinc-300 whitespace-nowrap">
-            🚀 {ships[0].shortName}
-            {ships[0].status === "IN_TRANSIT" ? " ➡️" : ""}
-          </span>
-        )}
-        {ships.length > 1 && (
-          <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700/60 text-zinc-300 whitespace-nowrap">
-            🚀 ×{ships.length}
-          </span>
-        )}
-
-        {/* Contract delivery indicator */}
-        {contracts.length > 0 && (
-          <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700/60 text-zinc-300 whitespace-nowrap">
-            📜
-          </span>
-        )}
-
-        {/* Market link — shown when the waypoint has the Marketplace trait */}
-        {wp.traits.some((t) => t.symbol === "MARKETPLACE") && (
-          <Link
-            href={`/markets/${wp.symbol}`}
-            className="font-mono text-xs px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700/60 text-green-400/80 hover:text-green-400 hover:border-green-400/30 transition-colors whitespace-nowrap"
-          >
-            Market →
-          </Link>
-        )}
-      </div>
-    </div>
-  );
-}
+export type { ShipsByWaypoint, ContractsByWaypoint };
+export type { ShipInfo, ContractInfo } from "./types";
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
@@ -220,7 +93,7 @@ export default async function SystemView({
         ) : (
           <div>
             {waypoints.map((wp) => (
-              <WaypointRow
+              <WaypointItem
                 key={wp.symbol}
                 wp={wp}
                 ships={shipsByWaypoint[wp.symbol] ?? []}

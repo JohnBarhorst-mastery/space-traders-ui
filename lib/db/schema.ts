@@ -45,3 +45,92 @@ export const appMeta = sqliteTable("app_meta", {
   key: text("key").primaryKey(),
   value: text("value").notNull(),
 });
+
+/**
+ * Cached System data (galactic coordinates, type, etc.).
+ *
+ * System positions are static within a server reset cycle.
+ * Coordinates are stored as proper columns for routing distance calculations.
+ * TTL: 1 day.
+ */
+export const systems = sqliteTable("systems", {
+  /** e.g. "X1-ABCD" */
+  symbol: text("symbol").primaryKey(),
+  /** e.g. "X1" */
+  sectorSymbol: text("sector_symbol").notNull(),
+  /** SystemType enum value */
+  type: text("type").notNull(),
+  /** Galactic x coordinate */
+  x: integer("x").notNull(),
+  /** Galactic y coordinate */
+  y: integer("y").notNull(),
+  /** Full serialized System JSON */
+  data: text("data").notNull(),
+  /** Unix timestamp (ms) when this row was written */
+  cachedAt: integer("cached_at").notNull(),
+});
+
+/**
+ * Cached jump gate connection lists.
+ *
+ * Each row stores the array of connected waypoint symbols for a JUMP_GATE
+ * waypoint. Connections can change (during server reset cycles), so TTL is 1 day.
+ */
+export const jumpGates = sqliteTable("jump_gates", {
+  /** Waypoint symbol of the jump gate (e.g. "X1-ABCD-JG01") */
+  symbol: text("symbol").primaryKey(),
+  /** JSON-serialized string[] of connected waypoint symbols */
+  connections: text("connections").notNull(),
+  /** Unix timestamp (ms) when this row was written */
+  cachedAt: integer("cached_at").notNull(),
+});
+
+/**
+ * Persistent auto-extract jobs.
+ *
+ * One row per active job; status transitions from 'running' → 'stopped'.
+ * Only one 'running' row per ship_symbol is allowed (enforced in the start action).
+ *
+ * No target_units column — remaining delivery units are always fetched live
+ * from the SpaceTraders API so partial deliveries during a run are reflected.
+ */
+export const miningJobs = sqliteTable("mining_jobs", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  /** Ship performing the extraction */
+  shipSymbol: text("ship_symbol").notNull(),
+  /** Contract to mine for — null means stop only on cargo full */
+  contractId: text("contract_id"),
+  /** Trade symbol of the good to accumulate (e.g. "IRON_ORE") */
+  deliverSymbol: text("deliver_symbol"),
+  /** Waypoint symbol of the validated mining target (computed at job start) */
+  targetWaypoint: text("target_waypoint"),
+  /** 'running' | 'stopped' */
+  status: text("status").notNull(),
+  /** Total extractions performed — persists across browser reloads */
+  extractions: integer("extractions").notNull(),
+  /** Unix ms */
+  createdAt: integer("created_at").notNull(),
+  /** Unix ms — updated on each extraction and on stop */
+  updatedAt: integer("updated_at").notNull(),
+});
+
+/**
+ * Survey results from POST /my/ships/{shipSymbol}/survey.
+ *
+ * Surveys are shared across all ships (any surveyor can create surveys for any
+ * extractor to use). Expired rows are cleaned up on each extraction loop tick.
+ */
+export const surveys = sqliteTable("surveys", {
+  /** Unique survey identifier — used as the extraction key */
+  signature: text("signature").primaryKey(),
+  /** Waypoint the survey was taken at — indexed for fast lookups */
+  waypointSymbol: text("waypoint_symbol").notNull(),
+  /** JSON-serialized SurveyDeposit[] — e.g. [{"symbol":"IRON_ORE"},…] */
+  deposits: text("deposits").notNull(),
+  /** Unix ms when the survey expires (from API expiration ISO string) */
+  expiration: integer("expiration").notNull(),
+  /** Size tier: SMALL | MODERATE | LARGE */
+  size: text("size").notNull(),
+  /** Unix ms when this row was written */
+  createdAt: integer("created_at").notNull(),
+});

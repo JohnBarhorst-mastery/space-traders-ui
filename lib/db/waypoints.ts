@@ -2,35 +2,50 @@ import "server-only";
 
 import { eq, and, gt, sql } from "drizzle-orm";
 import { db } from "./client";
-import { waypoints as waypointsTable } from "./schema";
+import { waypoints as waypointsTable, appMeta } from "./schema";
 import type { components } from "@/lib/api/types";
 
 type Waypoint = components["schemas"]["Waypoint"];
 
-/** 7 days in milliseconds — aligns with SpaceTraders weekly server reset cycle */
-const DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+/** app_meta key prefix for waypoint completion markers */
+const COMPLETE_KEY = (systemSymbol: string) =>
+  `waypoints_complete:${systemSymbol}`;
 
 /**
  * Read all cached waypoints for a system from SQLite.
  *
- * Returns the full Waypoint array if the cache is fresh (within TTL),
- * or `null` if there is a cache miss or the data is expired.
+ * Uses a two-part freshness check:
+ *   1. Completion marker in app_meta — confirms a full paginated fetch has been
+ *      stored (guards against partial caches from interrupted fetches).
+ *   2. Marker timestamp > resetDate.getTime() — confirms data is from the
+ *      current reset cycle (not pre-reset stale rows).
+ *
+ * Returns the full Waypoint array on a fresh complete hit, or `null` on miss.
  */
 export function getCachedSystemWaypoints(
   systemSymbol: string,
-  ttlMs: number = DEFAULT_TTL_MS
+  resetDate: Date
 ): Waypoint[] | null {
-  const cutoff = Date.now() - ttlMs;
+  // 1. Check completion marker
+  const markerRow = db
+    .select()
+    .from(appMeta)
+    .where(eq(appMeta.key, COMPLETE_KEY(systemSymbol)))
+    .get();
 
+  if (!markerRow) return null;
+
+  const markerTs = parseInt(markerRow.value, 10);
+  if (isNaN(markerTs) || markerTs <= resetDate.getTime()) {
+    // Marker is missing, unparseable, or predates the last reset
+    return null;
+  }
+
+  // 2. Return the waypoint rows for this system
   const rows = db
     .select()
     .from(waypointsTable)
-    .where(
-      and(
-        eq(waypointsTable.systemSymbol, systemSymbol),
-        gt(waypointsTable.cachedAt, cutoff)
-      )
-    )
+    .where(eq(waypointsTable.systemSymbol, systemSymbol))
     .all();
 
   if (rows.length === 0) return null;
@@ -39,7 +54,11 @@ export function getCachedSystemWaypoints(
 }
 
 /**
- * Write (upsert) a batch of waypoints into the SQLite cache.
+ * Write (upsert) a batch of waypoints into the SQLite cache AND write the
+ * completion marker to app_meta.
+ *
+ * This should only be called after a full paginated fetch completes so the
+ * completion marker accurately reflects that all waypoints are stored.
  *
  * Uses INSERT OR REPLACE so stale rows are overwritten cleanly.
  * All rows in the batch share the same `cachedAt` timestamp.
@@ -48,9 +67,9 @@ export function setCachedSystemWaypoints(waypoints: Waypoint[]): void {
   if (waypoints.length === 0) return;
 
   const now = Date.now();
+  const systemSymbol = waypoints[0].systemSymbol;
 
-  // Drizzle's insert().values() accepts an array — executes as a single
-  // prepared statement with multiple value sets (better-sqlite3 batching).
+  // Upsert all waypoints
   db.insert(waypointsTable)
     .values(
       waypoints.map((wp) => ({
@@ -72,6 +91,16 @@ export function setCachedSystemWaypoints(waypoints: Waypoint[]): void {
         data: sql`excluded.data`,
         cachedAt: sql`excluded.cached_at`,
       },
+    })
+    .run();
+
+  // Write completion marker — signals that all pages have been stored.
+  // getCachedSystemWaypoints checks this marker (not row count) for freshness.
+  db.insert(appMeta)
+    .values({ key: COMPLETE_KEY(systemSymbol), value: now.toString() })
+    .onConflictDoUpdate({
+      target: appMeta.key,
+      set: { value: now.toString() },
     })
     .run();
 }

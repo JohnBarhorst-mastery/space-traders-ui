@@ -3,7 +3,9 @@
 import { updateTag } from "next/cache";
 import { createApiClient } from "@/lib/api/client";
 import { formatApiError } from "@/lib/api/error";
+import { saveSurveys } from "@/lib/db/surveys";
 import type { components } from "@/lib/api/types";
+import type { LegType } from "@/lib/routing";
 
 type ShipNavFlightMode = components["schemas"]["ShipNavFlightMode"];
 type Cooldown = components["schemas"]["Cooldown"];
@@ -203,6 +205,9 @@ export async function siphonResources(
  * Survey the current waypoint to generate targeted extraction deposits.
  * Requires: IN_ORBIT, extractable waypoint type, MOUNT_SURVEYOR_*.
  * Places the ship on cooldown.
+ *
+ * Surveys are persisted to SQLite so they survive page refreshes and can
+ * be shared with other ships in the fleet.
  */
 export async function createSurvey(
   shipSymbol: string
@@ -216,6 +221,9 @@ export async function createSurvey(
 
   if (error) return { error: formatApiError(error) };
 
+  // Persist all returned surveys to SQLite before returning.
+  saveSurveys(data.data.surveys);
+
   // Survey does not change ship state directly (no cargo mutation), so we only
   // need to bust ships to refresh the cooldown counter.
   updateTag("my-ships");
@@ -226,4 +234,111 @@ export async function createSurvey(
     },
     cooldown: data.data.cooldown,
   };
+}
+
+/**
+ * Extract resources using a targeted survey.
+ * Requires: IN_ORBIT, extractable waypoint type, MOUNT_MINING_LASER_*.
+ * Places the ship on cooldown.
+ *
+ * The survey must match the current waypoint's symbol — the API enforces this.
+ * On survey exhaustion (API error containing "exhaust" or "expir"), the caller
+ * is responsible for removing the survey from SQLite via `removeSurvey`.
+ */
+export async function extractResourcesWithSurvey(
+  shipSymbol: string,
+  survey: Survey
+): Promise<ExtractionResponse> {
+  const client = createApiClient(getToken());
+
+  const { data, error } = await client.POST(
+    "/my/ships/{shipSymbol}/extract/survey",
+    {
+      params: { path: { shipSymbol } },
+      body: survey,
+    }
+  );
+
+  if (error) return { error: formatApiError(error) };
+
+  updateTag("my-ships");
+  return {
+    result: {
+      type: "extract",
+      symbol: data.data.extraction.yield.symbol,
+      units: data.data.extraction.yield.units,
+    },
+    cooldown: data.data.cooldown,
+  };
+}
+
+/**
+ * Warp a ship to a waypoint in another star system.
+ * Requires: IN_ORBIT, MODULE_WARP_DRIVE_* installed, sufficient fuel.
+ * Returns IN_TRANSIT with nav.route.arrival set.
+ */
+export async function warpShip(
+  shipSymbol: string,
+  waypointSymbol: string
+): Promise<{ error?: string }> {
+  const client = createApiClient(getToken());
+
+  const { error } = await client.POST("/my/ships/{shipSymbol}/warp", {
+    params: { path: { shipSymbol } },
+    body: { waypointSymbol },
+  });
+
+  if (error) return { error: formatApiError(error) };
+
+  updateTag("my-ships");
+  return {};
+}
+
+/**
+ * Jump a ship to a connected waypoint via a jump gate.
+ * Requires: IN_ORBIT, JUMP_GATE waypoint type, gate must be connected to destination.
+ * Jump is instantaneous but places the ship on cooldown.
+ * Consumes 1 unit of ANTIMATTER from the local market.
+ */
+export async function jumpShip(
+  shipSymbol: string,
+  waypointSymbol: string
+): Promise<{ error?: string }> {
+  const client = createApiClient(getToken());
+
+  const { error } = await client.POST("/my/ships/{shipSymbol}/jump", {
+    params: { path: { shipSymbol } },
+    body: { waypointSymbol },
+  });
+
+  if (error) return { error: formatApiError(error) };
+
+  updateTag("my-ships");
+  return {};
+}
+
+/**
+ * Dispatch a ship toward a destination waypoint using the specified leg type.
+ *
+ * This sends the FIRST leg of a multi-hop route. For multi-stop routes
+ * (e.g. navigate to fuel source, then navigate to destination), the caller
+ * must dispatch subsequent legs manually after each arrival.
+ *
+ * - "navigate": intra-system, uses POST /navigate
+ * - "warp": cross-system, uses POST /warp (requires warp drive)
+ * - "jump": cross-system, uses POST /jump (requires jump gate)
+ */
+export async function sendShipToWaypoint(
+  shipSymbol: string,
+  waypointSymbol: string,
+  legType: LegType
+): Promise<{ error?: string }> {
+  switch (legType) {
+    case "navigate":
+      return navigateShip(shipSymbol, waypointSymbol);
+    case "warp":
+      return warpShip(shipSymbol, waypointSymbol);
+    case "jump":
+      return jumpShip(shipSymbol, waypointSymbol);
+  }
 }

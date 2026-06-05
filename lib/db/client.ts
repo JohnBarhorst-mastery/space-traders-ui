@@ -29,6 +29,10 @@ function createDb(): BetterSQLite3Database<typeof schema> {
   // Enable WAL mode for better read/write concurrency.
   sqlite.pragma("journal_mode = WAL");
 
+  // Wait up to 5 s when the database is busy (e.g. during Next.js builds
+  // where multiple worker processes open the same file simultaneously).
+  sqlite.pragma("busy_timeout = 5000");
+
   const db = drizzle(sqlite, { schema });
 
   // Create tables if they don't exist yet.
@@ -62,7 +66,58 @@ function createDb(): BetterSQLite3Database<typeof schema> {
       key   TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS mining_jobs (
+      id             INTEGER PRIMARY KEY AUTOINCREMENT,
+      ship_symbol    TEXT    NOT NULL,
+      contract_id    TEXT,
+      deliver_symbol TEXT,
+      target_waypoint TEXT,
+      status         TEXT    NOT NULL DEFAULT 'running',
+      extractions    INTEGER NOT NULL DEFAULT 0,
+      created_at     INTEGER NOT NULL,
+      updated_at     INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_mining_jobs_ship
+      ON mining_jobs (ship_symbol, status);
+
+    CREATE TABLE IF NOT EXISTS surveys (
+      signature        TEXT    PRIMARY KEY,
+      waypoint_symbol  TEXT    NOT NULL,
+      deposits         TEXT    NOT NULL,
+      expiration       INTEGER NOT NULL,
+      size             TEXT    NOT NULL,
+      created_at       INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_surveys_waypoint
+      ON surveys (waypoint_symbol);
+    CREATE INDEX IF NOT EXISTS idx_surveys_expiration
+      ON surveys (expiration);
+
+    CREATE TABLE IF NOT EXISTS systems (
+      symbol        TEXT    PRIMARY KEY,
+      sector_symbol TEXT    NOT NULL,
+      type          TEXT    NOT NULL,
+      x             INTEGER NOT NULL,
+      y             INTEGER NOT NULL,
+      data          TEXT    NOT NULL,
+      cached_at     INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS jump_gates (
+      symbol      TEXT    PRIMARY KEY,
+      connections TEXT    NOT NULL,
+      cached_at   INTEGER NOT NULL
+    );
   `);
+
+  // Idempotent column migration: add target_waypoint to mining_jobs if absent.
+  // SQLite does not support IF NOT EXISTS on ALTER TABLE; use try/catch instead.
+  try {
+    sqlite.exec(`ALTER TABLE mining_jobs ADD COLUMN target_waypoint TEXT`);
+  } catch {
+    // Column already exists — safe to ignore.
+  }
 
   return db;
 }

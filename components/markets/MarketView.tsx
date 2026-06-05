@@ -1,6 +1,8 @@
+import { Suspense } from "react";
 import Link from "next/link";
 import { getMarket, getMyShips } from "@/lib/dal";
 import TradePanel from "./TradePanel";
+import ShipRoutingSection from "./ShipRoutingSection";
 import type { components } from "@/lib/api/types";
 
 type Market = components["schemas"]["Market"];
@@ -277,6 +279,26 @@ function TransactionsTable({
   );
 }
 
+// ─── Send ship panel skeleton ─────────────────────────────────────────────────
+
+function SendShipPanelSkeleton() {
+  return (
+    <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5 flex flex-col gap-3 animate-pulse">
+      <div className="h-3 w-32 bg-zinc-800 rounded" />
+      {[0, 1].map((i) => (
+        <div key={i} className="flex flex-col gap-2 py-3 border-b border-zinc-800 last:border-0">
+          <div className="flex items-center gap-2">
+            <div className="h-4 w-20 bg-zinc-800 rounded" />
+            <div className="h-4 w-16 bg-zinc-800 rounded" />
+          </div>
+          <div className="h-3 w-48 bg-zinc-800 rounded" />
+          <div className="h-7 w-28 bg-zinc-800 rounded" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
 export default async function MarketView({
@@ -304,6 +326,12 @@ export default async function MarketView({
       cargoCapacity: s.cargo.capacity,
       cargoInventory: s.cargo.inventory,
     }));
+
+  // Ships NOT currently at this waypoint — candidates for routing
+  const remoteShips = ships.filter(
+    (s) =>
+      !(s.nav.waypointSymbol === waypointSymbol && s.nav.status === "DOCKED")
+  );
 
   const hasLivePrices = (market.tradeGoods?.length ?? 0) > 0;
   const hasTransactions = (market.transactions?.length ?? 0) > 0;
@@ -367,6 +395,16 @@ export default async function MarketView({
         <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5">
           <TransactionsTable transactions={market.transactions!} />
         </div>
+      )}
+
+      {/* ── Send a ship here (streams in via Suspense) ───────────────── */}
+      {remoteShips.length > 0 && (
+        <Suspense fallback={<SendShipPanelSkeleton />}>
+          <ShipRoutingSection
+            ships={remoteShips}
+            waypointSymbol={waypointSymbol}
+          />
+        </Suspense>
       )}
     </div>
   );

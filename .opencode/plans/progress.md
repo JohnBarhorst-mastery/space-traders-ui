@@ -266,8 +266,8 @@ app/ships/[shipSymbol]/error.tsx       ← last resort: full page
 ## Next steps (prioritized)
 
 - [x] P2 — Market view + buy/sell cargo ✓
-- [ ] P3 — Contract delivery action (ship docked at destination with goods)
-- [ ] P4 — Mining / resource extraction (extract, survey, siphon)
+- [x] Fix `getSystemWaypoints` pagination — `limit` now optional; callers that omit it receive all waypoints ✓
+- [ ] P3 — Contract delivery action (ship docked at destination with goods) — being handled separately
 - [ ] P5 — Shipyard + ship purchase
 - [ ] P6 — Ship outfitting (install/remove mounts & modules)
 - [ ] Agent events display in Agent tab
@@ -349,4 +349,168 @@ app/ships/[shipSymbol]/error.tsx       ← last resort: full page
 - Refuel moved behind `canRefuel` gate — no longer shown for ships at non-marketplace waypoints or already full
 
 **Build:** `✓ Compiled successfully` — no type errors, all routes still PPR.
+
+### 13. Auto-extract loop with SQLite persistence
+
+**Goal:** Repeatedly extract resources until cargo is full or a contract delivery term is satisfied. Persists across browser reloads via SQLite; loop is client-driven.
+
+**New files:**
+- `lib/db/schema.ts` — added `miningJobs` Drizzle table: `id`, `shipSymbol`, `contractId?`, `deliverSymbol?`, `status` ('running'|'stopped'), `extractions` (persisted count), `createdAt`, `updatedAt`. No `targetUnits` column — always derived live from contract.
+- `lib/db/client.ts` — added `CREATE TABLE IF NOT EXISTS mining_jobs` + index `(ship_symbol, status)` to startup SQL block.
+- `lib/db/mining-jobs.ts` — synchronous better-sqlite3 helpers: `getActiveMiningJob(shipSymbol)`, `createMiningJob(params)`, `stopMiningJobById(id)`, `incrementJobExtractions(id)` (uses `sql\`extractions + 1\`` to avoid race).
+- `lib/actions/mining.ts` — server actions: `startMiningJob(shipSymbol, { contractId?, deliverSymbol? })`, `stopMiningJob(jobId)`, `recordExtraction(jobId)`.
+
+**Modified files:**
+- `components/ships/ShipDetail.tsx`:
+  - Imports `getActiveMiningJob`, `canExtract`, `getMyContracts`.
+  - Synchronous `getActiveMiningJob(shipSymbol)` — no await.
+  - Fetches contracts when: active job has a `contractId` (live target units) OR ship canExtract + no job (creation form dropdown).
+  - Filters `acceptedContracts` as `c.accepted && !c.fulfilled && deliver terms remain` — NOTE: Contract OAS type uses `accepted: boolean` + `fulfilled: boolean`, not a `status` field.
+  - Passes `activeJob`, `activeJobContract`, `acceptedContracts` to `NavControls`.
+- `components/ships/NavControls.tsx`:
+  - New props: `activeJob: MiningJob | null`, `activeJobContract: Contract | null`, `acceptedContracts: Contract[]`.
+  - `liveTargetUnits` — derived each render from `activeJobContract.terms.deliver` (option 2: always fresh).
+  - `inCargoUnits` — `cargo.inventory.find(deliverSymbol)?.units`.
+  - `shouldAutoExtract` — `running && IN_ORBIT && cooldown=0 && !pending && canExtract`.
+  - `useEffect([shouldAutoExtract])` — checks stop conditions (cargo full; contract met), then fires `runExtraction("auto-extract", ...)`.
+  - `useEffect([ship.nav.status])` — stops job if ship leaves orbit.
+  - `runExtraction` updated: accepts `onSuccess` + `onError` callbacks; `onError` stops the job on API failure (e.g. 4218 cargo full).
+  - Manual Extract/Siphon/Survey buttons hidden while auto-extract job is running.
+  - `AutoExtractPanel` sub-component:
+    - **Running**: pulsing indicator, extraction count, cargo ratio, cooldown/extracting status, optional contract delivery progress bar, Stop button.
+    - **Creation form**: disclosure toggle (`▸ Auto-Extract`); single dropdown: `— stop when cargo full —` plus one option per contract×delivery-term (`PROCUREMENT: 30× IRON_ORE → X1-AB-C1 (12 remaining)`); Start button.
+  - `buildDropdownOptions(acceptedContracts)` — flattens contract×term into `{value: "contractId::tradeSymbol", label}[]`.
+
+**Reload data flow:**
+1. `ShipDetail` reads `activeJob` from SQLite (sync) — job persists across reloads.
+2. Passes `activeJob` + live contract to `NavControls`.
+3. `NavControls` initializes `cooldownExpiry` from `ship.cooldown.remainingSeconds`.
+4. When countdown hits 0, `shouldAutoExtract` flips true → effect fires → extracts → `recordExtraction` → `router.refresh()` → repeat.
+
+**Key decisions:**
+- Contract filtered with `c.accepted && !c.fulfilled` — not `c.status` (that field doesn't exist in OAS).
+- `contract.terms.deliver` is optional in OAS — always access as `?? []`.
+- Cooldown indicator hidden in auto-extract mode (panel shows its own "next in Xs" status).
+- Only one running job per ship enforced in `startMiningJob` server action.
+
+### 14. Routing engine + SendShipPanel (`/markets/[waypointSymbol]`)
+
+**Goal:** From any market page, show all non-docked ships with a computed route to that market, and a "Send" button that dispatches the first leg.
+
+**New files:**
+- `lib/db/systems.ts` — `getCachedSystem(symbol, ttlMs?)` + `setCachedSystem(system)`; 1-day TTL; stores full System JSON blob in SQLite
+- `lib/db/jump-gates.ts` — `getCachedJumpGate(symbol, ttlMs?)` + `setCachedJumpGate(symbol, connections[])`; 1-day TTL; stores connections as JSON string array
+- `lib/api/queries/jump-gate.ts` — `getJumpGate(token, systemSymbol, waypointSymbol)`: SQLite-first, falls back to `GET /systems/{s}/waypoints/{w}/jump-gate`
+- `lib/routing.ts` — full routing engine (see below)
+- `components/markets/SendShipPanel.tsx` — `'use client'`; ship list with route summaries + Send buttons
+- `components/markets/ShipRoutingSection.tsx` — async server component; runs `findRoute` in parallel for all non-docked ships; renders `<SendShipPanel>`
+
+**Modified files:**
+- `lib/db/schema.ts` — added `systems` + `jumpGates` Drizzle table definitions
+- `lib/db/client.ts` — added `CREATE TABLE IF NOT EXISTS systems` + `jump_gates` to startup SQL block
+- `lib/api/queries/systems.ts` — added `getSystem(token, systemSymbol)`: SQLite-first (1-day TTL), falls back to `GET /systems/{systemSymbol}`
+- `lib/dal.ts` — added `getSystem(systemSymbol)` + `getJumpGate(waypointSymbol)` React.cache wrappers
+- `lib/actions/ships.ts` — added `warpShip`, `jumpShip`, `sendShipToWaypoint(symbol, waypointSymbol, legType)`
+- `components/markets/MarketView.tsx` — computes `remoteShips` (non-docked ships); wraps `<ShipRoutingSection>` in `<Suspense fallback={<SendShipPanelSkeleton />}>`; added `SendShipPanelSkeleton` component
+
+**Routing engine (`lib/routing.ts`) — key design:**
+- `findRoute(token, ship, destinationWaypointSymbol) → Promise<RouteResult>`
+- Types: `LegType = "navigate" | "warp" | "jump"`, `RouteLeg`, `RouteResult`
+- **Same system**: Dijkstra with state `(waypointSymbol, fuelLevel)`; edges = navigate legs; at fuel-source nodes fuel resets to capacity; DRIFT (1 fuel) is unconditional fallback; minimizes total seconds
+- **Fuel source detection** (SQLite-only, no live API): `FUEL_STATION` type always; `MARKETPLACE` trait + SQLite market snapshot includes FUEL export/exchange
+- **Cross-system via jump** (preferred): find JUMP_GATE waypoints in origin system → fetch connections → if dest system is directly connected: navigate to gate (same-system Dijkstra) + jump leg + navigate within dest system; jump travelSecs = `round(15 + 0.3 × galacticDist)`
+- **Cross-system via warp** (fallback, requires `MODULE_WARP_DRIVE_*`): galactic distance from `System.x/y`; warp time = `round(round(max(1,d)) × (warpMult/engineSpeed) + 15)`; warp multipliers: CRUISE=50, DRIFT=300, BURN=25, STEALTH=60
+- Only direct jump connections (one hop); multi-hop BFS deferred
+- Returns `viable: false` if no path found (fuel-locked, no warp drive, no jump connection)
+
+**SendShipPanel UX:**
+- Shows each non-docked ship with: name, status badge, current waypoint
+- Route summary: leg chain breadcrumb (→ Navigate X1-AA-01 → Jump X1-BB-JG → Navigate X1-BB-03), total time, total fuel
+- IN_TRANSIT ships: shows arrival time, no Send button
+- Send button label: `{legType} → {shortWaypoint}` — dispatches first leg only; `router.refresh()` on success
+- Non-viable routes: "No route found" in red
+- Streams in after trade table via `<Suspense>` with pulse skeleton
+
+**Build:** `✓ Compiled successfully` — zero type errors, all routes still PPR.
+
+### 16. Survey-targeted auto-extract loop
+
+**Goal:** When a contract mining job is running, automatically survey asteroids to get targeted surveys, use `extractResourcesWithSurvey` to maximize yield of the contract good, auto-navigate to the nearest valid waypoint if not already there, and re-survey when surveys are exhausted.
+
+**New files:**
+- `lib/db/surveys.ts` — SQLite helpers: `saveSurveys(surveys[])` (upsert by signature), `getSurveysForWaypoint(waypointSymbol)` (filter non-expired), `deleteSurveyBySignature(signature)`, `deleteExpiredSurveys()`, `storedSurveyToApiSurvey(row)` (server-side only).
+- `lib/mining-utils.ts` — client-safe pure utilities:
+  - `StoredSurvey` type (mirrors Drizzle inferred type — defined here so client components can import without pulling in the DB layer)
+  - `DEPOSIT_TRAIT_MAP: Record<string, WaypointTraitSymbol>` — maps trade symbols to waypoint traits (common/precious/rare metal, mineral, ice)
+  - `waypointHasDeposit(waypoint, depositSymbol)` — checks extractable type + trait
+  - `findBestMiningWaypoint(waypoints, depositSymbol, shipX, shipY)` — returns nearest qualifying waypoint by Euclidean distance
+  - `pickBestSurvey(surveys, targetSymbol)` — filters non-expired + has target, sorts by deposit count descending
+  - `storedSurveyToApiSurvey(row)` — client-safe version (no DB dependency)
+- `lib/actions/surveys.ts` — `removeSurvey(signature)` server action; calls `deleteSurveyBySignature`.
+
+**Modified files:**
+- `lib/db/schema.ts` — added `surveys` table (signature PK, waypoint_symbol indexed, deposits JSON, expiration indexed, size, created_at); added `targetWaypoint` column to `miningJobs`.
+- `lib/db/client.ts` — added `CREATE TABLE IF NOT EXISTS surveys` DDL + indexes; added try/catch `ALTER TABLE mining_jobs ADD COLUMN target_waypoint TEXT` migration (idempotent for existing DBs).
+- `lib/db/mining-jobs.ts` — added `targetWaypoint?: string` to `createMiningJob` params + insert values.
+- `lib/actions/ships.ts` — imported `saveSurveys`; updated `createSurvey` to call `saveSurveys(data.data.surveys)` before returning; added `extractResourcesWithSurvey(shipSymbol, survey)` server action (POST `/my/ships/{s}/extract/survey`).
+- `lib/actions/mining.ts` — `startMiningJob` now: fetches ship + system waypoints (SQLite-cached) when `deliverSymbol` is set; calls `findBestMiningWaypoint`; returns error if no suitable waypoint in system; stores `targetWaypoint` on job row.
+- `lib/dal.ts` — added `getSurveysForWaypoint(waypointSymbol)` React.cache wrapper (synchronous SQLite read); re-exports `StoredSurvey` from `lib/mining-utils.ts`.
+- `components/ships/ShipDetail.tsx` — imports `getSurveysForWaypoint`; computes `surveyWaypoint` (job's targetWaypoint or current waypoint); passes `surveys: StoredSurvey[]` prop to `NavControls`.
+- `components/ships/NavControls.tsx` — full loop rewrite:
+  - New props: `surveys: StoredSurvey[]`
+  - `shouldNavigateToTarget` — true when ship is not at `activeJob.targetWaypoint` and not IN_TRANSIT
+  - `atTarget` — gates `shouldAutoExtract` (loop only fires at correct waypoint)
+  - `useEffect([shouldNavigateToTarget])` — orbits (if DOCKED) then navigates to target waypoint
+  - `useEffect([arrival, isTransit])` — arrival watcher: schedules `router.refresh()` 500ms after `nav.route.arrival` when IN_TRANSIT with active job
+  - Loop branches in `useEffect([shouldAutoExtract])`:
+    - **A** — no `deliverSymbol`: plain extract unchanged
+    - **B** — `deliverSymbol` + valid `bestSurvey` (from `pickBestSurvey`): `extractResourcesWithSurvey`; on exhaustion error (`"exhaust"` or `"expir"` in message) → `removeSurvey` + clear error + refresh; on other errors → stop job
+    - **C** — `deliverSymbol` + no surveys: re-survey if `canSurvey(ship, wp)`; else plain extract
+  - Guard effect updated: allows IN_TRANSIT without stopping (auto-nav is intentional)
+  - `AutoExtractPanel` updated: target waypoint row (with "not at target" badge), survey summary line (`N surveys held, best expires Xm` or `No surveys held`), `isSurveying` and `isNavigating` status lines, error display inside panel
+
+**Loop state machine (per tick):**
+1. `shouldAutoExtract` = IN_ORBIT + at target + cooldown=0 + !pending + canExtract
+2. Stop conditions: cargo full OR contract term met
+3. Branch A: no target symbol → plain extract
+4. Branch B/C: target symbol → pick survey → extract with survey OR re-survey OR plain extract
+5. Survey exhaustion: remove survey from SQLite → clear error → refresh → loop re-evaluates with fresh surveys prop
+
+**Key decisions:**
+- `StoredSurvey` canonical type lives in `lib/mining-utils.ts` (not `lib/db/surveys.ts`) so client components can import it without bundling better-sqlite3
+- `storedSurveyToApiSurvey` also in `lib/mining-utils.ts` for the same reason
+- Survey mismatch at target → re-survey (not navigate away)
+- Error UX for no-valid-waypoint → `AutoExtractPanel` error state
+- Survey display → summary line only (count + best expiry)
+- `surveys` prop comes from `ShipDetail` (server read on every `router.refresh()` — no client-side survey state)
+
+**Build:** `✓ Compiled successfully` — zero type errors, all routes still PPR.
+
+
+**Goal:** Fix two correctness bugs:
+1. `getCachedSystemWaypoints` returned a hit on partial caches (20/84 waypoints stored, no completeness check).
+2. Fixed TTL (7d/1d) is wrong — post-reset stale rows would corrupt routing silently.
+
+**New files:**
+- `lib/db/reset.ts` — `purgeStaleCache()`: deletes all rows from `waypoints`, `systems`, `jump_gates`, `market_snapshots`, `app_meta`; called on reset detection
+- `lib/api/queries/server-status.ts` — `getServerResetDate() → Promise<{ resetDate: Date, resetNext: Date }>`:
+  - Fallback chain: `globalThis._serverStatus` (in-process, zero I/O) → `app_meta` keys `server_reset_date`/`server_reset_next` (SQLite) → `GET https://api.spacetraders.io/v2` (network, no auth, `cache: 'no-store'`)
+  - On step 3: detects reset by comparing fetched `resetDate` vs stored `app_meta` value; if different → calls `purgeStaleCache()` then writes fresh keys
+  - All code paths update `globalThis._serverStatus` before returning
+
+**Modified files:**
+- `lib/db/client.ts` — added `sqlite.pragma("busy_timeout = 5000")` so Next.js build workers (7 parallel) don't get `SQLITE_BUSY` errors
+- `lib/db/waypoints.ts` — replaced TTL param with `resetDate: Date`; `getCachedSystemWaypoints` now checks `app_meta` completion marker key `waypoints_complete:{systemSymbol}` (timestamp > resetDate.getTime()) instead of row count; `setCachedSystemWaypoints` writes completion marker after upsert
+- `lib/db/systems.ts` — replaced TTL param with `resetDate: Date`; fresh if `row.cachedAt > resetDate.getTime()`
+- `lib/db/jump-gates.ts` — same TTL→resetDate replacement; also fixed onConflictDoUpdate to use `sql` template refs
+- `lib/db/market.ts` — `getLatestMarketSnapshot(waypointSymbol, resetDate)` rejects snapshots with `snapshotAt <= resetDate.getTime()` (pre-reset market data is wrong universe)
+- `lib/api/queries/systems.ts` — both `getSystemWaypoints` and `getSystem` call `getServerResetDate()` first and pass `resetDate` to DB helpers
+- `lib/api/queries/jump-gate.ts` — same pattern
+- `lib/routing.ts` — `findRoute` calls `getServerResetDate()` once at top; `resetDate` threaded through `dijkstraInSystem` → `isFuelSource` → `getLatestMarketSnapshot`; `computeFuelAfterLegs` also receives `resetDate`
+
+**One-time cleanup:**
+- Deleted `data/cache.db` to evict stale 20-waypoint partial cache (next request triggers full re-fetch with completion marker)
+
+**Build:** `✓ Compiled successfully` — zero type errors, all routes still PPR.
+
 

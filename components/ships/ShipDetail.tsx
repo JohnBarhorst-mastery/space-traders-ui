@@ -1,5 +1,7 @@
 import Link from "next/link";
-import { getMyShip, getSystemWaypoints } from "@/lib/dal";
+import { getMyShip, getSystemWaypoints, getMyContracts, getSurveysForWaypoint } from "@/lib/dal";
+import { getActiveMiningJob } from "@/lib/db/mining-jobs";
+import { canExtract } from "@/lib/ship-capabilities";
 import NavControls from "./NavControls";
 import ETABanner from "./ETABanner";
 import type { components } from "@/lib/api/types";
@@ -295,6 +297,40 @@ export default async function ShipDetail({
     (w) => w.symbol === ship.nav.waypointSymbol
   );
 
+  // Active mining job from SQLite (synchronous read).
+  const activeJob = getActiveMiningJob(shipSymbol);
+
+  // Load surveys for the active job's target waypoint (or current waypoint)
+  // so NavControls can pick the best survey without a round-trip.
+  const surveyWaypoint =
+    activeJob?.targetWaypoint ?? ship.nav.waypointSymbol;
+  const surveys = getSurveysForWaypoint(surveyWaypoint);
+
+  // Fetch contracts when:
+  //  a) An active job is tied to a contract — needed for live target units.
+  //  b) The ship can extract and has no active job — needed for the creation form.
+  // getMyContracts is React.cache-wrapped in the DAL, so if already called this
+  // render pass the result is free.
+  const needsContracts =
+    activeJob?.contractId != null ||
+    (!activeJob && !!currentWaypoint && canExtract(ship, currentWaypoint));
+
+  const contracts = needsContracts ? (await getMyContracts()).data : [];
+
+  // The live contract for the running job — drives liveTargetUnits in NavControls.
+  const activeJobContract =
+    activeJob?.contractId
+      ? (contracts.find((c) => c.id === activeJob.contractId) ?? null)
+      : null;
+
+  // Accepted contracts with at least one unfulfilled delivery term (creation form).
+  const acceptedContracts = contracts.filter(
+    (c) =>
+      c.accepted &&
+      !c.fulfilled &&
+      (c.terms.deliver ?? []).some((t) => t.unitsFulfilled < t.unitsRequired)
+  );
+
   const shortName = ship.symbol.split("-").slice(1).join("-");
   const isTransit = ship.nav.status === "IN_TRANSIT";
 
@@ -348,7 +384,15 @@ export default async function ShipDetail({
       )}
 
       {/* ── Navigation controls ──────────────────────────────────────── */}
-      <NavControls ship={ship} waypoints={waypoints} currentWaypoint={currentWaypoint} />
+      <NavControls
+        ship={ship}
+        waypoints={waypoints}
+        currentWaypoint={currentWaypoint}
+        activeJob={activeJob}
+        activeJobContract={activeJobContract}
+        acceptedContracts={acceptedContracts}
+        surveys={surveys}
+      />
 
       {/* ── Resources ────────────────────────────────────────────────── */}
       <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5 flex flex-col gap-4">
