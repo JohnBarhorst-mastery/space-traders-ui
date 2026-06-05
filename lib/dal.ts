@@ -1,0 +1,94 @@
+import "server-only";
+
+import { cache } from "react";
+import {
+  getMyAgent as queryGetMyAgent,
+  getMyAgentEvents as queryGetMyAgentEvents,
+  getMyAccount as queryGetMyAccount,
+} from "./api/queries/agent";
+import { getMyContracts as queryGetMyContracts } from "./api/queries/contracts";
+import { getMyShips as queryGetMyShips } from "./api/queries/fleet";
+import {
+  getMyShip as queryGetMyShip,
+} from "./api/queries/ships";
+import {
+  getSystemWaypoints as queryGetSystemWaypoints,
+  type GetSystemWaypointsOpts,
+} from "./api/queries/systems";
+
+/**
+ * Reads the Space Traders agent token from the environment.
+ * Wrapped in React.cache so the env read and validation run once per request.
+ *
+ * In a future auth implementation, this will read from an httpOnly cookie instead.
+ */
+const getToken = cache((): string => {
+  const token = process.env.SPACETRADERS_TOKEN;
+  if (!token) {
+    throw new Error(
+      "SPACETRADERS_TOKEN is not set. Add it to .env.local to continue."
+    );
+  }
+  return token;
+});
+
+/**
+ * Get the authenticated agent's details.
+ * React.cache deduplicates concurrent calls within a single render pass.
+ */
+export const getMyAgent = cache(async () => {
+  return queryGetMyAgent(getToken());
+});
+
+/**
+ * Get recent events for the authenticated agent.
+ */
+export const getMyAgentEvents = cache(async () => {
+  return queryGetMyAgentEvents(getToken());
+});
+
+/**
+ * Get the authenticated agent's account details.
+ */
+export const getMyAccount = cache(async () => {
+  return queryGetMyAccount(getToken());
+});
+
+/**
+ * Get a page of the authenticated agent's contracts.
+ * Defaults to page 1, limit 20.
+ */
+export const getMyContracts = cache(
+  async (opts: { page?: number; limit?: number } = {}) => {
+    return queryGetMyContracts(getToken(), opts);
+  }
+);
+
+/**
+ * Get a page of the authenticated agent's ships.
+ * Defaults to page 1, limit 20.
+ */
+export const getMyShips = cache(
+  async (opts: { page?: number; limit?: number } = {}) => {
+    return queryGetMyShips(getToken(), opts);
+  }
+);
+
+/**
+ * Get a single ship by symbol.
+ * React.cache deduplicates repeated calls within the same render (e.g. from
+ * both the detail page and NavControls).
+ */
+export const getMyShip = cache(async (shipSymbol: string) => {
+  return queryGetMyShip(getToken(), shipSymbol);
+});
+
+/**
+ * Get waypoints for a star system, with optional type/trait filtering.
+ * React.cache key includes all arguments.
+ */
+export const getSystemWaypoints = cache(
+  async (systemSymbol: string, opts: GetSystemWaypointsOpts = {}) => {
+    return queryGetSystemWaypoints(getToken(), systemSymbol, opts);
+  }
+);
