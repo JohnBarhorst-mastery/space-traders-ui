@@ -283,13 +283,17 @@ export default async function ShipDetail({
 }: {
   shipSymbol: string;
 }) {
-  // Fetch ship first; only fetch waypoints when IN_ORBIT (navigation dropdown
-  // is shown). DOCKED and IN_TRANSIT ships don't need the waypoint list.
+  // Fetch ship first; fetch waypoints for any non-transit ship so that DOCKED
+  // ships can also check marketplace/shipyard traits for capability gating.
   const ship = await getMyShip(shipSymbol);
   const waypoints =
-    ship.nav.status === "IN_ORBIT"
+    ship.nav.status !== "IN_TRANSIT"
       ? (await getSystemWaypoints(ship.nav.systemSymbol)).data
       : [];
+
+  const currentWaypoint = waypoints.find(
+    (w) => w.symbol === ship.nav.waypointSymbol
+  );
 
   const shortName = ship.symbol.split("-").slice(1).join("-");
   const isTransit = ship.nav.status === "IN_TRANSIT";
@@ -344,7 +348,7 @@ export default async function ShipDetail({
       )}
 
       {/* ── Navigation controls ──────────────────────────────────────── */}
-      <NavControls ship={ship} waypoints={waypoints} />
+      <NavControls ship={ship} waypoints={waypoints} currentWaypoint={currentWaypoint} />
 
       {/* ── Resources ────────────────────────────────────────────────── */}
       <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5 flex flex-col gap-4">

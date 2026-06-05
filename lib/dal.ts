@@ -15,6 +15,7 @@ import {
   getSystemWaypoints as queryGetSystemWaypoints,
   type GetSystemWaypointsOpts,
 } from "./api/queries/systems";
+import { getMarket as queryGetMarket } from "./api/queries/market";
 
 /**
  * Reads the Space Traders agent token from the environment.
@@ -92,3 +93,13 @@ export const getSystemWaypoints = cache(
     return queryGetSystemWaypoints(getToken(), systemSymbol, opts);
   }
 );
+
+/**
+ * Get market data for a waypoint.
+ * Derives systemSymbol from the first two dash-separated parts of waypointSymbol.
+ * React.cache deduplicates concurrent calls within a single render pass.
+ */
+export const getMarket = cache(async (waypointSymbol: string) => {
+  const systemSymbol = waypointSymbol.split("-").slice(0, 2).join("-");
+  return queryGetMarket(getToken(), systemSymbol, waypointSymbol);
+});

@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { getSystemWaypoints, getMyShips, getMyContracts } from "@/lib/dal";
 import SystemMapClient from "./SystemMapClient";
 import type { components } from "@/lib/api/types";
@@ -117,6 +118,16 @@ function WaypointRow({
           <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700/60 text-zinc-300 whitespace-nowrap">
             📜
           </span>
+        )}
+
+        {/* Market link — shown when the waypoint has the Marketplace trait */}
+        {wp.traits.some((t) => t.symbol === "MARKETPLACE") && (
+          <Link
+            href={`/markets/${wp.symbol}`}
+            className="font-mono text-xs px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700/60 text-green-400/80 hover:text-green-400 hover:border-green-400/30 transition-colors whitespace-nowrap"
+          >
+            Market →
+          </Link>
         )}
       </div>
     </div>

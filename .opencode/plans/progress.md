@@ -265,9 +265,88 @@ app/ships/[shipSymbol]/error.tsx       ← last resort: full page
 
 ## Next steps (prioritized)
 
-- [ ] P2 — Market view + buy/sell cargo (uses SQLite market_snapshots table)
+- [x] P2 — Market view + buy/sell cargo ✓
 - [ ] P3 — Contract delivery action (ship docked at destination with goods)
 - [ ] P4 — Mining / resource extraction (extract, survey, siphon)
 - [ ] P5 — Shipyard + ship purchase
 - [ ] P6 — Ship outfitting (install/remove mounts & modules)
 - [ ] Agent events display in Agent tab
+
+### 11. Market view + buy/sell cargo (`/markets/[waypointSymbol]`)
+
+**New files:**
+- `lib/db/market.ts` — `saveMarketSnapshot(market)` (append-only INSERT), `getLatestMarketSnapshot(waypointSymbol)` (SELECT latest row); follows same `server-only` + Drizzle pattern as `lib/db/waypoints.ts`
+- `lib/api/queries/market.ts` — `getMarket(token, systemSymbol, waypointSymbol)`: `'use cache'`, `cacheTag('market-{symbol}')`, `cacheLife('minutes')`; calls `saveMarketSnapshot` after each live fetch
+- `lib/actions/market.ts` — `purchaseCargo(shipSymbol, tradeSymbol, units)` + `sellCargo(...)`: bust `my-ships`, `my-agent`, `market-{waypointSymbol}` tags; `waypointSymbol` comes from `transaction.waypointSymbol` in the response
+- `app/markets/[waypointSymbol]/page.tsx` — PPR; `<Suspense>` + `PanelErrorBoundary` wrapping `<MarketView>`
+- `app/markets/[waypointSymbol]/loading.tsx` — pulse skeleton
+- `app/markets/[waypointSymbol]/error.tsx` — `useTransition` retry + `← Home` link
+- `components/markets/MarketViewSkeleton.tsx` — exported skeleton (also used by loading.tsx)
+- `components/markets/MarketView.tsx` — async Server Component:
+  - Parallel: `getMarket(waypointSymbol)` + `getMyShips()` (to find DOCKED ships at this waypoint)
+  - Header: waypoint symbol + `← SYSTEM` link; "N ships docked" badge; "Dock a ship to see live prices" when no tradeGoods
+  - **Rich mode** (`tradeGoods` present — ship here): price table with columns: Good | Type | Supply | Activity | Buy | Sell | Vol; supply color-coded (SCARCE=red, LIMITED=yellow, MODERATE=zinc, HIGH/ABUNDANT=green); inline `<TradePanel>` per row
+  - **Sparse mode** (no ship): Exports / Imports / Exchange goods lists (symbol pills with description tooltip)
+  - Recent transactions table (last 20; PURCHASE=red debit, SELL=green credit)
+- `components/markets/TradePanel.tsx` — `'use client'`:
+  - Per-row buy/sell with `<input type="number">` (min=1, max=tradeVolume or cargo limit)
+  - Buy cap: `min(tradeVolume, freeCargoSlots)`; sell cap: `min(tradeVolume, unitsInHold)`
+  - Credit cost preview: `=1,234cr` beside input
+  - "hold full" / "none in hold" hints when action is disabled
+  - Multi-ship selector (dropdown) when >1 ship docked — hidden when only 1
+  - `useTransition` + `router.refresh()` on success; per-row error display
+
+**Modified files:**
+- `lib/dal.ts` — added `getMarket(waypointSymbol)` cache wrapper; derives `systemSymbol` from first two dash-parts
+- `components/systems/SystemView.tsx` — `WaypointRow` now renders a `<Link href="/markets/{symbol}">Market →</Link>` button for waypoints with the `MARKETPLACE` trait
+
+**Build output after this step:**
+```
+◐ /markets/[waypointSymbol]    Partial Prerender   ← new
+```
+
+### 12. Dynamic ship controls — extract / siphon / survey
+
+**New files:**
+- `lib/ship-capabilities.ts` — pure functions deriving capability booleans from `Ship` + `Waypoint`:
+  - `canOrbit`, `canDock`, `canNavigate`, `canChangeFlightMode`
+  - `canExtract(ship, wp)` — IN_ORBIT + extractable type + MOUNT_MINING_LASER_*
+  - `canSiphon(ship, wp)` — IN_ORBIT + GAS_GIANT + MOUNT_GAS_SIPHON_* + MODULE_GAS_PROCESSOR_I
+  - `canSurvey(ship, wp)` — IN_ORBIT + extractable type + MOUNT_SURVEYOR_*
+  - `canJump(ship, wp)` — IN_ORBIT + JUMP_GATE type
+  - `canWarp(ship)` — IN_ORBIT + MODULE_WARP_DRIVE_*
+  - `canScan(ship)` — IN_ORBIT + MOUNT_SENSOR_ARRAY_*
+  - `canRefuel(ship, wp)` — DOCKED + MARKETPLACE trait + fuel not full
+  - `canRepair`, `canUseShipyard`, `canBuyOrSell`
+  - `getCooldownRemaining(ship)` — returns `ship.cooldown.remainingSeconds ?? 0`
+- `.opencode/plans/ship-actions.md` — permanent reference: all action conditions, waypoint types, hardware requirements, response shapes
+
+**Modified files:**
+- `lib/actions/ships.ts`:
+  - Added `ActionResult` discriminated union + `ExtractActionResult | SiphonActionResult | SurveyActionResult` types
+  - Added `extractResources(shipSymbol)` → `POST /my/ships/{s}/extract` → returns `{ result, cooldown }`
+  - Added `siphonResources(shipSymbol)` → `POST /my/ships/{s}/siphon` → returns `{ result, cooldown }`
+  - Added `createSurvey(shipSymbol)` → `POST /my/ships/{s}/survey` → returns `{ result, cooldown }`
+- `components/ships/ShipDetail.tsx`:
+  - Waypoints now fetched when `status !== "IN_TRANSIT"` (was `=== "IN_ORBIT"`), so DOCKED ships also get waypoint data for trait checks
+  - Computes `currentWaypoint` (the specific waypoint object for the ship's location) and passes it to `NavControls`
+- `components/ships/NavControls.tsx` — full rewrite:
+  - Imports capability functions from `lib/ship-capabilities`
+  - New state: `lastResult: ActionResult | null` (toast), `cooldownExpiry: number | null` (ms timestamp), `cooldownRemaining: number` (seconds)
+  - Countdown `useEffect([cooldownExpiry])` — ticks every 1s, clears expiry when reaches 0
+  - Ship-sync `useEffect([ship])` — resets pending/error/flightMode + re-initialises cooldown from `ship.cooldown.remainingSeconds`; leaves `lastResult` untouched (toast survives refresh)
+  - `runExtraction` helper — like `run` but also sets `lastResult` and `cooldownExpiry` from action return
+  - DOCKED section: Orbit always; Refuel only when `canRefuel(ship, wp)`
+  - IN_ORBIT section: Dock always; Extract/Siphon/Survey shown when hardware+waypoint qualifies; disabled also when `isCooldown`
+  - Jump/Warp/Scan: shown-but-disabled ("dim" variant) when hardware qualifies — signals capability without implementing
+  - `ResultToast` component: dismissable green banner, formats extract/siphon (symbol + units) and survey (count + sizes)
+  - `CooldownIndicator` component: yellow countdown text, hidden when 0
+
+**Key decisions:**
+- `cooldownExpiry` calculated as `Date.now() + remainingSeconds * 1000` — always from `remainingSeconds`, never from optional `expiration` field
+- `lastResult` NOT cleared on ship sync — ensures toast persists across `router.refresh()` calls
+- "Shown but disabled" buttons for Jump/Warp/Scan — communicates capability without requiring full implementation
+- Refuel moved behind `canRefuel` gate — no longer shown for ships at non-marketplace waypoints or already full
+
+**Build:** `✓ Compiled successfully` — no type errors, all routes still PPR.
+
