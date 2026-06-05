@@ -1,9 +1,24 @@
-import { getSystemWaypoints } from "@/lib/dal";
+import { getSystemWaypoints, getMyShips, getMyContracts } from "@/lib/dal";
 import SystemMapClient from "./SystemMapClient";
 import type { components } from "@/lib/api/types";
 
 type Waypoint = components["schemas"]["Waypoint"];
 type WaypointType = components["schemas"]["WaypointType"];
+
+// ─── Overlay types (shared with SystemMapClient / SystemMap) ──────────────────
+
+export interface ShipInfo {
+  shortName: string;
+  status: "DOCKED" | "IN_ORBIT" | "IN_TRANSIT";
+}
+
+export interface ContractInfo {
+  tradeSymbol: string;
+  remaining: number;
+}
+
+export type ShipsByWaypoint     = Record<string, ShipInfo[]>;
+export type ContractsByWaypoint = Record<string, ContractInfo[]>;
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -24,6 +39,8 @@ const TYPE_LABEL: Record<WaypointType, string> = {
   FUEL_STATION:            "Fuel Station",
 };
 
+// ─── WaypointRow ─────────────────────────────────────────────────────────────
+
 function TraitBadge({ name }: { name: string }) {
   return (
     <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700/60 text-zinc-400 whitespace-nowrap">
@@ -32,9 +49,17 @@ function TraitBadge({ name }: { name: string }) {
   );
 }
 
-function WaypointRow({ wp }: { wp: Waypoint }) {
-  const traits = wp.traits.slice(0, 4); // show first 4 to avoid overflow
-  const extra = wp.traits.length - traits.length;
+function WaypointRow({
+  wp,
+  ships,
+  contracts,
+}: {
+  wp: Waypoint;
+  ships: ShipInfo[];
+  contracts: ContractInfo[];
+}) {
+  const traits = wp.traits.slice(0, 4);
+  const extra  = wp.traits.length - traits.length;
 
   return (
     <div
@@ -58,8 +83,8 @@ function WaypointRow({ wp }: { wp: Waypoint }) {
         </span>
       </div>
 
-      {/* Traits */}
-      <div className="flex flex-wrap gap-1">
+      {/* Traits + overlays */}
+      <div className="flex flex-wrap gap-1 flex-1">
         {traits.map((t) => (
           <TraitBadge key={t.symbol} name={t.name} />
         ))}
@@ -71,6 +96,26 @@ function WaypointRow({ wp }: { wp: Waypoint }) {
         {wp.isUnderConstruction && (
           <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-yellow-400/10 border border-yellow-400/20 text-yellow-400 whitespace-nowrap">
             Under Construction
+          </span>
+        )}
+
+        {/* Ship indicator */}
+        {ships.length === 1 && (
+          <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700/60 text-zinc-300 whitespace-nowrap">
+            🚀 {ships[0].shortName}
+            {ships[0].status === "IN_TRANSIT" ? " ➡️" : ""}
+          </span>
+        )}
+        {ships.length > 1 && (
+          <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700/60 text-zinc-300 whitespace-nowrap">
+            🚀 ×{ships.length}
+          </span>
+        )}
+
+        {/* Contract delivery indicator */}
+        {contracts.length > 0 && (
+          <span className="font-mono text-xs px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700/60 text-zinc-300 whitespace-nowrap">
+            📜
           </span>
         )}
       </div>
@@ -85,7 +130,49 @@ export default async function SystemView({
 }: {
   systemSymbol: string;
 }) {
-  const { data: waypoints, meta } = await getSystemWaypoints(systemSymbol);
+  // All three queries run in parallel.
+  // getSystemWaypoints → SQLite (free after first load, no API call).
+  // getMyShips / getMyContracts → 'use cache'; free if warm, otherwise 2 queued
+  // API calls serialised by the rate-limit queue.
+  const [
+    { data: waypoints, meta },
+    { data: ships },
+    { data: contracts },
+  ] = await Promise.all([
+    getSystemWaypoints(systemSymbol),
+    getMyShips(),
+    getMyContracts(),
+  ]);
+
+  // ── Ship overlays ────────────────────────────────────────────────────────
+  // Group ships in this system by their current/destination waypoint.
+  // IN_TRANSIT ships: nav.waypointSymbol is the *destination* per the API spec,
+  // so they appear at the waypoint they're heading to.
+  const shipsByWaypoint: ShipsByWaypoint = {};
+  for (const ship of ships) {
+    if (ship.nav.systemSymbol !== systemSymbol) continue;
+    const wp = ship.nav.waypointSymbol;
+    const shortName = ship.symbol.split("-").slice(1).join("-");
+    if (!shipsByWaypoint[wp]) shipsByWaypoint[wp] = [];
+    shipsByWaypoint[wp].push({ shortName, status: ship.nav.status });
+  }
+
+  // ── Contract overlays ────────────────────────────────────────────────────
+  // Group active (accepted, not fulfilled) delivery terms targeting this system.
+  const contractsByWaypoint: ContractsByWaypoint = {};
+  for (const contract of contracts) {
+    if (!contract.accepted || contract.fulfilled) continue;
+    for (const term of contract.terms.deliver ?? []) {
+      if (term.unitsFulfilled >= term.unitsRequired) continue;
+      if (!term.destinationSymbol.startsWith(systemSymbol + "-")) continue;
+      const wp = term.destinationSymbol;
+      if (!contractsByWaypoint[wp]) contractsByWaypoint[wp] = [];
+      contractsByWaypoint[wp].push({
+        tradeSymbol: term.tradeSymbol,
+        remaining: term.unitsRequired - term.unitsFulfilled,
+      });
+    }
+  }
 
   return (
     <div className="flex flex-col gap-6">
@@ -105,7 +192,11 @@ export default async function SystemView({
       </div>
 
       {/* Interactive map (client component) */}
-      <SystemMapClient waypoints={waypoints} />
+      <SystemMapClient
+        waypoints={waypoints}
+        shipsByWaypoint={shipsByWaypoint}
+        contractsByWaypoint={contractsByWaypoint}
+      />
 
       {/* Waypoint list */}
       <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5">
@@ -118,7 +209,12 @@ export default async function SystemView({
         ) : (
           <div>
             {waypoints.map((wp) => (
-              <WaypointRow key={wp.symbol} wp={wp} />
+              <WaypointRow
+                key={wp.symbol}
+                wp={wp}
+                ships={shipsByWaypoint[wp.symbol] ?? []}
+                contracts={contractsByWaypoint[wp.symbol] ?? []}
+              />
             ))}
           </div>
         )}

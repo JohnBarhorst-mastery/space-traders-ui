@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import type { components } from "@/lib/api/types";
+import type { ShipsByWaypoint, ContractsByWaypoint } from "./SystemView";
 
 type Waypoint = components["schemas"]["Waypoint"];
 type WaypointType = components["schemas"]["WaypointType"];
@@ -9,20 +10,20 @@ type WaypointType = components["schemas"]["WaypointType"];
 // ─── Type colours ─────────────────────────────────────────────────────────────
 
 const TYPE_COLOR: Record<WaypointType, string> = {
-  PLANET:                  "#4ade80", // green
-  GAS_GIANT:               "#fb923c", // orange
-  MOON:                    "#94a3b8", // slate
-  ORBITAL_STATION:         "#38bdf8", // sky
-  JUMP_GATE:               "#a78bfa", // violet
-  ASTEROID_FIELD:          "#78716c", // stone
-  ASTEROID:                "#a8a29e", // stone light
-  ENGINEERED_ASTEROID:     "#facc15", // yellow
-  ASTEROID_BASE:           "#f97316", // orange
-  NEBULA:                  "#818cf8", // indigo
-  DEBRIS_FIELD:            "#6b7280", // gray
-  GRAVITY_WELL:            "#ec4899", // pink
-  ARTIFICIAL_GRAVITY_WELL: "#f43f5e", // rose
-  FUEL_STATION:            "#2dd4bf", // teal
+  PLANET:                  "#4ade80",
+  GAS_GIANT:               "#fb923c",
+  MOON:                    "#94a3b8",
+  ORBITAL_STATION:         "#38bdf8",
+  JUMP_GATE:               "#a78bfa",
+  ASTEROID_FIELD:          "#78716c",
+  ASTEROID:                "#a8a29e",
+  ENGINEERED_ASTEROID:     "#facc15",
+  ASTEROID_BASE:           "#f97316",
+  NEBULA:                  "#818cf8",
+  DEBRIS_FIELD:            "#6b7280",
+  GRAVITY_WELL:            "#ec4899",
+  ARTIFICIAL_GRAVITY_WELL: "#f43f5e",
+  FUEL_STATION:            "#2dd4bf",
 };
 
 const TYPE_LABEL: Record<WaypointType, string> = {
@@ -42,7 +43,6 @@ const TYPE_LABEL: Record<WaypointType, string> = {
   FUEL_STATION:            "Fuel Station",
 };
 
-/** Radius for each dot, by type importance */
 function dotRadius(type: WaypointType): number {
   if (type === "PLANET" || type === "GAS_GIANT") return 6;
   if (type === "JUMP_GATE" || type === "ORBITAL_STATION") return 5;
@@ -54,17 +54,20 @@ function dotRadius(type: WaypointType): number {
 
 interface SystemMapProps {
   waypoints: Waypoint[];
-  /** Highlight this symbol (synced with list hover/focus) */
   highlighted?: string | null;
   onHighlight?: (symbol: string | null) => void;
+  shipsByWaypoint: ShipsByWaypoint;
+  contractsByWaypoint: ContractsByWaypoint;
 }
 
-// ─── Component ───────────────────────────────────────────────────────────────
+// ─── Component ────────────────────────────────────────────────────────────────
 
 export default function SystemMap({
   waypoints,
   highlighted,
   onHighlight,
+  shipsByWaypoint,
+  contractsByWaypoint,
 }: SystemMapProps) {
   const [tooltip, setTooltip] = useState<{
     wp: Waypoint;
@@ -82,8 +85,7 @@ export default function SystemMap({
     );
   }
 
-  // Normalise coordinates into [PADDING, SIZE - PADDING]
-  const SIZE = 600;
+  const SIZE    = 600;
   const PADDING = 32;
 
   const xs = waypoints.map((w) => w.x);
@@ -99,11 +101,9 @@ export default function SystemMap({
     return PADDING + ((x - minX) / spanX) * (SIZE - 2 * PADDING);
   }
   function toSvgY(y: number) {
-    // SVG y-axis is inverted — flip so positive y is up
     return SIZE - PADDING - ((y - minY) / spanY) * (SIZE - 2 * PADDING);
   }
 
-  // Unique types present in the system (for legend)
   const presentTypes = Array.from(new Set(waypoints.map((w) => w.type)));
 
   return (
@@ -117,7 +117,6 @@ export default function SystemMap({
         </span>
       </div>
 
-      {/* SVG map */}
       <div className="relative">
         <svg
           viewBox={`0 0 ${SIZE} ${SIZE}`}
@@ -125,36 +124,34 @@ export default function SystemMap({
           aria-label="System map"
         >
           {/* Star at origin */}
-          <circle cx={toSvgX(0)} cy={toSvgY(0)} r={8} fill="#fef08a" opacity={0.9} />
+          <circle cx={toSvgX(0)} cy={toSvgY(0)} r={8}  fill="#fef08a" opacity={0.9} />
           <circle cx={toSvgX(0)} cy={toSvgY(0)} r={14} fill="#fef08a" opacity={0.12} />
 
-          {/* Waypoint dots */}
           {waypoints.map((wp) => {
-            const cx = toSvgX(wp.x);
-            const cy = toSvgY(wp.y);
-            const r = dotRadius(wp.type);
+            const cx    = toSvgX(wp.x);
+            const cy    = toSvgY(wp.y);
+            const r     = dotRadius(wp.type);
             const color = TYPE_COLOR[wp.type] ?? "#71717a";
-            const isHighlighted = highlighted === wp.symbol;
-            const isTooltipTarget = tooltip?.wp.symbol === wp.symbol;
+            const isHighlighted    = highlighted === wp.symbol;
+            const isTooltipTarget  = tooltip?.wp.symbol === wp.symbol;
+            const ships     = shipsByWaypoint[wp.symbol]     ?? [];
+            const contracts = contractsByWaypoint[wp.symbol] ?? [];
+            const hasShips     = ships.length > 0;
+            const hasContracts = contracts.length > 0;
 
             return (
               <g key={wp.symbol}>
-                {/* Glow ring when highlighted */}
+                {/* Glow ring */}
                 {(isHighlighted || isTooltipTarget) && (
                   <circle
-                    cx={cx}
-                    cy={cy}
-                    r={r + 5}
-                    fill="none"
-                    stroke={color}
-                    strokeWidth={1.5}
-                    opacity={0.5}
+                    cx={cx} cy={cy} r={r + 5}
+                    fill="none" stroke={color} strokeWidth={1.5} opacity={0.5}
                   />
                 )}
+
+                {/* Waypoint dot — also acts as the hover target */}
                 <circle
-                  cx={cx}
-                  cy={cy}
-                  r={r}
+                  cx={cx} cy={cy} r={r}
                   fill={color}
                   opacity={isHighlighted || isTooltipTarget ? 1 : 0.75}
                   className="cursor-pointer transition-all"
@@ -167,41 +164,98 @@ export default function SystemMap({
                     onHighlight?.(null);
                   }}
                 />
+
+                {/* 🚀 ship indicator — above the dot */}
+                {hasShips && (
+                  <text
+                    x={cx}
+                    y={cy - r - 4}
+                    textAnchor="middle"
+                    dominantBaseline="auto"
+                    fontSize={11}
+                    style={{ pointerEvents: "none", userSelect: "none" }}
+                  >
+                    🚀
+                  </text>
+                )}
+
+                {/* 📜 contract indicator — below the dot */}
+                {hasContracts && (
+                  <text
+                    x={cx}
+                    y={cy + r + 13}
+                    textAnchor="middle"
+                    dominantBaseline="auto"
+                    fontSize={11}
+                    style={{ pointerEvents: "none", userSelect: "none" }}
+                  >
+                    📜
+                  </text>
+                )}
               </g>
             );
           })}
         </svg>
 
         {/* Floating tooltip */}
-        {tooltip && (
-          <div
-            className="pointer-events-none absolute z-10 bg-zinc-900 border border-zinc-700 rounded px-3 py-2 text-left shadow-xl"
-            style={{
-              left: `${(tooltip.svgX / SIZE) * 100}%`,
-              top:  `${(tooltip.svgY / SIZE) * 100}%`,
-              transform: "translate(12px, -50%)",
-              maxWidth: "220px",
-            }}
-          >
-            <p className="font-mono text-xs text-zinc-100 font-semibold truncate">
-              {tooltip.wp.symbol}
-            </p>
-            <p
-              className="font-mono text-xs mt-0.5"
-              style={{ color: TYPE_COLOR[tooltip.wp.type] ?? "#71717a" }}
+        {tooltip && (() => {
+          const ships     = shipsByWaypoint[tooltip.wp.symbol]     ?? [];
+          const contracts = contractsByWaypoint[tooltip.wp.symbol] ?? [];
+          return (
+            <div
+              className="pointer-events-none absolute z-10 bg-zinc-900 border border-zinc-700 rounded px-3 py-2 text-left shadow-xl"
+              style={{
+                left: `${(tooltip.svgX / SIZE) * 100}%`,
+                top:  `${(tooltip.svgY / SIZE) * 100}%`,
+                transform: "translate(12px, -50%)",
+                maxWidth: "240px",
+              }}
             >
-              {TYPE_LABEL[tooltip.wp.type]}
-            </p>
-            <p className="font-mono text-xs text-zinc-500 mt-0.5">
-              ({tooltip.wp.x}, {tooltip.wp.y})
-            </p>
-            {tooltip.wp.traits.length > 0 && (
-              <p className="font-mono text-xs text-zinc-400 mt-1 leading-relaxed">
-                {tooltip.wp.traits.map((t) => t.name).join(", ")}
+              {/* Waypoint basics */}
+              <p className="font-mono text-xs text-zinc-100 font-semibold truncate">
+                {tooltip.wp.symbol}
               </p>
-            )}
-          </div>
-        )}
+              <p className="font-mono text-xs mt-0.5" style={{ color: TYPE_COLOR[tooltip.wp.type] ?? "#71717a" }}>
+                {TYPE_LABEL[tooltip.wp.type]}
+              </p>
+              <p className="font-mono text-xs text-zinc-500 mt-0.5">
+                ({tooltip.wp.x}, {tooltip.wp.y})
+              </p>
+              {tooltip.wp.traits.length > 0 && (
+                <p className="font-mono text-xs text-zinc-400 mt-1 leading-relaxed">
+                  {tooltip.wp.traits.map((t) => t.name).join(", ")}
+                </p>
+              )}
+
+              {/* Ship lines */}
+              {ships.length > 0 && (
+                <div className="mt-2 flex flex-col gap-0.5 border-t border-zinc-800 pt-2">
+                  {ships.map((s, i) => (
+                    <p key={i} className="font-mono text-xs text-zinc-300">
+                      🚀{" "}
+                      {s.shortName}
+                      {" · "}
+                      {s.status === "IN_TRANSIT"
+                        ? "➡️ en route"
+                        : s.status.toLowerCase().replace("_", " ")}
+                    </p>
+                  ))}
+                </div>
+              )}
+
+              {/* Contract lines */}
+              {contracts.length > 0 && (
+                <div className="mt-2 flex flex-col gap-0.5 border-t border-zinc-800 pt-2">
+                  {contracts.map((c, i) => (
+                    <p key={i} className="font-mono text-xs text-zinc-300">
+                      📜 {c.tradeSymbol} · {c.remaining} remaining
+                    </p>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* Legend */}

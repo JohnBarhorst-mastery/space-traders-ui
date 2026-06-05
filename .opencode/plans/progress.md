@@ -247,6 +247,22 @@ app/ships/[shipSymbol]/error.tsx       ← last resort: full page
 | GRAVITY_WELL / ARTIFICIAL_GRAVITY_WELL | pink / rose |
 | FUEL_STATION | teal-400 |
 
+### 10. Travel time + fuel estimates in NavControls destination picker
+
+- `lib/nav-estimates.ts` (new) — pure client-safe utility:
+  - `calcDistance(x1, y1, x2, y2)` — Euclidean distance
+  - `calcFuelCost(dist, mode)` — DRIFT=1, BURN=max(2,2×d), CRUISE/STEALTH=max(1,d)
+  - `calcTravelTime(dist, mode, engineSpeed)` — `round(round(max(1,d))*(multiplier/speed)+15)` seconds
+    - Multipliers: CRUISE=25, DRIFT=250, BURN=12.5, STEALTH=30
+  - `formatDuration(secs)` — `"45s"` / `"1m 23s"` / `"2m"`
+  - Source: https://github.com/SpaceTradersAPI/api-docs/wiki/Travel-Fuel-and-Time
+- `components/ships/NavControls.tsx` changes:
+  - Added `selectedFlightMode` state (init from `ship.nav.flightMode`; reset in `useEffect([ship])`)
+  - `FlightModeSelector` now controlled via `selectedFlightMode` so estimate labels update immediately on dropdown change before API call resolves
+  - `handleFlightModeChange` sets local state first, then fires API
+  - `NavigatePicker` receives `currentX/Y` (from `waypoints.find(w => w.symbol === ship.nav.waypointSymbol)`), `engineSpeed` (`ship.engine.speed`), `flightMode` (`selectedFlightMode`)
+  - Each `<option>` label: `SYMBOL — TYPE | ~1m 15s | ~234 fuel`
+
 ## Next steps (prioritized)
 
 - [ ] P2 — Market view + buy/sell cargo (uses SQLite market_snapshots table)

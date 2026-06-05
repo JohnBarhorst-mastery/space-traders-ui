@@ -10,6 +10,12 @@ import {
   refuelShip,
 } from "@/lib/actions/ships";
 import type { components } from "@/lib/api/types";
+import {
+  calcDistance,
+  calcFuelCost,
+  calcTravelTime,
+  formatDuration,
+} from "@/lib/nav-estimates";
 
 type Ship = components["schemas"]["Ship"];
 type ShipNavStatus = components["schemas"]["ShipNavStatus"];
@@ -113,12 +119,20 @@ function FlightModeSelector({
 
 function NavigatePicker({
   currentWaypoint,
+  currentX,
+  currentY,
+  engineSpeed,
+  flightMode,
   waypoints,
   disabled,
   pending,
   onNavigate,
 }: {
   currentWaypoint: string;
+  currentX: number;
+  currentY: number;
+  engineSpeed: number;
+  flightMode: ShipNavFlightMode;
   waypoints: Waypoint[];
   disabled: boolean;
   pending: boolean;
@@ -140,11 +154,16 @@ function NavigatePicker({
           <option value="" disabled>
             Select waypoint…
           </option>
-          {destinations.map((w) => (
-            <option key={w.symbol} value={w.symbol}>
-              {w.symbol} — {w.type}
-            </option>
-          ))}
+          {destinations.map((w) => {
+            const dist = calcDistance(currentX, currentY, w.x, w.y);
+            const time = formatDuration(calcTravelTime(dist, flightMode, engineSpeed));
+            const fuel = calcFuelCost(dist, flightMode);
+            return (
+              <option key={w.symbol} value={w.symbol}>
+                {w.symbol} — {w.type} | ~{time} | ~{fuel} fuel
+              </option>
+            );
+          })}
         </select>
         <ActionButton
           onClick={() => {
@@ -177,15 +196,24 @@ export default function NavControls({
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | undefined>();
 
+  // Track selected flight mode locally so estimate labels update immediately
+  // when the user changes the dropdown (before the API call resolves).
+  const [selectedFlightMode, setSelectedFlightMode] =
+    useState<ShipNavFlightMode>(ship.nav.flightMode);
+
   // Sync fresh server data (after router.refresh) — clears all action state.
   useEffect(() => {
     setPending(null);
     setError(undefined);
+    setSelectedFlightMode(ship.nav.flightMode);
   }, [ship]);
 
   const status: ShipNavStatus = ship.nav.status;
   const isTransit = status === "IN_TRANSIT";
   const isAnyPending = pending !== null;
+
+  // Current waypoint coords for estimate calculations (present when IN_ORBIT).
+  const currentWp = waypoints.find((w) => w.symbol === ship.nav.waypointSymbol);
 
   async function run(
     key: string,
@@ -204,6 +232,7 @@ export default function NavControls({
   }
 
   async function handleFlightModeChange(mode: ShipNavFlightMode) {
+    setSelectedFlightMode(mode);
     if (mode === ship.nav.flightMode) return;
     await run("flightMode", () => patchShipNav(ship.symbol, mode));
   }
@@ -222,7 +251,7 @@ export default function NavControls({
         <>
           {/* Flight mode — available when docked or in orbit */}
           <FlightModeSelector
-            current={ship.nav.flightMode}
+            current={selectedFlightMode}
             disabled={isAnyPending}
             onChange={handleFlightModeChange}
           />
@@ -265,6 +294,10 @@ export default function NavControls({
                 </div>
                 <NavigatePicker
                   currentWaypoint={ship.nav.waypointSymbol}
+                  currentX={currentWp?.x ?? 0}
+                  currentY={currentWp?.y ?? 0}
+                  engineSpeed={ship.engine.speed}
+                  flightMode={selectedFlightMode}
                   waypoints={waypoints}
                   disabled={isAnyPending}
                   pending={pending === "navigate"}
