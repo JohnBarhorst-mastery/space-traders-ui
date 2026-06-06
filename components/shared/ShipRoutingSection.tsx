@@ -1,7 +1,7 @@
 import "server-only";
 
 import { findRoute } from "@/lib/routing";
-import SendShipPanel, { type ShipOption } from "./SendShipPanel";
+import SendShipPanel, { type ShipOption } from "@/components/shared/SendShipPanel";
 import type { components } from "@/lib/api/types";
 
 type Ship = components["schemas"]["Ship"];

@@ -82,3 +82,18 @@ export function incrementJobExtractions(id: number): void {
     .where(eq(miningJobs.id, id))
     .run();
 }
+
+/**
+ * Updates the loop phase of a running job.
+ * phase: 'mining' — extracting at target waypoint
+ * phase: 'delivering' — navigating to / delivering at destination
+ */
+export function updateMiningJobPhase(
+  id: number,
+  phase: "mining" | "delivering"
+): void {
+  db.update(miningJobs)
+    .set({ phase, updatedAt: Date.now() })
+    .where(eq(miningJobs.id, id))
+    .run();
+}

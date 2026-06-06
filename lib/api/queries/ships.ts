@@ -6,6 +6,8 @@ import type { components } from "../types";
 
 type Ship = components["schemas"]["Ship"];
 type Cooldown = components["schemas"]["Cooldown"];
+type RepairTransaction = components["schemas"]["RepairTransaction"];
+type ScrapTransaction = components["schemas"]["ScrapTransaction"];
 
 /**
  * Fetch a single ship by symbol.
@@ -60,4 +62,58 @@ export async function getShipCooldown(
   // We've already handled 204 above, so this is the 200 body.
   const body = data as { data: Cooldown } | undefined;
   return body?.data ?? null;
+}
+
+/**
+ * Get the estimated repair cost for a ship.
+ *
+ * Returns a RepairTransaction with the total price. Not cached — cost changes
+ * as components degrade or are installed/removed.
+ *
+ * Ship must be DOCKED at a SHIPYARD waypoint.
+ */
+export async function getRepairCost(
+  token: string,
+  shipSymbol: string
+): Promise<RepairTransaction> {
+  const client = createApiClient(token);
+
+  const { data, error } = await client.GET("/my/ships/{shipSymbol}/repair", {
+    params: { path: { shipSymbol } },
+  });
+
+  if (error) {
+    throw new Error(
+      `Failed to fetch repair cost for ${shipSymbol}: ${JSON.stringify(error)}`
+    );
+  }
+
+  return data.data.transaction;
+}
+
+/**
+ * Get the estimated scrap value for a ship.
+ *
+ * Returns a ScrapTransaction with the total price. Not cached — value changes
+ * as components are installed/removed.
+ *
+ * Ship must be DOCKED at a SHIPYARD waypoint.
+ */
+export async function getScrapValue(
+  token: string,
+  shipSymbol: string
+): Promise<ScrapTransaction> {
+  const client = createApiClient(token);
+
+  const { data, error } = await client.GET("/my/ships/{shipSymbol}/scrap", {
+    params: { path: { shipSymbol } },
+  });
+
+  if (error) {
+    throw new Error(
+      `Failed to fetch scrap value for ${shipSymbol}: ${JSON.stringify(error)}`
+    );
+  }
+
+  return data.data.transaction;
 }

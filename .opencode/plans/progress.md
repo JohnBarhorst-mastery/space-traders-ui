@@ -267,7 +267,8 @@ app/ships/[shipSymbol]/error.tsx       ← last resort: full page
 
 - [x] P2 — Market view + buy/sell cargo ✓
 - [x] Fix `getSystemWaypoints` pagination — `limit` now optional; callers that omit it receive all waypoints ✓
-- [ ] P3 — Contract delivery action (ship docked at destination with goods) — being handled separately
+- [x] Per-waypoint send-ship accordion in system view ✓
+- [x] Contract delivery + sell cargo on ship detail page (DOCKED section) ✓
 - [ ] P5 — Shipyard + ship purchase
 - [ ] P6 — Ship outfitting (install/remove mounts & modules)
 - [ ] Agent events display in Agent tab
@@ -433,7 +434,23 @@ app/ships/[shipSymbol]/error.tsx       ← last resort: full page
 
 **Build:** `✓ Compiled successfully` — zero type errors, all routes still PPR.
 
-### 16. Survey-targeted auto-extract loop
+
+### 17. Jettison cargo
+
+**Goal:** Allow players to eject unwanted cargo items from a ship's hold from the ship detail page.
+
+**New files:**
+- `components/ships/CargoManifest.tsx` — `'use client'`; full cargo panel extracted from `ShipDetail.tsx`:
+  - Hold bar (ResourceBar — blue, yellow when >90% full)
+  - Per-item row with **Jettison** button
+  - Arm-confirm pattern: first click arms item (shows red "Confirm?" + Cancel), clicking elsewhere resets, second click fires action
+  - `useTransition` + `router.refresh()` on success; inline error display
+
+**Modified files:**
+- `lib/actions/ships.ts` — added `jettisonCargo(shipSymbol, symbol, units)`: `POST /my/ships/{shipSymbol}/jettison`; body `{ symbol, units }`; busts `my-ships` tag
+- `components/ships/ShipDetail.tsx` — removed inline `CargoManifest` function; imports `CargoManifest` from `./CargoManifest`
+
+**Build:** `✓ tsc --noEmit` — zero type errors.
 
 **Goal:** When a contract mining job is running, automatically survey asteroids to get targeted surveys, use `extractResourcesWithSurvey` to maximize yield of the contract good, auto-navigate to the nearest valid waypoint if not already there, and re-survey when surveys are exhausted.
 
@@ -487,8 +504,129 @@ app/ships/[shipSymbol]/error.tsx       ← last resort: full page
 **Build:** `✓ Compiled successfully` — zero type errors, all routes still PPR.
 
 
-**Goal:** Fix two correctness bugs:
-1. `getCachedSystemWaypoints` returned a hit on partial caches (20/84 waypoints stored, no completeness check).
+### 18. Deliver-then-resume loop
+
+**Goal:** When cargo is full (or contract amount reached), automatically navigate to the contract delivery destination, dock, deliver, auto-sell non-target cargo, then resume mining — until the contract term is fully fulfilled.
+
+**Modified files:**
+
+- `lib/db/schema.ts` — added `phase text NOT NULL DEFAULT 'mining'` column to `miningJobs` (`'mining' | 'delivering'`)
+- `lib/db/client.ts` — added idempotent `ALTER TABLE mining_jobs ADD COLUMN phase TEXT NOT NULL DEFAULT 'mining'` try/catch migration
+- `lib/db/mining-jobs.ts` — added `updateMiningJobPhase(id, phase)` helper
+- `lib/actions/mining.ts` — imported `updateMiningJobPhase`; added `setMiningJobPhase(jobId, phase)` server action
+- `lib/actions/contracts.ts` — replaced previous stub `deliverCargo` (returned only `{ error? }`) with full version returning `{ contract?, cargo?, error? }` — so callers can inspect fresh contract state and decide whether to continue mining or stop; added `ShipCargo` type import
+- `components/ships/NavControls.tsx` — major additions:
+  - Added imports: `setMiningJobPhase`, `deliverCargo`, `sellCargo`, `TradeSymbol`
+  - Added derived values: `jobPhase`, `isDelivering`, `deliverTerm`, `destinationSymbol`
+  - Added derived values: `showSell`, `deliverableTerms`, `sellableItems` (were undefined — pre-existing bug fixed)
+  - Fixed pre-existing bug: `showRefuelFromCargo` → `canRefuelFromCargo(ship)`
+  - Updated `shouldNavigateToTarget` and `shouldAutoExtract` — both gated on `!isDelivering`
+  - Added delivery booleans: `shouldNavigateToDeliver`, `shouldDockForDelivery`, `shouldDeliverAndSell`
+  - Updated extraction loop stop conditions: cargo full or contract met + has goods → `setMiningJobPhase('delivering')` instead of `stopMiningJob`; no goods → still stop
+  - Updated guard effect: `!isDelivering` guard added so DOCKED-at-delivery doesn't kill the job
+  - Added Effect 1 (deliver phase): navigate to delivery destination; cross-system → error + stop; DOCKED → orbit first
+  - Added Effect 2 (deliver phase): dock at delivery waypoint
+  - Added Effect 3 (deliver phase): deliver cargo (units = `min(inCargo, liveTargetUnits ?? inCargo)`); auto-sell non-target inventory if destination has MARKETPLACE (uses fresh cargo from delivery response); if term still unsatisfied → `setMiningJobPhase('mining')` to resume; if fulfilled → `stopMiningJob`
+  - Moved `AutoExtractPanel` outside `{status === 'IN_ORBIT'}` gate — now shown whenever `showExtract || activeJob?.status === 'running'` (visible during delivery phase)
+  - Added `AutoExtractPanel` props: `isNavigatingToDeliver`, `isDockingForDelivery`, `isDeliveringCargo`
+  - Added delivery status lines in `AutoExtractPanel` running state: "Navigating to delivery…", "Docking…", "Delivering cargo…", "Ready to deliver…"
+
+**Loop phases:**
+
+| Phase | Trigger | Actions |
+|---|---|---|
+| `mining` | job start / after delivery | navigate → orbit → survey → extract loop |
+| `delivering` | cargo full or target units reached | navigate → dock → deliver + sell → back to `mining` or stop |
+
+**Build:** `✓ Compiled successfully` — zero type errors, all routes still PPR.
+
+### 19. MINEABLE_GOODS filter — raw-ore-only contract dropdown
+
+**Goal:** Prevent the auto-extract loop from being offered contracts it cannot fulfill (processed metals require a refinery — not obtainable by direct extraction).
+
+**Modified files:**
+
+- `lib/mining-utils.ts`:
+  - Fixed `DEPOSIT_TRAIT_MAP`: moved `PLATINUM_ORE` from `RARE_METAL_DEPOSITS` → `PRECIOUS_METAL_DEPOSITS` (matches game docs)
+  - Added `export const MINEABLE_GOODS = new Set(Object.keys(DEPOSIT_TRAIT_MAP))` — set of all directly-extractable trade symbols; self-maintaining (stays in sync with map automatically)
+- `components/ships/NavControls.tsx`:
+  - Added `MINEABLE_GOODS` to import from `@/lib/mining-utils`
+  - In `buildDropdownOptions`: added `if (!MINEABLE_GOODS.has(term.tradeSymbol)) continue;` guard — excludes `COPPER`, `IRON`, `ALUMINUM`, `SILVER`, `GOLD`, `PLATINUM`, `URANITE`, `MERITIUM` and any other processed/refined symbols from appearing in the start-job dropdown
+
+**MINEABLE_GOODS set contents** (14 symbols): `IRON_ORE`, `COPPER_ORE`, `ALUMINUM_ORE`, `SILVER_ORE`, `GOLD_ORE`, `DIAMONDS`, `PLATINUM_ORE`, `URANITE_ORE`, `MERITIUM_ORE`, `QUARTZ_SAND`, `SILICON_CRYSTALS`, `PRECIOUS_STONES`, `ICE_WATER`, `AMMONIA_ICE`
+
+**Build:** `✓ Compiled successfully` — zero type errors, all routes still PPR.
+
+### 20. Initialize mining loop from anywhere
+
+**Goal:** Allow any ship with a mining laser to start the auto-extract loop regardless of current nav status or waypoint type. The loop navigates to the nearest extractable waypoint on its own.
+
+**Modified files:**
+
+- `lib/ship-capabilities.ts` — added `hasMiningLaser(ship): boolean`: checks for `MOUNT_MINING_LASER_*` mount; no waypoint required
+- `lib/actions/mining.ts` — `startMiningJob` now **always** fetches ship + system waypoints and finds `targetWaypoint`:
+  - With `deliverSymbol`: existing logic — nearest waypoint with the specific deposit trait
+  - Without `deliverSymbol`: `findBestMiningWaypoint(waypoints, "", ...)` — empty string hits the "any extractable waypoint" fallback in `waypointHasDeposit`; error if no extractable waypoint in system
+  - `targetWaypoint` is now always defined on every created job
+- `components/ships/ShipDetail.tsx` — `needsContracts` condition now uses `hasMiningLaser(ship)` instead of `canExtract(ship, currentWaypoint)` — contracts fetched for any mining ship regardless of status/location
+- `components/ships/NavControls.tsx`:
+  - Added `hasMiningLaser` import from `lib/ship-capabilities`
+  - Added `showAutoExtract = hasMiningLaser(ship)` derived value
+  - Moved `AutoExtractPanel` **outside** the `isTransit` ternary — visible during transit (loop effects are all guarded on `status !== 'IN_TRANSIT'`; arrival watcher resumes loop after landing)
+  - Gate changed: `showExtract || activeJob?.status === 'running'` → `showAutoExtract || activeJob?.status === 'running'`
+
+**Result:** A mining ship docked at a space station (or mid-transit) can now open the Auto-Extract panel, select a contract, and hit Start. The loop will immediately navigate to the nearest suitable asteroid and begin the full mine → deliver → resume cycle.
+
+**Build:** `✓ Compiled successfully` — zero type errors, all routes still PPR.
+
+### 21. Shipyard route + ship purchase/maintenance (`/shipyards/[waypointSymbol]`)
+
+**New files:**
+- `lib/api/queries/shipyard.ts` — `getShipyard(token, waypointSymbol)`: `'use cache'`, `cacheTag('shipyard-{wps}')`, `cacheLife('minutes')`
+- `lib/actions/shipyard.ts` — 7 server actions: `purchaseShip`, `repairShip`, `scrapShip`, `installMount`, `removeMount`, `installModule`, `removeModule`; all revalidate `my-ships` + `my-agent`; `purchaseShip` also revalidates `shipyard-{wps}`
+- `components/shipyards/ShipPurchasePanel.tsx` — `'use client'`; rich mode (ship cards with specs + buy) vs sparse mode (symbol list); cargo capacity derived from `MODULE_CARGO_HOLD_*` module capacities (ShipyardShip has no `cargo` field)
+- `components/shipyards/ShipMaintenancePanel.tsx` — `'use client'`; condition bars + repair; mounts/modules install/remove; scrap with 2-click confirm
+- `components/shipyards/ShipyardView.tsx` — async RSC; parallel fetches shipyard + ships; identifies docked ships; parallel `getRepairCost`/`getScrapValue` per docked ship
+- `components/shipyards/ShipyardViewSkeleton.tsx` — pulse skeleton
+- `app/shipyards/[waypointSymbol]/` — `page.tsx`, `loading.tsx`, `error.tsx`
+
+**Modified files:**
+- `lib/api/queries/ships.ts` — added `getRepairCost(token, shipSymbol)`, `getScrapValue(token, shipSymbol)` (uncached — live estimates)
+- `lib/dal.ts` — added `getShipyard`, `getRepairCost`, `getScrapValue` React.cache wrappers
+- `components/systems/WaypointItem.tsx` — `Shipyard →` link alongside `Market →`
+
+**Build:** `✓ Compiled successfully` — zero type errors, all routes still PPR.
+
+### 22. Contract delivery UI in CargoManifest
+
+**Goal:** Show a Deliver button in the cargo manifest when the ship is DOCKED at a contract delivery destination and has the required goods.
+
+**Modified files:**
+- `components/ships/ShipDetail.tsx` — computes `deliverableMap: DeliverableMap` (map of tradeSymbol → `{contractId, units}[]`) from `acceptedContracts` when DOCKED; passes it to `CargoManifest`
+- `components/ships/CargoManifest.tsx` — added `DeliverableItem` + `DeliverableMap` exported types; added `deliverableMap` prop; renders green "Contract delivery — X units → Deliver" banner per eligible cargo item; calls `deliverCargo` server action + `router.refresh()`
+
+**Key design:** Delivery units = `min(cargoUnits, unitsRequired - unitsFulfilled)` — delivers the max useful amount in one tap. Multiple contracts per trade symbol each get their own button.
+
+**Build:** `✓ Compiled successfully` — zero type errors, all routes still PPR.
+
+### 23. Refactor: ShipRoutingSection + SendShipPanel → components/shared/
+
+**Goal:** Both components were in `components/markets/` but used by shipyard, systems, and an actions file — tech debt.
+
+**Changes:**
+- Created `components/shared/` directory
+- Moved `components/markets/ShipRoutingSection.tsx` → `components/shared/ShipRoutingSection.tsx`
+- Moved `components/markets/SendShipPanel.tsx` → `components/shared/SendShipPanel.tsx`
+- Updated all consumers: `MarketView.tsx`, `ShipyardView.tsx`, `WaypointSendShip.tsx`, `lib/actions/routing.ts`
+
+**Build:** `✓ Compiled successfully` — zero type errors, all routes still PPR.
+
+## Next Steps (prioritized)
+
+1. P4 — Fulfill contract button: show on ship detail + contracts tab when all delivery terms met
+2. P5 — Agent events display in Agent tab
+3. P6 — System map improvements (orbital waypoint offset rendering)
+
 2. Fixed TTL (7d/1d) is wrong — post-reset stale rows would corrupt routing silently.
 
 **New files:**

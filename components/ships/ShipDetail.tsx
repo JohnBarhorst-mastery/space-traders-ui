@@ -1,9 +1,11 @@
 import Link from "next/link";
-import { getMyShip, getSystemWaypoints, getMyContracts, getSurveysForWaypoint } from "@/lib/dal";
+import { getMyShip, getSystemWaypoints, getMyContracts, getMarket } from "@/lib/dal";
 import { getActiveMiningJob } from "@/lib/db/mining-jobs";
-import { canExtract } from "@/lib/ship-capabilities";
+import { canExtract, canBuyOrSell, hasMiningLaser } from "@/lib/ship-capabilities";
+import { getSurveysForWaypoint } from "@/lib/db/surveys";
 import NavControls from "./NavControls";
 import ETABanner from "./ETABanner";
+import CargoManifest, { type DeliverableMap } from "./CargoManifest";
 import type { components } from "@/lib/api/types";
 
 type Ship = components["schemas"]["Ship"];
@@ -143,53 +145,6 @@ function ConditionBar({
   );
 }
 
-// ─── Cargo manifest ──────────────────────────────────────────────────────────
-
-function CargoManifest({ ship }: { ship: Ship }) {
-  const { cargo } = ship;
-  return (
-    <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5 flex flex-col gap-4">
-      <div className="flex items-center justify-between">
-        <SectionHeading>Cargo</SectionHeading>
-        <span className="font-mono text-xs text-zinc-400">
-          {cargo.units} / {cargo.capacity} units
-        </span>
-      </div>
-
-      <ResourceBar
-        label="Hold"
-        current={cargo.units}
-        capacity={cargo.capacity}
-        colorClass={
-          cargo.capacity > 0 && cargo.units / cargo.capacity > 0.9
-            ? "bg-yellow-400"
-            : "bg-blue-400"
-        }
-      />
-
-      {cargo.inventory.length === 0 ? (
-        <p className="font-mono text-xs text-green-400/40">Empty</p>
-      ) : (
-        <div className="divide-y divide-zinc-800">
-          {cargo.inventory.map((item) => (
-            <div
-              key={item.symbol}
-              className="flex items-center justify-between py-2"
-            >
-              <span className="font-mono text-xs text-zinc-300 uppercase tracking-wide">
-                {item.symbol}
-              </span>
-              <span className="font-mono text-xs text-zinc-400">
-                {item.units.toLocaleString()} units
-              </span>
-            </div>
-          ))}
-        </div>
-      )}
-    </div>
-  );
-}
-
 // ─── Mounts ──────────────────────────────────────────────────────────────────
 
 function MountsPanel({ ship }: { ship: Ship }) {
@@ -309,11 +264,13 @@ export default async function ShipDetail({
   // Fetch contracts when:
   //  a) An active job is tied to a contract — needed for live target units.
   //  b) The ship can extract and has no active job — needed for the creation form.
+  //  c) The ship is DOCKED — may have contract delivery terms at this waypoint.
   // getMyContracts is React.cache-wrapped in the DAL, so if already called this
   // render pass the result is free.
   const needsContracts =
     activeJob?.contractId != null ||
-    (!activeJob && !!currentWaypoint && canExtract(ship, currentWaypoint));
+    (!activeJob && hasMiningLaser(ship)) ||
+    ship.nav.status === "DOCKED";
 
   const contracts = needsContracts ? (await getMyContracts()).data : [];
 
@@ -331,8 +288,40 @@ export default async function ShipDetail({
       (c.terms.deliver ?? []).some((t) => t.unitsFulfilled < t.unitsRequired)
   );
 
+  // Market trade goods — fetched when docked at a marketplace so the sell panel
+  // can filter cargo to only items this market trades. getMarket is 'use cache'
+  // tagged so it's free on a warm cache (e.g. after visiting the market page).
+  const marketTradeGoods =
+    !!currentWaypoint && canBuyOrSell(ship, currentWaypoint)
+      ? (await getMarket(ship.nav.waypointSymbol).catch(() => null))
+          ?.tradeGoods ?? undefined
+      : undefined;
+
   const shortName = ship.symbol.split("-").slice(1).join("-");
   const isTransit = ship.nav.status === "IN_TRANSIT";
+
+  // Build a map of tradeSymbol → deliverable contract entries for CargoManifest.
+  // Only applies when the ship is DOCKED at the contract's delivery waypoint
+  // and has the required goods in cargo.
+  const deliverableMap: DeliverableMap = {};
+  if (ship.nav.status === "DOCKED") {
+    for (const contract of acceptedContracts) {
+      for (const term of contract.terms.deliver ?? []) {
+        if (term.destinationSymbol !== ship.nav.waypointSymbol) continue;
+        const cargoItem = ship.cargo.inventory.find(
+          (i) => i.symbol === term.tradeSymbol
+        );
+        if (!cargoItem || cargoItem.units <= 0) continue;
+        const needed = term.unitsRequired - term.unitsFulfilled;
+        if (needed <= 0) continue;
+        const units = Math.min(cargoItem.units, needed);
+        (deliverableMap[term.tradeSymbol] ??= []).push({
+          contractId: contract.id,
+          units,
+        });
+      }
+    }
+  }
 
   return (
     <div className="flex flex-col gap-6">
@@ -392,6 +381,7 @@ export default async function ShipDetail({
         activeJobContract={activeJobContract}
         acceptedContracts={acceptedContracts}
         surveys={surveys}
+        marketTradeGoods={marketTradeGoods}
       />
 
       {/* ── Resources ────────────────────────────────────────────────── */}
@@ -431,7 +421,10 @@ export default async function ShipDetail({
       </div>
 
       {/* ── Cargo ────────────────────────────────────────────────────── */}
-      <CargoManifest ship={ship} />
+      <CargoManifest
+        ship={ship}
+        deliverableMap={deliverableMap}
+      />
 
       {/* ── Mounts + Modules ─────────────────────────────────────────── */}
       <div className="grid grid-cols-1 md:grid-cols-2 gap-6">

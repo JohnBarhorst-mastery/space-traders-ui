@@ -162,9 +162,35 @@ export function canRefuel(ship: Ship, waypoint: Waypoint): boolean {
   );
 }
 
+/**
+ * Ship can refuel from FUEL items in its own cargo hold.
+ * Requires: DOCKED, at least 1 unit of FUEL in cargo, fuel below capacity.
+ * No MARKETPLACE trait required — works anywhere the ship can dock.
+ */
+export function canRefuelFromCargo(ship: Ship): boolean {
+  return (
+    ship.nav.status === "DOCKED" &&
+    ship.fuel.current < ship.fuel.capacity &&
+    ship.cargo.inventory.some((item) => item.symbol === "FUEL")
+  );
+}
+
 /** Ship can buy or sell cargo at this waypoint. */
 export function canBuyOrSell(ship: Ship, waypoint: Waypoint): boolean {
   return ship.nav.status === "DOCKED" && hasTrait(waypoint, "MARKETPLACE");
+}
+
+// ─── Mining laser ─────────────────────────────────────────────────────────────
+
+/**
+ * Ship has a mining laser mount installed.
+ *
+ * Used to gate the auto-extract UI independently of nav status or waypoint type.
+ * A ship with a mining laser can start a job from anywhere — the loop will
+ * navigate to the nearest extractable waypoint on its own.
+ */
+export function hasMiningLaser(ship: Ship): boolean {
+  return hasMount(ship, "MOUNT_MINING_LASER");
 }
 
 // ─── Cooldown ─────────────────────────────────────────────────────────────────

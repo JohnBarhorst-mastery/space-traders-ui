@@ -2,8 +2,8 @@
 
 import { useState } from "react";
 import { getShipRoutingOptions } from "@/lib/actions/routing";
-import { ShipRow } from "@/components/markets/SendShipPanel";
-import type { ShipOption } from "@/components/markets/SendShipPanel";
+import { ShipRow } from "@/components/shared/SendShipPanel";
+import type { ShipOption } from "@/components/shared/SendShipPanel";
 
 export type { ShipOption };
 

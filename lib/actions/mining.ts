@@ -5,6 +5,7 @@ import {
   getActiveMiningJob,
   incrementJobExtractions,
   stopMiningJobById,
+  updateMiningJobPhase,
 } from "@/lib/db/mining-jobs";
 import { getSystemWaypoints } from "@/lib/api/queries/systems";
 import { getMyShip } from "@/lib/api/queries/ships";
@@ -44,42 +45,41 @@ export async function startMiningJob(
     return { error: "A mining job is already running for this ship." };
   }
 
-  let targetWaypoint: string | undefined;
+  // Always fetch ship + system waypoints so we can find the target waypoint,
+  // regardless of whether a contract delivery symbol was provided.
+  const ship = await getMyShip(getToken(), shipSymbol);
+  const systemSymbol = ship.nav.systemSymbol;
 
-  if (params.deliverSymbol) {
-    // Fetch the ship to get current position for distance sorting.
-    const ship = await getMyShip(getToken(), shipSymbol);
-    const systemSymbol = ship.nav.systemSymbol;
+  const { data: waypoints } = await getSystemWaypoints(
+    getToken(),
+    systemSymbol
+  );
 
-    // Fetch all system waypoints (SQLite-cached after first load).
-    const { data: waypoints } = await getSystemWaypoints(
-      getToken(),
-      systemSymbol
-    );
+  const currentWp = waypoints.find(
+    (w) => w.symbol === ship.nav.waypointSymbol
+  );
+  const shipX = currentWp?.x ?? 0;
+  const shipY = currentWp?.y ?? 0;
 
-    // Find the closest extractable waypoint with the required deposit trait.
-    // Use the ship's current waypoint coords as the origin for distance sorting.
-    const currentWp = waypoints.find(
-      (w) => w.symbol === ship.nav.waypointSymbol
-    );
-    const shipX = currentWp?.x ?? 0;
-    const shipY = currentWp?.y ?? 0;
+  // With deliverSymbol → find best waypoint for that specific deposit trait.
+  // Without deliverSymbol → empty string hits the "any extractable waypoint"
+  // fallback in waypointHasDeposit, so we get the nearest asteroid/field.
+  const best = findBestMiningWaypoint(
+    waypoints,
+    params.deliverSymbol ?? "",
+    shipX,
+    shipY
+  );
 
-    const best = findBestMiningWaypoint(
-      waypoints,
-      params.deliverSymbol,
-      shipX,
-      shipY
-    );
-
-    if (!best) {
-      return {
-        error: `No extractable waypoint with ${params.deliverSymbol} deposits found in system ${systemSymbol}.`,
-      };
-    }
-
-    targetWaypoint = best.symbol;
+  if (!best) {
+    return {
+      error: params.deliverSymbol
+        ? `No extractable waypoint with ${params.deliverSymbol} deposits found in system ${systemSymbol}.`
+        : `No extractable waypoint found in system ${systemSymbol}.`,
+    };
   }
+
+  const targetWaypoint = best.symbol;
 
   const job = createMiningJob({
     shipSymbol,
@@ -106,4 +106,16 @@ export async function stopMiningJob(jobId: number): Promise<void> {
  */
 export async function recordExtraction(jobId: number): Promise<void> {
   incrementJobExtractions(jobId);
+}
+
+/**
+ * Update the loop phase of a running job.
+ * 'mining'    — ship is extracting at the target waypoint
+ * 'delivering' — ship is navigating to / delivering at the contract destination
+ */
+export async function setMiningJobPhase(
+  jobId: number,
+  phase: "mining" | "delivering"
+): Promise<void> {
+  updateMiningJobPhase(jobId, phase);
 }

@@ -119,6 +119,13 @@ function createDb(): BetterSQLite3Database<typeof schema> {
     // Column already exists — safe to ignore.
   }
 
+  // Idempotent column migration: add phase to mining_jobs if absent.
+  try {
+    sqlite.exec(`ALTER TABLE mining_jobs ADD COLUMN phase TEXT NOT NULL DEFAULT 'mining'`);
+  } catch {
+    // Column already exists — safe to ignore.
+  }
+
   return db;
 }
 

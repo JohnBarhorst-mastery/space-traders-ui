@@ -57,7 +57,7 @@ export const DEPOSIT_TRAIT_MAP: Record<string, WaypointTraitSymbol> = {
   DIAMONDS:   "PRECIOUS_METAL_DEPOSITS",
 
   // Rare metals
-  PLATINUM_ORE:  "RARE_METAL_DEPOSITS",
+  PLATINUM_ORE:  "PRECIOUS_METAL_DEPOSITS",
   URANITE_ORE:   "RARE_METAL_DEPOSITS",
   MERITIUM_ORE:  "RARE_METAL_DEPOSITS",
 
@@ -70,6 +70,13 @@ export const DEPOSIT_TRAIT_MAP: Record<string, WaypointTraitSymbol> = {
   ICE_WATER:   "ICE_CRYSTALS",
   AMMONIA_ICE: "ICE_CRYSTALS",
 };
+
+/**
+ * Set of all trade symbols directly obtainable by extraction (no refinery needed).
+ * Derived from DEPOSIT_TRAIT_MAP keys — stays in sync automatically.
+ * Used to filter the contract dropdown to raw mineable goods only.
+ */
+export const MINEABLE_GOODS = new Set(Object.keys(DEPOSIT_TRAIT_MAP));
 
 // ─── Waypoint type whitelist ───────────────────────────────────────────────────
 

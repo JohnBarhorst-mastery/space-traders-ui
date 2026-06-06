@@ -2,7 +2,7 @@
 
 import { findRoute } from "@/lib/routing";
 import { getMyShips } from "@/lib/api/queries/fleet";
-import type { ShipOption } from "@/components/markets/SendShipPanel";
+import type { ShipOption } from "@/components/shared/SendShipPanel";
 
 /**
  * Compute routing options for all ships heading to a given waypoint.

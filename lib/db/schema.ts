@@ -106,6 +106,8 @@ export const miningJobs = sqliteTable("mining_jobs", {
   targetWaypoint: text("target_waypoint"),
   /** 'running' | 'stopped' */
   status: text("status").notNull(),
+  /** 'mining' | 'delivering' — current loop phase */
+  phase: text("phase").notNull().default("mining"),
   /** Total extractions performed — persists across browser reloads */
   extractions: integer("extractions").notNull(),
   /** Unix ms */

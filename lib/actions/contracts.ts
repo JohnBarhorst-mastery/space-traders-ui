@@ -7,6 +7,7 @@ import { getMyContracts as queryGetMyContracts } from "@/lib/api/queries/contrac
 import type { components } from "@/lib/api/types";
 
 type Contract = components["schemas"]["Contract"];
+type ShipCargo = components["schemas"]["ShipCargo"];
 type Meta = components["schemas"]["Meta"];
 
 function getToken(): string {
@@ -78,6 +79,42 @@ export async function negotiateContract(
 
   updateTag("my-contracts");
   return {};
+}
+
+/**
+ * Deliver cargo to a contract at the ship's current docked waypoint.
+ *
+ * The ship must be DOCKED at the contract's delivery destination and have the
+ * required trade good in its cargo. Delivered units are removed from the ship.
+ *
+ * Returns the refreshed contract and cargo on success so callers can decide
+ * whether to continue mining or stop.
+ */
+export async function deliverCargo(
+  contractId: string,
+  shipSymbol: string,
+  tradeSymbol: string,
+  units: number
+): Promise<{ contract?: Contract; cargo?: ShipCargo; error?: string }> {
+  const client = createApiClient(getToken());
+
+  const { data, error } = await client.POST(
+    "/my/contracts/{contractId}/deliver",
+    {
+      params: { path: { contractId } },
+      body: { shipSymbol, tradeSymbol, units },
+    }
+  );
+
+  if (error) return { error: formatApiError(error) };
+
+  updateTag("my-contracts");
+  updateTag("my-ships"); // cargo changes after delivery
+
+  return {
+    contract: data.data.contract,
+    cargo: data.data.cargo,
+  };
 }
 
 /**

@@ -126,6 +126,16 @@ export default function WaypointItem({
             </Link>
           )}
 
+          {/* Shipyard link */}
+          {wp.traits.some((t) => t.symbol === "SHIPYARD") && (
+            <Link
+              href={`/shipyards/${wp.symbol}`}
+              className="font-mono text-xs px-1.5 py-0.5 rounded bg-zinc-800 border border-zinc-700/60 text-blue-400/80 hover:text-blue-400 hover:border-blue-400/30 transition-colors whitespace-nowrap"
+            >
+              Shipyard →
+            </Link>
+          )}
+
           {/* Send-ship toggle — inline with badges */}
           <SendShipToggle open={state.open} onToggle={toggle} />
         </div>

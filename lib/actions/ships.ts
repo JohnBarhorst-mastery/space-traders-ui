@@ -125,23 +125,31 @@ export async function patchShipNav(
 }
 
 /**
- * Refuel a ship to full capacity from the market at its current docked waypoint.
- * Credits are deducted; busts both ships and agent caches.
+ * Refuel a ship to full capacity.
+ *
+ * - Default (fromCargo omitted / false): buys fuel from the market at the
+ *   ship's current docked waypoint. Requires DOCKED + MARKETPLACE trait.
+ *   Deducts credits.
+ * - fromCargo: true — consumes FUEL trade goods from the ship's cargo hold.
+ *   No MARKETPLACE required; works anywhere the ship is docked.
+ *
+ * Both modes bust ships + agent caches.
  */
 export async function refuelShip(
-  shipSymbol: string
+  shipSymbol: string,
+  fromCargo = false
 ): Promise<{ error?: string }> {
   const client = createApiClient(getToken());
 
   const { error } = await client.POST("/my/ships/{shipSymbol}/refuel", {
     params: { path: { shipSymbol } },
-    body: {},
+    body: fromCargo ? { fromCargo: true } : {},
   });
 
   if (error) return { error: formatApiError(error) };
 
   updateTag("my-ships");
-  updateTag("my-agent"); // credits change
+  updateTag("my-agent"); // credits may change (market refuel)
   return {};
 }
 
@@ -309,6 +317,29 @@ export async function jumpShip(
   const { error } = await client.POST("/my/ships/{shipSymbol}/jump", {
     params: { path: { shipSymbol } },
     body: { waypointSymbol },
+  });
+
+  if (error) return { error: formatApiError(error) };
+
+  updateTag("my-ships");
+  return {};
+}
+
+/**
+ * Jettison cargo from a ship's hold.
+ * Any nav status is valid — the API does not restrict by location.
+ * Busts my-ships to refresh cargo count.
+ */
+export async function jettisonCargo(
+  shipSymbol: string,
+  symbol: string,
+  units: number
+): Promise<{ error?: string }> {
+  const client = createApiClient(getToken());
+
+  const { error } = await client.POST("/my/ships/{shipSymbol}/jettison", {
+    params: { path: { shipSymbol } },
+    body: { symbol: symbol as components["schemas"]["TradeSymbol"], units },
   });
 
   if (error) return { error: formatApiError(error) };

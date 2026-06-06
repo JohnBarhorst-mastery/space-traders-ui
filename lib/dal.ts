@@ -18,6 +18,11 @@ import {
 } from "./api/queries/systems";
 import { getMarket as queryGetMarket } from "./api/queries/market";
 import { getJumpGate as queryGetJumpGate } from "./api/queries/jump-gate";
+import { getShipyard as queryGetShipyard } from "./api/queries/shipyard";
+import {
+  getRepairCost as queryGetRepairCost,
+  getScrapValue as queryGetScrapValue,
+} from "./api/queries/ships";
 import {
   getSurveysForWaypoint as dbGetSurveysForWaypoint,
 } from "./db/surveys";
@@ -145,3 +150,30 @@ export const getSurveysForWaypoint = cache(
     return dbGetSurveysForWaypoint(waypointSymbol);
   }
 );
+
+/**
+ * Get shipyard data for a waypoint.
+ * Derives systemSymbol from the first two dash-separated parts of waypointSymbol.
+ * Cached for minutes; bust via updateTag(`shipyard-${waypointSymbol}`) after purchases.
+ */
+export const getShipyard = cache(async (waypointSymbol: string) => {
+  const systemSymbol = waypointSymbol.split("-").slice(0, 2).join("-");
+  return queryGetShipyard(getToken(), systemSymbol, waypointSymbol);
+});
+
+/**
+ * Get the estimated repair cost for a ship.
+ * Live API call — not cached across requests. React.cache deduplicates within
+ * a single render pass (e.g. ShipyardView + ShipMaintenancePanel).
+ */
+export const getRepairCost = cache(async (shipSymbol: string) => {
+  return queryGetRepairCost(getToken(), shipSymbol);
+});
+
+/**
+ * Get the estimated scrap value for a ship.
+ * Live API call — not cached across requests.
+ */
+export const getScrapValue = cache(async (shipSymbol: string) => {
+  return queryGetScrapValue(getToken(), shipSymbol);
+});

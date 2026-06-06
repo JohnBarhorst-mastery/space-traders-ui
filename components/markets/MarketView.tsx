@@ -2,7 +2,7 @@ import { Suspense } from "react";
 import Link from "next/link";
 import { getMarket, getMyShips } from "@/lib/dal";
 import TradePanel from "./TradePanel";
-import ShipRoutingSection from "./ShipRoutingSection";
+import ShipRoutingSection from "@/components/shared/ShipRoutingSection";
 import type { components } from "@/lib/api/types";
 
 type Market = components["schemas"]["Market"];
