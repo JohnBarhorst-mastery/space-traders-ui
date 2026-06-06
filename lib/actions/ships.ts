@@ -1,11 +1,11 @@
 "use server";
 
-import { updateTag } from "next/cache";
 import { createApiClient } from "@/lib/api/client";
 import { formatApiError } from "@/lib/api/error";
 import { saveSurveys } from "@/lib/db/surveys";
 import type { components } from "@/lib/api/types";
 import type { LegType } from "@/lib/routing";
+import { safeRevalidateTag } from "@/lib/cache/safe-revalidate-tag";
 
 type ShipNavFlightMode = components["schemas"]["ShipNavFlightMode"];
 type Cooldown = components["schemas"]["Cooldown"];
@@ -37,6 +37,10 @@ type ExtractionResponse = {
   cooldown?: Cooldown;
   error?: string;
 };
+
+function updateTag(tag: string): void {
+  safeRevalidateTag(tag);
+}
 
 function getToken(): string {
   const token = process.env.SPACETRADERS_TOKEN;

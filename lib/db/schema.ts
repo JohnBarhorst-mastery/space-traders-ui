@@ -166,4 +166,35 @@ export const shipRoles = sqliteTable("ship_roles", {
   currentTaskId:     integer("current_task_id"),
   automationEnabled: integer("automation_enabled").notNull().default(0),
   updatedAt:         integer("updated_at").notNull(),
+  nextTickAt:        integer("next_tick_at").notNull().default(0),
+  idleTicks:         integer("idle_ticks").notNull().default(0),
+  idleReason:        text("idle_reason"),
+  idleSince:         integer("idle_since"),
+  lastFailureKey:    text("last_failure_key"),
+  lastFailureMessage:text("last_failure_message"),
+  failureCount:      integer("failure_count").notNull().default(0),
+  lastFailureAt:     integer("last_failure_at"),
+  failureBackoffUntil: integer("failure_backoff_until"),
+});
+
+/**
+ * Credit event ledger.
+ *
+ * One row per credit-changing event (sell, mine, refuel, etc.).
+ * Scoped to the current server reset via reset_date so history is
+ * automatically partitioned across resets.
+ */
+export const creditEvents = sqliteTable("credit_events", {
+  id:             integer("id").primaryKey({ autoIncrement: true }),
+  resetDate:      text("reset_date").notNull(),
+  shipSymbol:     text("ship_symbol").notNull(),
+  /** One of: SELL, MINE, SIPHON, CONTRACT, PURCHASE, REFUEL, REPAIR */
+  eventType:      text("event_type").notNull(),
+  tradeSymbol:    text("trade_symbol"),
+  units:          integer("units"),
+  /** Positive = income, negative = cost */
+  creditDelta:    integer("credit_delta").notNull(),
+  creditsAfter:   integer("credits_after").notNull(),
+  waypointSymbol: text("waypoint_symbol"),
+  recordedAt:     integer("recorded_at").notNull(),
 });

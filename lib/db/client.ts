@@ -130,8 +130,32 @@ function createDb(): BetterSQLite3Database<typeof schema> {
       role               TEXT    NOT NULL DEFAULT 'IDLE',
       current_task_id    INTEGER,
       automation_enabled INTEGER NOT NULL DEFAULT 0,
-      updated_at         INTEGER NOT NULL
+      updated_at         INTEGER NOT NULL,
+      next_tick_at       INTEGER NOT NULL DEFAULT 0,
+      idle_ticks         INTEGER NOT NULL DEFAULT 0,
+      idle_reason        TEXT,
+      idle_since         INTEGER,
+      last_failure_key   TEXT,
+      last_failure_message TEXT,
+      failure_count      INTEGER NOT NULL DEFAULT 0,
+      last_failure_at    INTEGER,
+      failure_backoff_until INTEGER
     );
+
+    CREATE TABLE IF NOT EXISTS credit_events (
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      reset_date      TEXT    NOT NULL,
+      ship_symbol     TEXT    NOT NULL,
+      event_type      TEXT    NOT NULL,
+      trade_symbol    TEXT,
+      units           INTEGER,
+      credit_delta    INTEGER NOT NULL,
+      credits_after   INTEGER NOT NULL,
+      waypoint_symbol TEXT,
+      recorded_at     INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_credit_events_reset_date
+      ON credit_events (reset_date, recorded_at);
   `);
 
   // Idempotent column migration: add target_waypoint to mining_jobs if absent.
@@ -145,6 +169,57 @@ function createDb(): BetterSQLite3Database<typeof schema> {
   // Idempotent column migration: add phase to mining_jobs if absent.
   try {
     sqlite.exec(`ALTER TABLE mining_jobs ADD COLUMN phase TEXT NOT NULL DEFAULT 'mining'`);
+  } catch {
+    // Column already exists — safe to ignore.
+  }
+
+  // Idempotent column migration: add next_tick_at to ship_roles if absent.
+  try {
+    sqlite.exec(`ALTER TABLE ship_roles ADD COLUMN next_tick_at INTEGER NOT NULL DEFAULT 0`);
+  } catch {
+    // Column already exists — safe to ignore.
+  }
+
+  // Idempotent column migration: add idle tracking fields to ship_roles if absent.
+  try {
+    sqlite.exec(`ALTER TABLE ship_roles ADD COLUMN idle_ticks INTEGER NOT NULL DEFAULT 0`);
+  } catch {
+    // Column already exists — safe to ignore.
+  }
+  try {
+    sqlite.exec(`ALTER TABLE ship_roles ADD COLUMN idle_reason TEXT`);
+  } catch {
+    // Column already exists — safe to ignore.
+  }
+  try {
+    sqlite.exec(`ALTER TABLE ship_roles ADD COLUMN idle_since INTEGER`);
+  } catch {
+    // Column already exists — safe to ignore.
+  }
+
+  // Idempotent column migration: add task-failure tracking fields to ship_roles.
+  try {
+    sqlite.exec(`ALTER TABLE ship_roles ADD COLUMN last_failure_key TEXT`);
+  } catch {
+    // Column already exists — safe to ignore.
+  }
+  try {
+    sqlite.exec(`ALTER TABLE ship_roles ADD COLUMN last_failure_message TEXT`);
+  } catch {
+    // Column already exists — safe to ignore.
+  }
+  try {
+    sqlite.exec(`ALTER TABLE ship_roles ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0`);
+  } catch {
+    // Column already exists — safe to ignore.
+  }
+  try {
+    sqlite.exec(`ALTER TABLE ship_roles ADD COLUMN last_failure_at INTEGER`);
+  } catch {
+    // Column already exists — safe to ignore.
+  }
+  try {
+    sqlite.exec(`ALTER TABLE ship_roles ADD COLUMN failure_backoff_until INTEGER`);
   } catch {
     // Column already exists — safe to ignore.
   }

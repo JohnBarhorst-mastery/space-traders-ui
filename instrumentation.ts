@@ -15,16 +15,15 @@
 export async function register() {
   if (process.env.NEXT_RUNTIME !== "nodejs") return;
   if (process.env.AUTOMATION_ENABLED !== "true") return;
+  if (!process.env.SPACETRADERS_TOKEN) return;
 
-  const { runAutomationLoop } = await import(
+  const { ensureAutomationLoopRunning } = await import(
     "./lib/automation/automation-loop"
   );
   const { markDaemonStarted } = await import("./lib/automation/daemon-state");
 
   markDaemonStarted();
 
-  // Fire-and-forget — must NOT be awaited or the server will stall on startup.
-  runAutomationLoop().catch((err) => {
-    console.error("[automation] Loop crashed unexpectedly:", err);
-  });
+  // Fire-and-forget idempotent loop startup.
+  ensureAutomationLoopRunning();
 }

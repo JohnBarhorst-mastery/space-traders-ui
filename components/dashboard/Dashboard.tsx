@@ -2,7 +2,7 @@
 
 import TabBar from "./TabBar";
 
-type Tab = "agent" | "contracts" | "fleet" | "systems";
+type Tab = "agent" | "contracts" | "fleet" | "revenue" | "systems";
 
 export default function Dashboard({
   activeTab,

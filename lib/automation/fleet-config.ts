@@ -1,0 +1,127 @@
+/**
+ * Fleet automation configuration.
+ *
+ * All tunable parameters for the automation system live here.
+ * Adjust between resets without touching orchestrator logic.
+ *
+ * Ships are referenced by their ShipType string (e.g. "SHIP_MINING_DRONE")
+ * rather than importing the full type union to keep this file lightweight
+ * and easy to edit.
+ */
+
+// ─── Fleet expansion ──────────────────────────────────────────────────────────
+
+/**
+ * Ships are purchased in this order. Repeat an entry to buy multiples of
+ * a type before moving on. The orchestrator works through this list in
+ * sequence as credits allow, skipping entries that aren't available at
+ * the current shipyard.
+ *
+ * Adjust this between resets based on starting system + shipyard stock.
+ */
+export const PURCHASE_PRIORITY: string[] = [
+  "SHIP_MINING_DRONE",
+  "SHIP_MINING_DRONE",
+  "SHIP_MINING_DRONE",
+  "SHIP_LIGHT_HAULER",
+  "SHIP_MINING_DRONE",
+  "SHIP_SURVEYOR",
+  "SHIP_SIPHON_DRONE",
+];
+
+// ─── Phase transitions ────────────────────────────────────────────────────────
+
+/**
+ * Number of dedicated miner ships (not command frigate) required before
+ * the command frigate transitions from MINER to HAULER role.
+ */
+export const HAULER_TRANSITION_AT = 2;
+
+/**
+ * Total fleet size at which the orchestrator transitions from GROWTH to
+ * MATURE phase.
+ */
+export const MATURE_PHASE_AT = 12;
+
+// ─── Maintenance thresholds ───────────────────────────────────────────────────
+
+/** Fuel fraction (0–1) below which a REFUEL task preempts the current task. */
+export const FUEL_LOW_THRESHOLD = 0.2;
+
+/** Component condition (0–1) below which a REPAIR task is scheduled. */
+export const CONDITION_LOW_THRESHOLD = 0.5;
+
+// ─── Credits ──────────────────────────────────────────────────────────────────
+
+/**
+ * Minimum credits to keep in reserve at all times.
+ * The expansion logic will not trigger a purchase that would drop
+ * the credit balance below this amount.
+ */
+export const CREDIT_RESERVE = 50_000;
+
+// ─── Market intelligence ──────────────────────────────────────────────────────
+
+/**
+ * Minimum milliseconds before the SCAN_MARKET probe will revisit the
+ * same marketplace waypoint. Waypoints refreshed more recently than this
+ * are considered "fresh" and skipped.
+ *
+ * When all markets are fresh, the probe uses nextTickAt to sleep until
+ * the earliest market needs refreshing — no wasted ticks.
+ */
+export const MARKET_FRESHNESS_MS = 30 * 60 * 1000; // 30 minutes
+
+// ─── Contract evaluation ──────────────────────────────────────────────────────
+
+/**
+ * Minimum ratio of contract total payout to free-market sell value of the
+ * required goods. A value of 1.0 means break-even; 1.2 means 20% premium.
+ *
+ * Set to 1.0 early in a reset when contracts are the fastest path to
+ * expansion credits. Increase later when free-market arbitrage is stronger.
+ */
+export const CONTRACT_PROFIT_MULTIPLIER = 1.0;
+
+// ─── Hauler-miner coordination ────────────────────────────────────────────────
+
+/**
+ * Cargo fill fraction (0–1) at which a miner signals its assigned hauler
+ * for a pickup. 0.9 = signal when 90% full.
+ */
+export const MINER_HANDOFF_THRESHOLD = 0.9;
+
+// ─── Idle policy ──────────────────────────────────────────────────────────────
+
+/**
+ * Idle assignment passes before a general-purpose ship is force-assigned a
+ * fallback task (typically SCAN_MARKET) when no primary task is available.
+ */
+export const IDLE_ESCALATE_TICKS = 3;
+
+/**
+ * Idle assignment passes before specialized ships (e.g. haulers waiting for
+ * pickups) are force-assigned fallback work.
+ */
+export const IDLE_ESCALATE_TICKS_SPECIALIZED = 12;
+
+// ─── Task failure backoff / retention ───────────────────────────────────────
+
+/**
+ * Base cooldown applied after a task failure. Consecutive failures on the same
+ * task key use exponential backoff from this base.
+ */
+export const TASK_FAILURE_BACKOFF_BASE_MS = 30_000;
+
+/**
+ * Upper bound for task failure backoff.
+ */
+export const TASK_FAILURE_BACKOFF_MAX_MS = 10 * 60 * 1000;
+
+/**
+ * Failure telemetry retention window for per-ship task errors.
+ *
+ * We keep only the latest failure metadata per ship and automatically clear
+ * it after this TTL to avoid indefinite local/Docker data growth.
+ */
+export const TASK_FAILURE_TTL_MS = 6 * 60 * 60 * 1000;

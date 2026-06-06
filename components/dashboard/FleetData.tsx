@@ -1,7 +1,8 @@
 import { getMyShips } from "@/lib/dal";
-import FleetShipCard from "@/components/ships/FleetShipCard";
 import FleetAutomationPanel from "@/components/dashboard/FleetAutomationPanel";
+import FleetLivePanel from "@/components/dashboard/FleetLivePanel";
 import type { DaemonState, ShipRole, FleetTask } from "@/lib/automation/types";
+import type { components } from "@/lib/api/types";
 
 // ─── Automation status fetch ──────────────────────────────────────────────────
 
@@ -13,6 +14,27 @@ interface AutomationStatus {
     role: ShipRole;
     currentTask: FleetTask | null;
   }>;
+}
+
+interface FleetLiveStatus {
+  daemon: DaemonState;
+  ships: Array<{
+    ship: components["schemas"]["Ship"];
+    automationEnabled: boolean;
+    automationRole: ShipRole;
+    currentTask: FleetTask | null;
+    idleTicks?: number;
+    idleReasonCode?: string | null;
+    idleSince?: number | null;
+    automationIdleReason?: string | null;
+    lastFailureKey?: string | null;
+    lastFailureMessage?: string | null;
+    failureCount?: number;
+    lastFailureAt?: number | null;
+    failureBackoffUntil?: number | null;
+    failureBackoffRemainingSeconds?: number;
+  }>;
+  updatedAt: number;
 }
 
 async function fetchAutomationStatus(): Promise<AutomationStatus> {
@@ -29,6 +51,23 @@ async function fetchAutomationStatus(): Promise<AutomationStatus> {
     return {
       daemon: { status: "paused", lastTickAt: null, tickCount: 0, recentErrors: [] },
       ships: [],
+    };
+  }
+}
+
+async function fetchLiveFleetStatus(): Promise<FleetLiveStatus> {
+  try {
+    const baseUrl = process.env.NEXT_PUBLIC_BASE_URL ?? "http://localhost:3000";
+    const res = await fetch(`${baseUrl}/api/fleet/live`, {
+      cache: "no-store",
+    });
+    if (!res.ok) throw new Error(`Status ${res.status}`);
+    return res.json();
+  } catch {
+    return {
+      daemon: { status: "paused", lastTickAt: null, tickCount: 0, recentErrors: [] },
+      ships: [],
+      updatedAt: Date.now(),
     };
   }
 }
@@ -51,9 +90,10 @@ function StatCard({ label, value }: { label: string; value: number }) {
 // ─── Main ────────────────────────────────────────────────────────────────────
 
 export default async function FleetData() {
-  const [{ data: ships, meta }, automationStatus] = await Promise.all([
+  const [{ data: ships, meta }, automationStatus, liveFleetStatus] = await Promise.all([
     getMyShips({ page: 1, limit: 20 }),
     fetchAutomationStatus(),
+    fetchLiveFleetStatus(),
   ]);
 
   const inTransit = ships.filter((s) => s.nav.status === "IN_TRANSIT").length;
@@ -85,18 +125,8 @@ export default async function FleetData() {
         initialStatus={automationStatus}
       />
 
-      {/* Ship cards */}
-      {ships.length === 0 ? (
-        <p className="font-mono text-xs text-green-400/60 py-4 px-1">
-          No ships registered to this agent.
-        </p>
-      ) : (
-        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-3">
-          {ships.map((ship) => (
-            <FleetShipCard key={ship.symbol} ship={ship} />
-          ))}
-        </div>
-      )}
+      {/* Unified live fleet feed (nav state + automation state together) */}
+      <FleetLivePanel initialData={liveFleetStatus} />
     </div>
   );
 }

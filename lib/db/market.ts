@@ -53,3 +53,33 @@ export function getLatestMarketSnapshot(
 
   return JSON.parse(row.data) as Market;
 }
+
+/**
+ * Return how old (in milliseconds) the most recent market snapshot is for a
+ * waypoint, relative to now.
+ *
+ * Returns Infinity when:
+ *   - no snapshot exists for the waypoint, OR
+ *   - the most recent snapshot predates `resetDate` (stale from a prior reset)
+ *
+ * A return value >= MARKET_FRESHNESS_MS means the waypoint needs rescanning.
+ */
+export function getMarketSnapshotAge(
+  waypointSymbol: string,
+  resetDate: Date
+): number {
+  const row = db
+    .select()
+    .from(marketSnapshots)
+    .where(eq(marketSnapshots.waypointSymbol, waypointSymbol))
+    .orderBy(desc(marketSnapshots.snapshotAt))
+    .limit(1)
+    .get();
+
+  if (!row) return Infinity;
+
+  // Reject snapshots taken before the last reset
+  if (row.snapshotAt <= resetDate.getTime()) return Infinity;
+
+  return Date.now() - row.snapshotAt;
+}

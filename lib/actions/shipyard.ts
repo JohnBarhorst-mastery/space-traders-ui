@@ -1,15 +1,19 @@
 "use server";
 
-import { updateTag } from "next/cache";
 import { createApiClient } from "@/lib/api/client";
 import { formatApiError } from "@/lib/api/error";
 import type { components } from "@/lib/api/types";
+import { safeRevalidateTag } from "@/lib/cache/safe-revalidate-tag";
 
 type ShipType = components["schemas"]["ShipType"];
 
 // ─── Shared response type ─────────────────────────────────────────────────────
 
 type ActionResult = { error?: string };
+
+function updateTag(tag: string): void {
+  safeRevalidateTag(tag);
+}
 
 function getToken(): string {
   const token = process.env.SPACETRADERS_TOKEN;

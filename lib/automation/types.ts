@@ -9,7 +9,7 @@
 // ─── Ship roles ───────────────────────────────────────────────────────────────
 
 /** The high-level role a ship is playing in the fleet at any given time. */
-export type ShipRole = "MINER" | "HAULER" | "SURVEYOR" | "IDLE";
+export type ShipRole = "MINER" | "HAULER" | "SURVEYOR" | "IDLE" | "SCOUT";
 
 // ─── Fleet task system ────────────────────────────────────────────────────────
 
@@ -17,17 +17,28 @@ export type ShipRole = "MINER" | "HAULER" | "SURVEYOR" | "IDLE";
  * The kind of work a fleet task represents.
  *
  * MINE             — extract resources at a target asteroid
+ * SIPHON           — siphon gases at a gas giant
+ * SURVEY           — survey an asteroid field to generate targeted extraction deposits
  * SELL             — travel to a market and sell cargo
+ * JETTISON         — discard unsellable cargo (never fuel/contract-protected goods)
  * DELIVER_CONTRACT — deliver specific goods to a contract destination
  * REFUEL           — navigate to nearest fuel source and top up
  * REPAIR           — navigate to nearest shipyard and repair components
+ * SCAN_MARKET      — patrol a rotation of marketplace waypoints and refresh snapshots
+ * PURCHASE         — travel to a shipyard and purchase a specific ship type
  */
 export type FleetTaskType =
   | "MINE"
+  | "HAUL"
+  | "SIPHON"
+  | "SURVEY"
   | "SELL"
+  | "JETTISON"
   | "DELIVER_CONTRACT"
   | "REFUEL"
-  | "REPAIR";
+  | "REPAIR"
+  | "SCAN_MARKET"
+  | "PURCHASE";
 
 /**
  * Lifecycle of a fleet task row.
@@ -49,6 +60,26 @@ export type FleetTaskStatus =
 // Each task type carries a structured payload stored as JSON in SQLite.
 // The state machine parses task.metadata and casts to the appropriate shape.
 
+export interface SiphonTaskMeta {
+  /** Gas giant waypoint symbol where siphoning will take place. Same system only. */
+  targetWaypoint: string;
+  /**
+   * Specific gas resource to accumulate (e.g. "HYDROCARBON").
+   * Undefined → siphon whatever comes out.
+   */
+  depositSymbol?: string;
+}
+
+export interface SurveyTaskMeta {
+  /** Asteroid field waypoint to survey at. Same system only. */
+  targetWaypoint: string;
+  /**
+   * Task type to transition to after the survey completes.
+   * Undefined → orchestrator will decide (typically MINE).
+   */
+  returnToTask?: FleetTaskType;
+}
+
 export interface MineTaskMeta {
   /** Waypoint symbol where extraction will take place. Same system only. */
   targetWaypoint: string;
@@ -64,6 +95,17 @@ export interface MineTaskMeta {
    * is full or the contract quantity is reached.
    */
   deliverWaypoint?: string;
+  /** Assigned hauler ship symbol for handoff mode. */
+  haulerSymbol?: string;
+  /** True when miner is full enough and waiting for hauler pickup. */
+  waitingForHauler?: boolean;
+}
+
+export interface HaulTaskMeta {
+  /** Asteroid waypoint where assigned miners are extracting. */
+  miningWaypoint: string;
+  /** Market waypoint where hauler sells collected cargo. */
+  sellMarket: string;
 }
 
 export interface SellTaskMeta {
@@ -74,6 +116,13 @@ export interface SellTaskMeta {
    * (except FUEL, which is kept for travel).
    */
   tradeSymbols?: string[];
+}
+
+export interface JettisonTaskMeta {
+  /** Specific goods to discard. Undefined means all non-fuel cargo. */
+  tradeSymbols?: string[];
+  /** Goods that must never be jettisoned (e.g. accepted contract goods). */
+  keepSymbols?: string[];
 }
 
 export interface DeliverContractMeta {
@@ -98,12 +147,32 @@ export interface RepairTaskMeta {
   targetWaypoint: string;
 }
 
+export interface ScanMarketTaskMeta {
+  /** Ordered list of marketplace waypoint symbols to patrol in rotation. */
+  waypointRotation: string[];
+  /** Index into waypointRotation — next waypoint to check. */
+  rotationIndex: number;
+}
+
+export interface PurchaseTaskMeta {
+  /** Shipyard waypoint to travel to. */
+  targetShipyard: string;
+  /** Ship type to purchase (e.g. "SHIP_MINING_DRONE"). */
+  shipType: string;
+}
+
 export type FleetTaskMeta =
   | MineTaskMeta
+  | HaulTaskMeta
+  | SiphonTaskMeta
+  | SurveyTaskMeta
   | SellTaskMeta
+  | JettisonTaskMeta
   | DeliverContractMeta
   | RefuelTaskMeta
-  | RepairTaskMeta;
+  | RepairTaskMeta
+  | ScanMarketTaskMeta
+  | PurchaseTaskMeta;
 
 // ─── DB row shapes ────────────────────────────────────────────────────────────
 // These mirror the Drizzle inferred types for the fleet_tasks and ship_roles
@@ -140,6 +209,27 @@ export interface ShipRoleRow {
   automationEnabled: boolean;
   /** Unix timestamp ms */
   updatedAt: number;
+  /**
+   * Unix timestamp ms of when the ship should next be ticked by the
+   * automation loop. 0 means "tick immediately".
+   */
+  nextTickAt: number;
+  /** Number of consecutive assignment passes where ship remained idle. */
+  idleTicks: number;
+  /** Machine-friendly reason code for current idle streak. */
+  idleReason: string | null;
+  /** Unix timestamp ms when current idle streak started. */
+  idleSince: number | null;
+  /** Stable key identifying the most recent failed task assignment pattern. */
+  lastFailureKey: string | null;
+  /** Last known error message from state machine/orchestrator failure path. */
+  lastFailureMessage: string | null;
+  /** Consecutive failures for lastFailureKey. */
+  failureCount: number;
+  /** Unix timestamp ms of the most recent failure update. */
+  lastFailureAt: number | null;
+  /** Unix timestamp ms before which matching assignments should be deferred. */
+  failureBackoffUntil: number | null;
 }
 
 // ─── Orchestrator context ─────────────────────────────────────────────────────
@@ -164,7 +254,15 @@ export interface TickContext {
  * complete — task is finished; orchestrator should assign next task
  * failed   — unrecoverable error; orchestrator should mark task failed + log
  */
-export type TickResult = "continue" | "complete" | "failed";
+export type TickResult = "continue" | "complete" | "failed" | TickFailureResult;
+
+export interface TickFailureResult {
+  status: "failed";
+  /** Human-readable failure reason for diagnostics/UI telemetry. */
+  reason?: string;
+  /** Optional short suffix to partition failure keys (e.g. API_4254). */
+  failureKeyHint?: string;
+}
 
 // ─── Daemon state ─────────────────────────────────────────────────────────────
 

@@ -1,11 +1,12 @@
 import Link from "next/link";
 
-type Tab = "agent" | "contracts" | "fleet" | "systems";
+type Tab = "agent" | "contracts" | "fleet" | "revenue" | "systems";
 
 const TABS: { id: Tab; label: string }[] = [
   { id: "agent", label: "Agent" },
   { id: "contracts", label: "Contracts" },
   { id: "fleet", label: "Fleet" },
+  { id: "revenue", label: "Revenue" },
   { id: "systems", label: "Systems" },
 ];
 

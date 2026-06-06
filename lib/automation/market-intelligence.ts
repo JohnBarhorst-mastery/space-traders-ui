@@ -3,10 +3,43 @@ import "server-only";
 import type { components } from "@/lib/api/types";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 import { getLatestMarketSnapshot } from "@/lib/db/market";
-import { calcDistance } from "@/lib/nav-estimates";
+import { calcDistance, calcFuelCost } from "@/lib/nav-estimates";
 
 type Ship = components["schemas"]["Ship"];
 type Waypoint = components["schemas"]["Waypoint"];
+
+export interface SellMarketMatch {
+  waypointSymbol: string;
+  sellPrice: number;
+  fuelRequired: number;
+}
+
+function getShipPosition(ship: Ship): { x: number; y: number } {
+  return {
+    x: ship.nav.route.destination.x,
+    y: ship.nav.route.destination.y,
+  };
+}
+
+function estimateFuelRequired(ship: Ship, waypoint: Waypoint): number {
+  if (ship.nav.waypointSymbol === waypoint.symbol) return 0;
+  const pos = getShipPosition(ship);
+  const dist = calcDistance(pos.x, pos.y, waypoint.x, waypoint.y);
+  return calcFuelCost(dist, ship.nav.flightMode);
+}
+
+function canReachWaypointWithCurrentFuel(ship: Ship, waypoint: Waypoint): boolean {
+  if (ship.nav.waypointSymbol === waypoint.symbol) return true;
+  if (ship.fuel.capacity <= 0) return false;
+  return ship.fuel.current >= estimateFuelRequired(ship, waypoint);
+}
+
+export function isWaypointReachableWithCurrentFuel(
+  ship: Ship,
+  waypoint: Waypoint
+): boolean {
+  return canReachWaypointWithCurrentFuel(ship, waypoint);
+}
 
 /**
  * Find the best market in the ship's current system to sell a given good.
@@ -52,6 +85,103 @@ export function getBestSellMarket(
   }
 
   return best;
+}
+
+/**
+ * Find the best sell market that is reachable with the ship's current fuel.
+ *
+ * Ranks by sellPrice descending with fuelRequired as a tie-breaker.
+ * Returns null when no reachable market snapshot exists for the good.
+ */
+export function getBestReachableSellMarket(
+  tradeSymbol: string,
+  ship: Ship,
+  resetDate: Date
+): SellMarketMatch | null {
+  const matches = getReachableSellMarketsForSymbol(tradeSymbol, ship, resetDate);
+  return matches[0] ?? null;
+}
+
+export function getKnownSellMarketsForSymbol(
+  tradeSymbol: string,
+  ship: Ship,
+  resetDate: Date
+): SellMarketMatch[] {
+  const systemSymbol = ship.nav.systemSymbol;
+  const waypoints = getCachedSystemWaypoints(systemSymbol, resetDate);
+  if (!waypoints) return [];
+
+  const matches: SellMarketMatch[] = [];
+
+  for (const waypoint of waypoints) {
+    const hasMarketplace = waypoint.traits.some(
+      (t) => t.symbol === "MARKETPLACE"
+    );
+    if (!hasMarketplace) continue;
+
+    const snapshot = getLatestMarketSnapshot(waypoint.symbol, resetDate);
+    if (!snapshot?.tradeGoods) continue;
+
+    const tradeGood = snapshot.tradeGoods.find(
+      (g) =>
+        g.symbol === tradeSymbol &&
+        (g.type === "IMPORT" || g.type === "EXCHANGE")
+    );
+    if (!tradeGood) continue;
+
+    matches.push({
+      waypointSymbol: waypoint.symbol,
+      sellPrice: tradeGood.sellPrice,
+      fuelRequired: estimateFuelRequired(ship, waypoint),
+    });
+  }
+
+  return matches.sort((a, b) => {
+    if (b.sellPrice !== a.sellPrice) return b.sellPrice - a.sellPrice;
+    return a.fuelRequired - b.fuelRequired;
+  });
+}
+
+export function getReachableSellMarketsForSymbol(
+  tradeSymbol: string,
+  ship: Ship,
+  resetDate: Date
+): SellMarketMatch[] {
+  const systemSymbol = ship.nav.systemSymbol;
+  const waypoints = getCachedSystemWaypoints(systemSymbol, resetDate);
+  if (!waypoints) return [];
+
+  const matches: SellMarketMatch[] = [];
+
+  for (const waypoint of waypoints) {
+    const hasMarketplace = waypoint.traits.some(
+      (t) => t.symbol === "MARKETPLACE"
+    );
+    if (!hasMarketplace) continue;
+    if (!canReachWaypointWithCurrentFuel(ship, waypoint)) continue;
+
+    const snapshot = getLatestMarketSnapshot(waypoint.symbol, resetDate);
+    if (!snapshot?.tradeGoods) continue;
+
+    const tradeGood = snapshot.tradeGoods.find(
+      (g) =>
+        g.symbol === tradeSymbol &&
+        (g.type === "IMPORT" || g.type === "EXCHANGE")
+    );
+    if (!tradeGood) continue;
+
+    const fuelRequired = estimateFuelRequired(ship, waypoint);
+    matches.push({
+      waypointSymbol: waypoint.symbol,
+      sellPrice: tradeGood.sellPrice,
+      fuelRequired,
+    });
+  }
+
+  return matches.sort((a, b) => {
+    if (b.sellPrice !== a.sellPrice) return b.sellPrice - a.sellPrice;
+    return a.fuelRequired - b.fuelRequired;
+  });
 }
 
 /**
@@ -123,6 +253,28 @@ export function getNearestFuelSource(
   return fuelSources.reduce((nearest, wp) => {
     const dNearest = calcDistance(nearest.x, nearest.y, shipX, shipY);
     const dWp = calcDistance(wp.x, wp.y, shipX, shipY);
+    return dWp < dNearest ? wp : nearest;
+  });
+}
+
+/**
+ * Return the nearest fuel source reachable with current fuel.
+ */
+export function getNearestReachableFuelSource(
+  ship: Ship,
+  waypoints: Waypoint[],
+  resetDate: Date
+): Waypoint | null {
+  const fuelSources = getFuelSourcesInSystem(waypoints, resetDate).filter((wp) =>
+    canReachWaypointWithCurrentFuel(ship, wp)
+  );
+
+  if (fuelSources.length === 0) return null;
+
+  const pos = getShipPosition(ship);
+  return fuelSources.reduce((nearest, wp) => {
+    const dNearest = calcDistance(nearest.x, nearest.y, pos.x, pos.y);
+    const dWp = calcDistance(wp.x, wp.y, pos.x, pos.y);
     return dWp < dNearest ? wp : nearest;
   });
 }

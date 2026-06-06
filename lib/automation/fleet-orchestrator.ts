@@ -4,16 +4,34 @@ import type { components } from "@/lib/api/types";
 import type {
   TickContext,
   MineTaskMeta,
+  HaulTaskMeta,
   SellTaskMeta,
+  JettisonTaskMeta,
+  DeliverContractMeta,
+  SurveyTaskMeta,
   RefuelTaskMeta,
   RepairTaskMeta,
+  ScanMarketTaskMeta,
+  PurchaseTaskMeta,
 } from "@/lib/automation/types";
+import {
+  HAULER_TRANSITION_AT,
+  MATURE_PHASE_AT,
+  PURCHASE_PRIORITY,
+  CREDIT_RESERVE,
+  IDLE_ESCALATE_TICKS,
+  IDLE_ESCALATE_TICKS_SPECIALIZED,
+} from "@/lib/automation/fleet-config";
 import { tickShip } from "@/lib/automation/ship-state-machine";
 import {
-  getBestSellMarket,
+  getBestReachableSellMarket,
+  getKnownSellMarketsForSymbol,
+  getNearestReachableFuelSource,
   getNearestFuelSource,
   getNearestShipyard,
+  isWaypointReachableWithCurrentFuel,
 } from "@/lib/automation/market-intelligence";
+import { getSystemWaypoints } from "@/lib/api/queries/systems";
 import {
   rankMinableGoods,
   shouldAcceptContract,
@@ -27,16 +45,60 @@ import {
   failFleetTask,
   getShipRoleRow,
   upsertShipRole,
+  bumpShipIdleTracking,
+  clearShipIdleTracking,
+  clearShipFailureTracking,
   getAutomatedShips,
+  isShipTaskInBackoff,
+  recordShipTaskFailure,
+  updateFleetTaskMetadata,
 } from "@/lib/db/fleet";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
+import { getSurveysForWaypoint } from "@/lib/db/surveys";
 import { findBestMiningWaypoint } from "@/lib/mining-utils";
-import { hasMiningLaser } from "@/lib/ship-capabilities";
+import { hasMiningLaser, hasSurveyor } from "@/lib/ship-capabilities";
 import { createApiClient } from "@/lib/api/client";
 import { formatApiError } from "@/lib/api/error";
 
 type Ship = components["schemas"]["Ship"];
 type Waypoint = components["schemas"]["Waypoint"];
+
+type OutstandingContractTerm = {
+  contractId: string;
+  tradeSymbol: string;
+  destinationWaypoint: string;
+  unitsRemaining: number;
+};
+
+type IdleReasonCode =
+  | "SCOUT_SLEEP"
+  | "HAULER_WAITING_PICKUP"
+  | "NO_CARGO_CAPACITY"
+  | "NO_MINABLE_WAYPOINT"
+  | "NO_WAYPOINT_CACHE"
+  | "TASK_BACKOFF"
+  | "NO_ASSIGNMENT";
+
+function parseTaskFailureCodeHint(taskMessage: string): string | null {
+  const match = taskMessage.match(/^([A-Z_]+)\s.*code=(\d+)/);
+  if (!match) return null;
+  const [, prefix, code] = match;
+  return `${prefix}_${code}`;
+}
+
+function buildSellFailureKey(tradeSymbols: string[]): string {
+  return `SELL:${normalizeTradeSymbols(tradeSymbols)}`;
+}
+
+function getSystemFromWaypointSymbol(waypointSymbol: string): string | null {
+  const parts = waypointSymbol.split("-");
+  if (parts.length < 2) return null;
+  return `${parts[0]}-${parts[1]}`;
+}
+
+function normalizeTradeSymbols(tradeSymbols: string[]): string {
+  return [...new Set(tradeSymbols)].sort().join(",");
+}
 
 // ─── Module-level tick counter ────────────────────────────────────────────────
 // Persists across tick boundaries (orchestrator is reinstantiated each tick).
@@ -60,6 +122,38 @@ const REFUEL_PRIORITY = 10;
 /** Priority for auto-created REPAIR tasks. */
 const REPAIR_PRIORITY = 5;
 
+// ─── Game phase detection ─────────────────────────────────────────────────────
+
+type GamePhase = "BOOTSTRAP" | "GROWTH" | "MATURE";
+
+/**
+ * Determine the current fleet expansion phase based on the number of
+ * dedicated miner ships (automated ships with role "MINER", excluding the
+ * command frigate which is the lexicographically-first automated ship).
+ *
+ * BOOTSTRAP — fewer than HAULER_TRANSITION_AT dedicated miners
+ * GROWTH    — at least HAULER_TRANSITION_AT miners but fleet < MATURE_PHASE_AT
+ * MATURE    — full fleet size reached
+ */
+function detectPhase(ships: Ship[], automatedSymbols: Set<string>): GamePhase {
+  const automatedShips = ships.filter((s) => automatedSymbols.has(s.symbol));
+  if (automatedShips.length === 0) return "BOOTSTRAP";
+
+  const commandFrigate = automatedShips.reduce((a, b) =>
+    a.symbol < b.symbol ? a : b
+  );
+
+  const dedicatedMiners = automatedShips.filter((s) => {
+    if (s.symbol === commandFrigate.symbol) return false;
+    const row = getShipRoleRow(s.symbol);
+    return row?.role === "MINER";
+  }).length;
+
+  if (dedicatedMiners < HAULER_TRANSITION_AT) return "BOOTSTRAP";
+  if (automatedShips.length < MATURE_PHASE_AT) return "GROWTH";
+  return "MATURE";
+}
+
 // ─── FleetOrchestrator ────────────────────────────────────────────────────────
 
 /**
@@ -78,15 +172,331 @@ const REPAIR_PRIORITY = 5;
 export class FleetOrchestrator {
   constructor(private ctx: TickContext) {}
 
+  /**
+   * Ensure waypoint cache is present for each automated ship system.
+   *
+   * Most orchestrator decisions are cache-backed and will skip assignment when
+   * waypoints are missing. This prewarm avoids long-lived IDLE ships after
+   * startup or reset by fetching each missing system once.
+   */
+  private async prewarmWaypointCaches(
+    ships: Ship[],
+    automatedSymbols: Set<string>
+  ): Promise<void> {
+    const systemSymbols = new Set(
+      ships
+        .filter((ship) => automatedSymbols.has(ship.symbol))
+        .map((ship) => ship.nav.systemSymbol)
+    );
+
+    for (const systemSymbol of systemSymbols) {
+      const cached = getCachedSystemWaypoints(systemSymbol, this.ctx.resetDate);
+      if (cached) continue;
+
+      try {
+        await getSystemWaypoints(this.ctx.token, systemSymbol);
+        console.log(`[orchestrator] prewarmed waypoints for ${systemSymbol}`);
+      } catch (err) {
+        console.warn(
+          `[orchestrator] failed to prewarm waypoints for ${systemSymbol}:`,
+          err
+        );
+      }
+    }
+  }
+
+  /**
+   * Default hauler eligibility:
+   * - automated
+   * - no current task
+   * - no mining laser
+   * - cargo capacity > 0
+   */
+  private isIdleHaulerCandidate(ship: Ship): boolean {
+    if (hasMiningLaser(ship)) return false;
+    return ship.cargo.capacity > 0;
+  }
+
   async tick(ships: Ship[]): Promise<void> {
+    const automatedSymbols = new Set(getAutomatedShips());
+    await this.prewarmWaypointCaches(ships, automatedSymbols);
+
+    const phase = detectPhase(ships, automatedSymbols);
+
+    if (phase === "BOOTSTRAP") {
+      await this.bootstrapTick(ships, automatedSymbols);
+      return;
+    }
+
+    await this.growthTick(ships, automatedSymbols);
+  }
+
+  private async growthTick(
+    ships: Ship[],
+    automatedSymbols: Set<string>
+  ): Promise<void> {
     await this.checkMaintenance(ships);
     await this.tickShips(ships);
     await this.assignIdleShips(ships);
+    await this.coordinateHaulers(ships);
+    await this.tryPurchaseNextShip(ships, automatedSymbols);
 
     evalTickCounter++;
     if (evalTickCounter % CONTRACT_EVAL_INTERVAL === 0) {
       await this.evaluateContracts(ships);
     }
+  }
+
+  /**
+   * Group miners by waypoint and assign one HAUL task per group when possible.
+   * Also annotates miner MINE task metadata with the assigned hauler symbol.
+   */
+  private async coordinateHaulers(ships: Ship[]): Promise<void> {
+    const automatedSymbols = new Set(getAutomatedShips());
+    const shipBySymbol = new Map(ships.map((s) => [s.symbol, s]));
+
+    type MinerEntry = {
+      ship: Ship;
+      taskId: number;
+      meta: MineTaskMeta;
+    };
+    const minersByWaypoint = new Map<string, MinerEntry[]>();
+
+    // Collect active MINE tasks by target waypoint.
+    for (const ship of ships) {
+      if (!automatedSymbols.has(ship.symbol)) continue;
+
+      const roleRow = getShipRoleRow(ship.symbol);
+      if (roleRow?.role !== "MINER" || roleRow.currentTaskId == null) continue;
+
+      const task = getFleetTask(roleRow.currentTaskId);
+      if (!task || task.type !== "MINE") continue;
+
+      const meta = JSON.parse(task.metadata) as MineTaskMeta;
+      const list = minersByWaypoint.get(meta.targetWaypoint) ?? [];
+      list.push({ ship, taskId: task.id, meta });
+      minersByWaypoint.set(meta.targetWaypoint, list);
+    }
+
+    if (minersByWaypoint.size === 0) return;
+
+    // Track haulers already on HAUL tasks by mining waypoint.
+    const haulingByWaypoint = new Map<string, string>();
+    const idleHaulers: Ship[] = [];
+
+    for (const ship of ships) {
+      if (!automatedSymbols.has(ship.symbol)) continue;
+
+      const roleRow = getShipRoleRow(ship.symbol);
+      if (!roleRow) continue;
+
+      if (roleRow.currentTaskId == null) {
+        if (roleRow.role === "HAULER" || this.isIdleHaulerCandidate(ship)) {
+          idleHaulers.push(ship);
+        }
+        continue;
+      }
+
+      if (roleRow.role !== "HAULER") continue;
+
+      const task = getFleetTask(roleRow.currentTaskId);
+      if (!task || task.type !== "HAUL") continue;
+
+      const meta = JSON.parse(task.metadata) as HaulTaskMeta;
+      haulingByWaypoint.set(meta.miningWaypoint, ship.symbol);
+    }
+
+    for (const [miningWaypoint, miners] of minersByWaypoint.entries()) {
+      let assignedHauler = haulingByWaypoint.get(miningWaypoint);
+
+      if (!assignedHauler) {
+        const hauler = idleHaulers.shift();
+        if (hauler) {
+          const waypoints =
+            getCachedSystemWaypoints(hauler.nav.systemSymbol, this.ctx.resetDate) ?? [];
+
+          const preferredDeposit = miners.find((m) => m.meta.depositSymbol)?.meta
+            .depositSymbol;
+          const bestMarket = preferredDeposit
+            ? getBestReachableSellMarket(preferredDeposit, hauler, this.ctx.resetDate)
+            : null;
+
+          const fallbackMarket = waypoints.find(
+            (wp) =>
+              wp.traits.some((t) => t.symbol === "MARKETPLACE") &&
+              isWaypointReachableWithCurrentFuel(hauler, wp)
+          );
+          const sellMarket = bestMarket?.waypointSymbol ?? fallbackMarket?.symbol;
+
+          if (sellMarket) {
+            const haulMeta: HaulTaskMeta = { miningWaypoint, sellMarket };
+            const haulTask = createFleetTask({
+              type: "HAUL",
+              metadata: haulMeta,
+            });
+            assignFleetTask(haulTask.id, hauler.symbol);
+            upsertShipRole(hauler.symbol, {
+              role: "HAULER",
+              currentTaskId: haulTask.id,
+            });
+
+            assignedHauler = hauler.symbol;
+            haulingByWaypoint.set(miningWaypoint, assignedHauler);
+
+            console.log(
+              `[orchestrator] ${hauler.symbol} → HAUL task ${haulTask.id} at ${miningWaypoint} → ${sellMarket}`
+            );
+          }
+        }
+      }
+
+      if (!assignedHauler) continue;
+
+      // Annotate miners with assigned hauler for handoff mode.
+      for (const miner of miners) {
+        if (miner.meta.haulerSymbol === assignedHauler) continue;
+
+        updateFleetTaskMetadata(miner.taskId, {
+          ...miner.meta,
+          haulerSymbol: assignedHauler,
+          waitingForHauler: miner.meta.waitingForHauler ?? false,
+        });
+
+        const minerShip = shipBySymbol.get(miner.ship.symbol);
+        if (minerShip) {
+          console.log(
+            `[orchestrator] ${minerShip.symbol} linked to hauler ${assignedHauler} at ${miningWaypoint}`
+          );
+        }
+      }
+    }
+  }
+
+  private async bootstrapTick(
+    ships: Ship[],
+    automatedSymbols: Set<string>
+  ): Promise<void> {
+    // Bootstrap aggressively evaluates contracts each tick.
+    await this.evaluateContracts(ships);
+
+    // Keep one scout/probe refreshing market intel.
+    await this.assignScanMarketToScouts(ships, automatedSymbols);
+
+    // Normal maintenance + task progression.
+    await this.checkMaintenance(ships);
+    await this.tickShips(ships);
+    await this.assignIdleShips(ships);
+
+    // Use the command frigate to expand the fleet when affordable.
+    // This also runs in GROWTH to avoid stalling at medium fleet sizes.
+    await this.tryPurchaseNextShip(ships, automatedSymbols);
+  }
+
+  private async assignScanMarketToScouts(
+    ships: Ship[],
+    automatedSymbols: Set<string>
+  ): Promise<void> {
+    for (const ship of ships) {
+      if (!automatedSymbols.has(ship.symbol)) continue;
+
+      const roleRow = getShipRoleRow(ship.symbol);
+      const isProbeFrame = ship.frame.symbol.includes("PROBE");
+      const isScout = roleRow?.role === "SCOUT" || isProbeFrame;
+      if (!isScout) continue;
+      if (roleRow?.currentTaskId != null) continue;
+
+      const waypoints =
+        getCachedSystemWaypoints(ship.nav.systemSymbol, this.ctx.resetDate) ?? [];
+      const rotation = waypoints
+        .filter((wp) => wp.traits.some((t) => t.symbol === "MARKETPLACE"))
+        .map((wp) => wp.symbol);
+
+      if (rotation.length === 0) continue;
+
+      const meta: ScanMarketTaskMeta = {
+        waypointRotation: rotation,
+        rotationIndex: 0,
+      };
+      const task = createFleetTask({ type: "SCAN_MARKET", metadata: meta });
+      assignFleetTask(task.id, ship.symbol);
+      upsertShipRole(ship.symbol, { role: "SCOUT", currentTaskId: task.id });
+
+      console.log(
+        `[orchestrator] ${ship.symbol} → SCAN_MARKET task ${task.id} (${rotation.length} waypoints)`
+      );
+    }
+  }
+
+  private async tryPurchaseNextShip(
+    ships: Ship[],
+    automatedSymbols: Set<string>
+  ): Promise<void> {
+    const automatedShips = ships.filter((s) => automatedSymbols.has(s.symbol));
+    if (automatedShips.length === 0) return;
+
+    // Command frigate = lexicographically-first automated ship.
+    const commandFrigate = automatedShips.reduce((a, b) =>
+      a.symbol < b.symbol ? a : b
+    );
+
+    const roleRow = getShipRoleRow(commandFrigate.symbol);
+    if (roleRow?.currentTaskId != null) return;
+
+    // Priority list index: skip the already-owned command frigate.
+    const nextShipType = PURCHASE_PRIORITY[automatedShips.length - 1];
+    if (!nextShipType) return;
+
+    const waypoints =
+      getCachedSystemWaypoints(commandFrigate.nav.systemSymbol, this.ctx.resetDate) ??
+      [];
+    const shipyard = getNearestShipyard(
+      waypoints,
+      commandFrigate.nav.route.destination.x,
+      commandFrigate.nav.route.destination.y
+    );
+    if (!shipyard) return;
+
+    const client = createApiClient(this.ctx.token);
+    const { data: agentData, error: agentErr } = await client.GET("/my/agent");
+    if (agentErr || !agentData) return;
+
+    const credits = agentData.data.credits;
+
+    // Try to price-check from shipyard data; if unavailable, use conservative floor.
+    let affordable = credits >= CREDIT_RESERVE * 2;
+    const { data: shipyardData } = await client.GET(
+      "/systems/{systemSymbol}/waypoints/{waypointSymbol}/shipyard",
+      {
+        params: {
+          path: {
+            systemSymbol: commandFrigate.nav.systemSymbol,
+            waypointSymbol: shipyard.symbol,
+          },
+        },
+      }
+    );
+    if (shipyardData?.data.ships) {
+      const listing = shipyardData.data.ships.find((s) => s.type === nextShipType);
+      if (!listing) return;
+      affordable = credits - listing.purchasePrice >= CREDIT_RESERVE;
+    }
+
+    if (!affordable) return;
+
+    const meta: PurchaseTaskMeta = {
+      targetShipyard: shipyard.symbol,
+      shipType: nextShipType,
+    };
+    const task = createFleetTask({ type: "PURCHASE", metadata: meta, priority: 8 });
+    assignFleetTask(task.id, commandFrigate.symbol);
+    upsertShipRole(commandFrigate.symbol, {
+      role: roleRow?.role ?? "MINER",
+      currentTaskId: task.id,
+    });
+
+    console.log(
+      `[orchestrator] ${commandFrigate.symbol} → PURCHASE task ${task.id} (${nextShipType}) at ${shipyard.symbol}`
+    );
   }
 
   // ─── tickShips ─────────────────────────────────────────────────────────────
@@ -107,6 +517,9 @@ export class FleetOrchestrator {
 
       const roleRow = getShipRoleRow(ship.symbol);
       if (!roleRow?.currentTaskId) continue;
+
+      // Skip ships that are sleeping (waiting for cooldown or in-transit arrival).
+      if (roleRow.nextTickAt > Date.now()) continue;
 
       const task = getFleetTask(roleRow.currentTaskId);
       if (!task) {
@@ -131,20 +544,43 @@ export class FleetOrchestrator {
 
         if (result === "complete") {
           completeFleetTask(task.id);
+          clearShipFailureTracking(ship.symbol);
           upsertShipRole(ship.symbol, { currentTaskId: null });
           console.log(
             `[orchestrator] ${ship.symbol} completed task ${task.id} (${task.type})`
           );
-        } else if (result === "failed") {
+        } else if (result === "failed" || (typeof result === "object" && result.status === "failed")) {
+          const reason = typeof result === "object" ? result.reason : undefined;
+          const explicitHint =
+            typeof result === "object" && result.failureKeyHint
+              ? `:${result.failureKeyHint}`
+              : "";
+          const parsedHint = reason ? parseTaskFailureCodeHint(reason) : null;
+          const hint = explicitHint || (parsedHint ? `:${parsedHint}` : "");
+          const failureKey = `${task.type}${hint}`;
+          const tracked = recordShipTaskFailure({
+            shipSymbol: ship.symbol,
+            failureKey,
+            message: reason ?? `${task.type} task failed`,
+          });
+
           failFleetTask(task.id);
           upsertShipRole(ship.symbol, { currentTaskId: null });
           console.warn(
-            `[orchestrator] ${ship.symbol} failed task ${task.id} (${task.type})`
+            `[orchestrator] ${ship.symbol} failed task ${task.id} (${task.type}) — ${
+              reason ?? "no reason provided"
+            } [streak=${tracked.failureCount}]`
           );
         }
         // 'continue' — no state change needed; tick again next loop.
       } catch (err) {
         console.error(`[orchestrator] ${ship.symbol} tick threw:`, err);
+        const message = err instanceof Error ? err.message : String(err);
+        recordShipTaskFailure({
+          shipSymbol: ship.symbol,
+          failureKey: `${task.type}:THROW`,
+          message,
+        });
         failFleetTask(task.id);
         upsertShipRole(ship.symbol, { currentTaskId: null });
       }
@@ -157,12 +593,14 @@ export class FleetOrchestrator {
    * Assign new tasks to automated ships that currently have no active task.
    *
    * Assignment priority:
-   *   1. If ship has sellable cargo → SELL task (HAULER role)
-   *   2. If ship has empty cargo + mining laser → MINE task (MINER role)
-   *   3. Otherwise → IDLE (no assignment)
+   *   1. If ship has contract cargo with outstanding terms → DELIVER_CONTRACT
+   *   2. If ship has other cargo → SELL task (fallback to JETTISON when no market)
+   *   3. If ship has empty cargo + mining laser → MINE task (MINER role)
+   *   4. Otherwise → IDLE (no assignment)
    */
   private async assignIdleShips(ships: Ship[]): Promise<void> {
     const automatedSymbols = new Set(getAutomatedShips());
+    const contractTermsBySymbol = await this.getOutstandingContractTermsBySymbol();
 
     for (const ship of ships) {
       if (!automatedSymbols.has(ship.symbol)) continue;
@@ -171,6 +609,8 @@ export class FleetOrchestrator {
       // Use loose inequality so both null and undefined are treated as "no task".
       // eslint-disable-next-line eqeqeq
       if (roleRow?.currentTaskId != null) continue;
+
+      const prevIdleTicks = roleRow?.idleTicks ?? 0;
 
       const systemSymbol = ship.nav.systemSymbol;
       const shipX = ship.nav.route.destination.x;
@@ -181,26 +621,283 @@ export class FleetOrchestrator {
         (item) => item.symbol !== "FUEL"
       );
 
-      if (nonFuelCargo.length > 0) {
-        // Cargo on board — sell it before doing anything else.
-        await this.createAndAssignSellTask(
+      const cargoSymbols = nonFuelCargo
+        .filter((item) => item.units > 0)
+        .map((item) => item.symbol);
+      const protectedCargoSymbols = cargoSymbols.filter((symbol) =>
+        contractTermsBySymbol.has(symbol)
+      );
+
+      if (protectedCargoSymbols.length > 0) {
+        const assignedDeliver = await this.createAndAssignDeliverContractTask(
           ship,
-          nonFuelCargo.map((item) => item.symbol)
+          protectedCargoSymbols,
+          contractTermsBySymbol
         );
-      } else if (hasMiningLaser(ship)) {
-        // Empty hold with a mining laser — go mine.
-        if (waypoints) {
-          await this.createAndAssignMineTask(ship, waypoints, shipX, shipY);
-        } else {
-          console.log(
-            `[orchestrator] ${ship.symbol} — no waypoint cache for ${systemSymbol}, skipping mine assignment`
+
+        if (!assignedDeliver) {
+          // Edge case: cargo is contract-tagged but we have no deliverable target
+          // with the current same-system automation capabilities.
+          await this.createAndAssignJettisonTask(
+            ship,
+            cargoSymbols,
+            new Map<string, OutstandingContractTerm[]>()
+          );
+          console.warn(
+            `[orchestrator] ${ship.symbol} has contract cargo [${protectedCargoSymbols.join(", ")}] with no deliverable target — assigned JETTISON fallback`
           );
         }
+
+        const nowHasTask = getShipRoleRow(ship.symbol)?.currentTaskId != null;
+        if (nowHasTask) {
+          clearShipIdleTracking(ship.symbol);
+        } else {
+          await this.handleIdleShip(ship, prevIdleTicks, "NO_ASSIGNMENT");
+        }
+
+        continue;
+      }
+
+      if (nonFuelCargo.length > 0) {
+        const assignmentKey = buildSellFailureKey(cargoSymbols);
+        if (isShipTaskInBackoff(ship.symbol, assignmentKey)) {
+          await this.handleIdleShip(ship, prevIdleTicks, "TASK_BACKOFF");
+          continue;
+        }
+
+        // Cargo on board — sell it before doing anything else.
+        const assignedSell = await this.createAndAssignSellTask(
+          ship,
+          cargoSymbols,
+          contractTermsBySymbol
+        );
+        const nowHasTask =
+          assignedSell && getShipRoleRow(ship.symbol)?.currentTaskId != null;
+        if (nowHasTask) {
+          clearShipIdleTracking(ship.symbol);
+        } else {
+          await this.handleIdleShip(ship, prevIdleTicks, "TASK_BACKOFF");
+        }
+      } else if (hasMiningLaser(ship)) {
+        // Empty hold with a mining laser — go mine (or survey first if needed).
+        if (waypoints) {
+          if (hasSurveyor(ship)) {
+            // If this ship can also survey, check whether the best mining
+            // waypoint has enough live surveys before assigning MINE.
+            const targetWp = findBestMiningWaypoint(waypoints, "", shipX, shipY);
+            if (targetWp) {
+              const liveSurveys = getSurveysForWaypoint(targetWp.symbol);
+              if (liveSurveys.length < 2) {
+                // Fewer than 2 live surveys — do a SURVEY pass first.
+                await this.createAndAssignSurveyTask(ship, targetWp.symbol);
+                clearShipIdleTracking(ship.symbol);
+              } else {
+                const assigned = await this.createAndAssignMineTask(
+                  ship,
+                  waypoints,
+                  shipX,
+                  shipY
+                );
+                if (assigned) {
+                  clearShipIdleTracking(ship.symbol);
+                } else {
+                  await this.handleIdleShip(ship, prevIdleTicks, "NO_MINABLE_WAYPOINT");
+                }
+              }
+            } else {
+              // No extractable waypoint at all — fall through to MINE (will IDLE).
+              const assigned = await this.createAndAssignMineTask(
+                ship,
+                waypoints,
+                shipX,
+                shipY
+              );
+              if (assigned) {
+                clearShipIdleTracking(ship.symbol);
+              } else {
+                await this.handleIdleShip(ship, prevIdleTicks, "NO_MINABLE_WAYPOINT");
+              }
+            }
+          } else {
+            const assigned = await this.createAndAssignMineTask(
+              ship,
+              waypoints,
+              shipX,
+              shipY
+            );
+            if (assigned) {
+              clearShipIdleTracking(ship.symbol);
+            } else {
+              await this.handleIdleShip(ship, prevIdleTicks, "NO_MINABLE_WAYPOINT");
+            }
+          }
+        } else {
+          await this.handleIdleShip(ship, prevIdleTicks, "NO_WAYPOINT_CACHE");
+        }
       } else {
-        // No cargo, no mining laser — mark idle and wait.
-        upsertShipRole(ship.symbol, { role: "IDLE" });
+        if (roleRow?.role === "SCOUT") {
+          const assigned = await this.assignScoutFallbackTask(ship, roleRow.role);
+          if (assigned) {
+            clearShipIdleTracking(ship.symbol);
+          } else {
+            await this.handleIdleShip(ship, prevIdleTicks, "SCOUT_SLEEP");
+          }
+          continue;
+        }
+
+        if (ship.cargo.capacity <= 0) {
+          await this.handleIdleShip(ship, prevIdleTicks, "NO_CARGO_CAPACITY");
+          continue;
+        }
+
+        const assigned = await this.assignScoutFallbackTask(ship, roleRow?.role);
+        if (assigned) {
+          clearShipIdleTracking(ship.symbol);
+        } else {
+          await this.handleIdleShip(
+            ship,
+            prevIdleTicks,
+            roleRow?.role === "HAULER" ? "HAULER_WAITING_PICKUP" : "NO_ASSIGNMENT"
+          );
+        }
       }
     }
+  }
+
+  private async handleIdleShip(
+    ship: Ship,
+    prevIdleTicks: number,
+    reason: IdleReasonCode
+  ): Promise<void> {
+    const isSpecialized =
+      reason === "SCOUT_SLEEP" ||
+      reason === "HAULER_WAITING_PICKUP" ||
+      reason === "TASK_BACKOFF";
+    const threshold = isSpecialized
+      ? IDLE_ESCALATE_TICKS_SPECIALIZED
+      : IDLE_ESCALATE_TICKS;
+    const nextIdleTicks = prevIdleTicks + 1;
+
+    if (nextIdleTicks >= threshold) {
+      const currentRole = getShipRoleRow(ship.symbol)?.role ?? "IDLE";
+      const assigned = await this.assignScoutFallbackTask(ship, currentRole);
+      if (assigned) {
+        clearShipIdleTracking(ship.symbol);
+        return;
+      }
+    }
+
+    upsertShipRole(ship.symbol, { role: "IDLE" });
+    bumpShipIdleTracking(ship.symbol, reason);
+  }
+
+  private async assignScoutFallbackTask(
+    ship: Ship,
+    roleHint?: string
+  ): Promise<boolean> {
+    const waypoints =
+      getCachedSystemWaypoints(ship.nav.systemSymbol, this.ctx.resetDate) ?? [];
+    const rotation = waypoints
+      .filter((wp) => wp.traits.some((t) => t.symbol === "MARKETPLACE"))
+      .map((wp) => wp.symbol);
+
+    if (rotation.length === 0) return false;
+
+    const meta: ScanMarketTaskMeta = {
+      waypointRotation: rotation,
+      rotationIndex: 0,
+    };
+    const task = createFleetTask({ type: "SCAN_MARKET", metadata: meta });
+    assignFleetTask(task.id, ship.symbol);
+    upsertShipRole(ship.symbol, {
+      role:
+        roleHint === "MINER" ||
+        roleHint === "HAULER" ||
+        roleHint === "SURVEYOR" ||
+        roleHint === "SCOUT"
+          ? roleHint
+          : "IDLE",
+      currentTaskId: task.id,
+    });
+
+    console.log(
+      `[orchestrator] ${ship.symbol} → SCAN_MARKET fallback task ${task.id} (${rotation.length} waypoints)`
+    );
+    return true;
+  }
+
+  private async getOutstandingContractTermsBySymbol(): Promise<
+    Map<string, OutstandingContractTerm[]>
+  > {
+    const termsBySymbol = new Map<string, OutstandingContractTerm[]>();
+    const client = createApiClient(this.ctx.token);
+    const { data, error } = await client.GET("/my/contracts");
+
+    if (error || !data) {
+      console.warn("[orchestrator] failed to fetch contracts for assignment guard");
+      return termsBySymbol;
+    }
+
+    for (const contract of data.data) {
+      if (!contract.accepted || contract.fulfilled) continue;
+
+      for (const term of contract.terms.deliver ?? []) {
+        const unitsRemaining = Math.max(0, term.unitsRequired - term.unitsFulfilled);
+        if (unitsRemaining <= 0) continue;
+
+        const existing = termsBySymbol.get(term.tradeSymbol) ?? [];
+        existing.push({
+          contractId: contract.id,
+          tradeSymbol: term.tradeSymbol,
+          destinationWaypoint: term.destinationSymbol,
+          unitsRemaining,
+        });
+        termsBySymbol.set(term.tradeSymbol, existing);
+      }
+    }
+
+    return termsBySymbol;
+  }
+
+  private async createAndAssignDeliverContractTask(
+    ship: Ship,
+    cargoSymbols: string[],
+    contractTermsBySymbol: Map<string, OutstandingContractTerm[]>
+  ): Promise<boolean> {
+    for (const symbol of cargoSymbols) {
+      const terms = contractTermsBySymbol.get(symbol);
+      if (!terms || terms.length === 0) continue;
+
+      const shipSystem = ship.nav.systemSymbol;
+      const deliverableTerm = terms.find((term) => {
+        if (!term.destinationWaypoint) return false;
+        const destinationSystem = getSystemFromWaypointSymbol(
+          term.destinationWaypoint
+        );
+        return destinationSystem === shipSystem;
+      });
+
+      if (!deliverableTerm) continue;
+
+      const term = deliverableTerm;
+      const meta: DeliverContractMeta = {
+        contractId: term.contractId,
+        tradeSymbol: term.tradeSymbol,
+        destinationWaypoint: term.destinationWaypoint,
+        requiredUnitsSnapshot: term.unitsRemaining,
+      };
+
+      const task = createFleetTask({ type: "DELIVER_CONTRACT", metadata: meta });
+      assignFleetTask(task.id, ship.symbol);
+      upsertShipRole(ship.symbol, { role: "HAULER", currentTaskId: task.id });
+
+      console.log(
+        `[orchestrator] ${ship.symbol} → DELIVER_CONTRACT task ${task.id} (${term.tradeSymbol}) to ${term.destinationWaypoint}`
+      );
+      return true;
+    }
+
+    return false;
   }
 
   // ─── Task creation helpers ─────────────────────────────────────────────────
@@ -214,7 +911,7 @@ export class FleetOrchestrator {
     waypoints: Waypoint[],
     shipX: number,
     shipY: number
-  ): Promise<void> {
+  ): Promise<boolean> {
     const systemSymbol = ship.nav.systemSymbol;
     const valuations = rankMinableGoods(systemSymbol, this.ctx.resetDate);
 
@@ -244,7 +941,7 @@ export class FleetOrchestrator {
           `[orchestrator] ${ship.symbol} — no minable waypoints in ${systemSymbol}, ship is IDLE`
         );
         upsertShipRole(ship.symbol, { role: "IDLE" });
-        return;
+        return false;
       }
       targetWaypoint = wp.symbol;
       // depositSymbol stays undefined → extract whatever comes out
@@ -259,6 +956,25 @@ export class FleetOrchestrator {
       `[orchestrator] ${ship.symbol} → MINE task ${task.id} at ${targetWaypoint}` +
         (depositSymbol ? ` for ${depositSymbol}` : " (any deposit)")
     );
+    return true;
+  }
+
+  /**
+   * Create and assign a SURVEY task at the given waypoint.
+   * After the survey completes the state machine transitions back to MINE.
+   */
+  private async createAndAssignSurveyTask(
+    ship: Ship,
+    targetWaypoint: string
+  ): Promise<void> {
+    const meta: SurveyTaskMeta = { targetWaypoint, returnToTask: "MINE" };
+    const task = createFleetTask({ type: "SURVEY", metadata: meta });
+    assignFleetTask(task.id, ship.symbol);
+    upsertShipRole(ship.symbol, { role: "MINER", currentTaskId: task.id });
+
+    console.log(
+      `[orchestrator] ${ship.symbol} → SURVEY task ${task.id} at ${targetWaypoint}`
+    );
   }
 
   /**
@@ -267,12 +983,13 @@ export class FleetOrchestrator {
    */
   private async createAndAssignSellTask(
     ship: Ship,
-    tradeSymbols: string[]
-  ): Promise<void> {
+    tradeSymbols: string[],
+    contractTermsBySymbol: Map<string, OutstandingContractTerm[]>
+  ): Promise<boolean> {
     let bestMarket: string | null = null;
 
     for (const sym of tradeSymbols) {
-      const result = getBestSellMarket(sym, ship, this.ctx.resetDate);
+      const result = getBestReachableSellMarket(sym, ship, this.ctx.resetDate);
       if (result) {
         bestMarket = result.waypointSymbol;
         break;
@@ -280,11 +997,74 @@ export class FleetOrchestrator {
     }
 
     if (!bestMarket) {
-      console.log(
-        `[orchestrator] ${ship.symbol} — no sell market found for [${tradeSymbols.join(", ")}], ship is IDLE`
+      const failureKey = buildSellFailureKey(tradeSymbols);
+
+      const hasKnownButUnreachableMarket = tradeSymbols.some(
+        (sym) => getKnownSellMarketsForSymbol(sym, ship, this.ctx.resetDate).length > 0
       );
-      upsertShipRole(ship.symbol, { role: "IDLE" });
-      return;
+
+      if (hasKnownButUnreachableMarket) {
+        const waypoints =
+          getCachedSystemWaypoints(ship.nav.systemSymbol, this.ctx.resetDate) ?? [];
+        const reachableFuel = getNearestReachableFuelSource(
+          ship,
+          waypoints,
+          this.ctx.resetDate
+        );
+
+        const hasFuelCargo = ship.cargo.inventory.some(
+          (item) => item.symbol === "FUEL" && item.units > 0
+        );
+
+        const refuelTarget = reachableFuel?.symbol ?? (hasFuelCargo ? ship.nav.waypointSymbol : null);
+
+        if (refuelTarget) {
+          const task = createFleetTask({
+            type: "REFUEL",
+            metadata: { targetWaypoint: refuelTarget } as RefuelTaskMeta,
+            priority: REFUEL_PRIORITY,
+          });
+          assignFleetTask(task.id, ship.symbol);
+          upsertShipRole(ship.symbol, { role: "HAULER", currentTaskId: task.id });
+
+          recordShipTaskFailure({
+            shipSymbol: ship.symbol,
+            failureKey,
+            message:
+              "No reachable sell market with current fuel; assigned REFUEL recovery",
+          });
+
+          console.warn(
+            `[orchestrator] ${ship.symbol} has no reachable sell market for [${tradeSymbols.join(
+              ", "
+            )}] — assigned REFUEL ${task.id} at ${refuelTarget}`
+          );
+          return true;
+        }
+
+        const tracked = recordShipTaskFailure({
+          shipSymbol: ship.symbol,
+          failureKey,
+          message: "No reachable sell market and no reachable fuel source",
+        });
+
+        console.warn(
+          `[orchestrator] ${ship.symbol} has no reachable sell market for [${tradeSymbols.join(
+            ", "
+          )}] — backoff ${Math.max(
+            0,
+            Math.ceil((tracked.backoffUntil - Date.now()) / 1000)
+          )}s`
+        );
+        return false;
+      }
+
+      await this.createAndAssignJettisonTask(ship, tradeSymbols, contractTermsBySymbol);
+
+      console.log(
+        `[orchestrator] ${ship.symbol} — no sell market found for [${tradeSymbols.join(", ")}], assigned JETTISON`
+      );
+      return true;
     }
 
     const meta: SellTaskMeta = { targetMarket: bestMarket, tradeSymbols };
@@ -294,6 +1074,38 @@ export class FleetOrchestrator {
 
     console.log(
       `[orchestrator] ${ship.symbol} → SELL task ${task.id} at ${bestMarket} (${tradeSymbols.join(", ")})`
+    );
+    return true;
+  }
+
+  private async createAndAssignJettisonTask(
+    ship: Ship,
+    tradeSymbols: string[],
+    contractTermsBySymbol: Map<string, OutstandingContractTerm[]>
+  ): Promise<void> {
+    const keepSymbols = tradeSymbols.filter((symbol) =>
+      contractTermsBySymbol.has(symbol)
+    );
+    const jettisonSymbols = tradeSymbols.filter(
+      (symbol) => symbol !== "FUEL" && !keepSymbols.includes(symbol)
+    );
+
+    if (jettisonSymbols.length === 0) {
+      upsertShipRole(ship.symbol, { role: "IDLE" });
+      return;
+    }
+
+    const meta: JettisonTaskMeta = {
+      tradeSymbols: jettisonSymbols,
+      keepSymbols,
+    };
+
+    const task = createFleetTask({ type: "JETTISON", metadata: meta });
+    assignFleetTask(task.id, ship.symbol);
+    upsertShipRole(ship.symbol, { role: "HAULER", currentTaskId: task.id });
+
+    console.log(
+      `[orchestrator] ${ship.symbol} → JETTISON task ${task.id} (${jettisonSymbols.join(", ")})`
     );
   }
 
@@ -336,17 +1148,19 @@ export class FleetOrchestrator {
         if (!fuelSource) continue;
 
         const roleRow = getShipRoleRow(ship.symbol);
-        if (roleRow?.currentTaskId) {
-          const currentTask = getFleetTask(roleRow.currentTaskId);
-          // Don't interrupt a REFUEL task that's already in flight.
-          if (currentTask?.type === "REFUEL") continue;
-          failFleetTask(roleRow.currentTaskId);
-        }
+      if (roleRow?.currentTaskId) {
+        const currentTask = getFleetTask(roleRow.currentTaskId);
+        // Don't interrupt a REFUEL task that's already in flight.
+        if (currentTask?.type === "REFUEL") continue;
+        failFleetTask(roleRow.currentTaskId);
+      }
 
-        const meta: RefuelTaskMeta = { targetWaypoint: fuelSource.symbol };
-        const task = createFleetTask({
-          type: "REFUEL",
-          metadata: meta,
+      clearShipFailureTracking(ship.symbol);
+
+      const meta: RefuelTaskMeta = { targetWaypoint: fuelSource.symbol };
+      const task = createFleetTask({
+        type: "REFUEL",
+        metadata: meta,
           priority: REFUEL_PRIORITY,
         });
         assignFleetTask(task.id, ship.symbol);
@@ -379,6 +1193,8 @@ export class FleetOrchestrator {
           if (currentTask?.type === "REPAIR") continue;
           failFleetTask(roleRow.currentTaskId);
         }
+
+        clearShipFailureTracking(ship.symbol);
 
         const meta: RepairTaskMeta = { targetWaypoint: shipyard.symbol };
         const task = createFleetTask({

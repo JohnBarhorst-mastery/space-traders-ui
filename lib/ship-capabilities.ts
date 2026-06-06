@@ -193,6 +193,38 @@ export function hasMiningLaser(ship: Ship): boolean {
   return hasMount(ship, "MOUNT_MINING_LASER");
 }
 
+/**
+ * Ship has a gas siphon mount installed (MOUNT_GAS_SIPHON_*).
+ * Used by the orchestrator to assign SIPHON tasks.
+ */
+export function hasGasSiphon(ship: Ship): boolean {
+  return hasMount(ship, "MOUNT_GAS_SIPHON");
+}
+
+/**
+ * Ship has a gas processor module installed (MODULE_GAS_PROCESSOR_*).
+ * Required alongside a gas siphon mount to perform siphon operations.
+ */
+export function hasGasProcessor(ship: Ship): boolean {
+  return hasModule(ship, "MODULE_GAS_PROCESSOR");
+}
+
+/**
+ * Ship has a surveyor mount installed (MOUNT_SURVEYOR_*).
+ * Used by the orchestrator to assign SURVEY tasks.
+ */
+export function hasSurveyor(ship: Ship): boolean {
+  return hasMount(ship, "MOUNT_SURVEYOR");
+}
+
+/**
+ * Ship has an ore refinery module installed (MODULE_ORE_REFINERY_*).
+ * Used to gate refine-before-sell logic in automation.
+ */
+export function hasOreRefinery(ship: Ship): boolean {
+  return hasModule(ship, "MODULE_ORE_REFINERY");
+}
+
 // ─── Cooldown ─────────────────────────────────────────────────────────────────
 
 /**

@@ -18,6 +18,11 @@ interface AutomationShipEntry {
   automationEnabled: boolean;
   role: ShipRole;
   currentTask: FleetTask | null;
+  idleTicks?: number;
+  idleReasonCode?: string | null;
+  lastFailureMessage?: string | null;
+  failureCount?: number;
+  failureBackoffUntil?: number | null;
 }
 
 interface AutomationStatus {
@@ -43,6 +48,10 @@ function describeTask(task: FleetTask): string {
         return `Mining ${meta.depositSymbol ?? "any"} at ${meta.targetWaypoint}`;
       case "SELL":
         return `Selling at ${meta.targetMarket}`;
+      case "JETTISON":
+        return "Jettisoning unsellable cargo";
+      case "HAUL":
+        return `Hauling ${meta.miningWaypoint} -> ${meta.sellMarket}`;
       case "DELIVER_CONTRACT":
         return `Delivering ${meta.tradeSymbol} to ${meta.destinationWaypoint}`;
       case "REFUEL":
@@ -135,6 +144,7 @@ const ROLE_STYLES: Record<ShipRole, string> = {
   MINER:    "text-blue-400   bg-blue-400/10   border border-blue-400/20",
   HAULER:   "text-purple-400 bg-purple-400/10 border border-purple-400/20",
   SURVEYOR: "text-cyan-400   bg-cyan-400/10   border border-cyan-400/20",
+  SCOUT:    "text-teal-400   bg-teal-400/10   border border-teal-400/20",
   IDLE:     "text-zinc-400   bg-zinc-800      border border-zinc-700/50",
 };
 

@@ -11,7 +11,29 @@ import {
 import { getServerResetDate } from "@/lib/api/queries/server-status";
 import { createApiClient } from "@/lib/api/client";
 import { formatApiError } from "@/lib/api/error";
+import type { components } from "@/lib/api/types";
 import type { TickContext } from "@/lib/automation/types";
+
+const globalForAutomationLoop = globalThis as unknown as {
+  _automationLoopRunning: boolean | undefined;
+};
+
+export function isAutomationLoopRunning(): boolean {
+  return globalForAutomationLoop._automationLoopRunning === true;
+}
+
+export function ensureAutomationLoopRunning(): void {
+  if (isAutomationLoopRunning()) return;
+
+  globalForAutomationLoop._automationLoopRunning = true;
+  runAutomationLoop()
+    .catch((err) => {
+      console.error("[automation] Loop crashed unexpectedly:", err);
+    })
+    .finally(() => {
+      globalForAutomationLoop._automationLoopRunning = false;
+    });
+}
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -21,7 +43,7 @@ const TICK_INTERVAL_MS = 5_000;
 /** Backoff after a tick error — longer than TICK_INTERVAL to avoid hammering. */
 const ERROR_BACKOFF_MS = 15_000;
 
-/** Max ships per page. Fleets beyond 20 ships are a v2 concern. */
+/** Max ships per page (API maximum). */
 const SHIPS_PAGE_LIMIT = 20;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -41,7 +63,7 @@ function sleep(ms: number): Promise<void> {
  *   2. Skip orchestrator tick if daemon is paused (ships sit idle).
  *   3. Read token from environment; throw if missing.
  *   4. Fetch server reset date (cached in globalThis; rarely hits the network).
- *   5. Fetch all ships in one GET /my/ships call.
+ *   5. Fetch all ships with paginated GET /my/ships calls.
  *   6. Run FleetOrchestrator.tick(ships).
  *   7. Record tick complete and sleep TICK_INTERVAL_MS.
  *
@@ -80,16 +102,24 @@ export async function runAutomationLoop(): Promise<void> {
       const { resetDate } = await getServerResetDate();
       const ctx: TickContext = { token, resetDate };
 
-      // Single-page ship fetch. One GET per tick regardless of fleet size.
+      // Paginated ship fetch — collects all ships across pages.
       const client = createApiClient(token);
-      const { data, error } = await client.GET("/my/ships", {
-        params: { query: { page: 1, limit: SHIPS_PAGE_LIMIT } },
-      });
-      if (error) {
-        throw new Error(`GET /my/ships failed: ${formatApiError(error)}`);
+      let page = 1;
+      const allShips: components["schemas"]["Ship"][] = [];
+
+      while (true) {
+        const { data, error } = await client.GET("/my/ships", {
+          params: { query: { page, limit: SHIPS_PAGE_LIMIT } },
+        });
+        if (error) {
+          throw new Error(`GET /my/ships failed: ${formatApiError(error)}`);
+        }
+        allShips.push(...data.data);
+        if (allShips.length >= data.meta.total) break;
+        page++;
       }
 
-      const ships = data.data;
+      const ships = allShips;
       if (ships.length === 0) {
         // No ships registered yet — nothing to orchestrate.
         await sleep(TICK_INTERVAL_MS);

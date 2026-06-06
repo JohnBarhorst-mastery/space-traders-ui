@@ -3,10 +3,11 @@ import Dashboard from "@/components/dashboard/Dashboard";
 import AgentPanel from "@/components/dashboard/AgentPanel";
 import ContractsPanel from "@/components/dashboard/ContractsPanel";
 import FleetPanel from "@/components/dashboard/FleetPanel";
+import RevenuePanel from "@/components/dashboard/RevenuePanel";
 import SystemsPanel from "@/components/dashboard/SystemsPanel";
 
-type Tab = "agent" | "contracts" | "fleet" | "systems";
-const VALID_TABS: Tab[] = ["agent", "contracts", "fleet", "systems"];
+type Tab = "agent" | "contracts" | "fleet" | "revenue" | "systems";
+const VALID_TABS: Tab[] = ["agent", "contracts", "fleet", "revenue", "systems"];
 
 function resolveTab(raw: string | string[] | undefined): Tab {
   if (typeof raw === "string" && (VALID_TABS as string[]).includes(raw)) {
@@ -32,6 +33,7 @@ async function DashboardContent({
     agent: <AgentPanel />,
     contracts: <ContractsPanel />,
     fleet: <FleetPanel />,
+    revenue: <RevenuePanel />,
     systems: <SystemsPanel />,
   }[activeTab];
 

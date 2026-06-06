@@ -1,6 +1,5 @@
 import "server-only";
 
-import { cacheLife, cacheTag } from "next/cache";
 import { createApiClient } from "../client";
 import { saveMarketSnapshot } from "@/lib/db/market";
 import type { components } from "../types";
@@ -23,10 +22,6 @@ export async function getMarket(
   systemSymbol: string,
   waypointSymbol: string
 ): Promise<Market> {
-  "use cache";
-  cacheTag(`market-${waypointSymbol}`);
-  cacheLife("minutes");
-
   const client = createApiClient(token);
 
   const { data, error } = await client.GET(

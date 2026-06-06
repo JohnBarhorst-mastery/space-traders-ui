@@ -1,8 +1,6 @@
 import Link from "next/link";
 import { getMyShip, getSystemWaypoints, getMyContracts, getMarket } from "@/lib/dal";
-import { getActiveMiningJob } from "@/lib/db/mining-jobs";
-import { canExtract, canBuyOrSell, hasMiningLaser } from "@/lib/ship-capabilities";
-import { getSurveysForWaypoint } from "@/lib/db/surveys";
+import { canBuyOrSell } from "@/lib/ship-capabilities";
 import NavControls from "./NavControls";
 import ETABanner from "./ETABanner";
 import CargoManifest, { type DeliverableMap } from "./CargoManifest";
@@ -252,35 +250,13 @@ export default async function ShipDetail({
     (w) => w.symbol === ship.nav.waypointSymbol
   );
 
-  // Active mining job from SQLite (synchronous read).
-  const activeJob = getActiveMiningJob(shipSymbol);
-
-  // Load surveys for the active job's target waypoint (or current waypoint)
-  // so NavControls can pick the best survey without a round-trip.
-  const surveyWaypoint =
-    activeJob?.targetWaypoint ?? ship.nav.waypointSymbol;
-  const surveys = getSurveysForWaypoint(surveyWaypoint);
-
-  // Fetch contracts when:
-  //  a) An active job is tied to a contract — needed for live target units.
-  //  b) The ship can extract and has no active job — needed for the creation form.
-  //  c) The ship is DOCKED — may have contract delivery terms at this waypoint.
-  // getMyContracts is React.cache-wrapped in the DAL, so if already called this
-  // render pass the result is free.
-  const needsContracts =
-    activeJob?.contractId != null ||
-    (!activeJob && hasMiningLaser(ship)) ||
-    ship.nav.status === "DOCKED";
+  // Fetch contracts when the ship is DOCKED — needed for delivery and sell panels.
+  const needsContracts = ship.nav.status === "DOCKED";
 
   const contracts = needsContracts ? (await getMyContracts()).data : [];
 
-  // The live contract for the running job — drives liveTargetUnits in NavControls.
-  const activeJobContract =
-    activeJob?.contractId
-      ? (contracts.find((c) => c.id === activeJob.contractId) ?? null)
-      : null;
-
-  // Accepted contracts with at least one unfulfilled delivery term (creation form).
+  // The live contract for the running job — no longer needed (browser loop removed).
+  // acceptedContracts still needed for ContractDeliverSection in NavControls.
   const acceptedContracts = contracts.filter(
     (c) =>
       c.accepted &&
@@ -377,10 +353,7 @@ export default async function ShipDetail({
         ship={ship}
         waypoints={waypoints}
         currentWaypoint={currentWaypoint}
-        activeJob={activeJob}
-        activeJobContract={activeJobContract}
         acceptedContracts={acceptedContracts}
-        surveys={surveys}
         marketTradeGoods={marketTradeGoods}
       />
 
