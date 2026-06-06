@@ -109,6 +109,29 @@ function createDb(): BetterSQLite3Database<typeof schema> {
       connections TEXT    NOT NULL,
       cached_at   INTEGER NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS fleet_tasks (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      type        TEXT    NOT NULL,
+      status      TEXT    NOT NULL DEFAULT 'PENDING',
+      ship_symbol TEXT,
+      priority    INTEGER NOT NULL DEFAULT 0,
+      metadata    TEXT    NOT NULL DEFAULT '{}',
+      created_at  INTEGER NOT NULL,
+      updated_at  INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_fleet_tasks_ship
+      ON fleet_tasks (ship_symbol, status);
+    CREATE INDEX IF NOT EXISTS idx_fleet_tasks_status
+      ON fleet_tasks (status);
+
+    CREATE TABLE IF NOT EXISTS ship_roles (
+      ship_symbol        TEXT    PRIMARY KEY,
+      role               TEXT    NOT NULL DEFAULT 'IDLE',
+      current_task_id    INTEGER,
+      automation_enabled INTEGER NOT NULL DEFAULT 0,
+      updated_at         INTEGER NOT NULL
+    );
   `);
 
   // Idempotent column migration: add target_waypoint to mining_jobs if absent.

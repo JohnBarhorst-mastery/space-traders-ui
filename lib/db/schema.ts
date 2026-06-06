@@ -136,3 +136,34 @@ export const surveys = sqliteTable("surveys", {
   /** Unix ms when this row was written */
   createdAt: integer("created_at").notNull(),
 });
+
+/**
+ * Fleet tasks — units of work to be performed by ships.
+ *
+ * type and status are plain text columns; the CRUD layer always stores valid
+ * FleetTaskType / FleetTaskStatus values. metadata is a JSON blob.
+ */
+export const fleetTasks = sqliteTable("fleet_tasks", {
+  id:         integer("id").primaryKey({ autoIncrement: true }),
+  type:       text("type").notNull(),
+  status:     text("status").notNull().default("PENDING"),
+  shipSymbol: text("ship_symbol"),
+  priority:   integer("priority").notNull().default(0),
+  metadata:   text("metadata").notNull().default("{}"),
+  createdAt:  integer("created_at").notNull(),
+  updatedAt:  integer("updated_at").notNull(),
+});
+
+/**
+ * Per-ship automation configuration.
+ *
+ * automationEnabled is stored as 0|1 integer; the CRUD layer converts to boolean.
+ * currentTaskId is a soft FK to fleet_tasks.id (null when ship is idle).
+ */
+export const shipRoles = sqliteTable("ship_roles", {
+  shipSymbol:        text("ship_symbol").primaryKey(),
+  role:              text("role").notNull().default("IDLE"),
+  currentTaskId:     integer("current_task_id"),
+  automationEnabled: integer("automation_enabled").notNull().default(0),
+  updatedAt:         integer("updated_at").notNull(),
+});

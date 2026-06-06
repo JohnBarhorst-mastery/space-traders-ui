@@ -452,7 +452,39 @@ app/ships/[shipSymbol]/error.tsx       ← last resort: full page
 
 **Build:** `✓ tsc --noEmit` — zero type errors.
 
-**Goal:** When a contract mining job is running, automatically survey asteroids to get targeted surveys, use `extractResourcesWithSurvey` to maximize yield of the contract good, auto-navigate to the nearest valid waypoint if not already there, and re-survey when surveys are exhausted.
+### Task 3 — Market Intelligence & Trade Valuation
+
+**New files:**
+- `lib/automation/market-intelligence.ts` — `import "server-only"` SQLite-only helpers:
+  - `getBestSellMarket(tradeSymbol, ship, resetDate)` — scans all MARKETPLACE waypoints in ship's system via `getCachedSystemWaypoints`; checks post-reset snapshots; returns `{ waypointSymbol, sellPrice }` for highest IMPORT/EXCHANGE sell price, or null on cache miss
+  - `getFuelSourcesInSystem(waypoints, resetDate)` — ports `isFuelSource` logic from `routing.ts`: FUEL_STATION type always qualifies; MARKETPLACE waypoints qualify only if snapshot shows FUEL as EXPORT/EXCHANGE
+  - `getNearestShipyard(waypoints, shipX, shipY)` — filters SHIPYARD trait, returns nearest by Euclidean distance (or null)
+  - `getNearestFuelSource(waypoints, shipX, shipY, resetDate)` — delegates to `getFuelSourcesInSystem`, returns nearest (or null)
+
+- `lib/automation/trade-valuation.ts` — `import "server-only"` trade ranking helpers:
+  - `GoodValuation` interface (exported locally, not in types.ts): `tradeSymbol`, `bestSellPrice`, `bestMarketWaypoint`, `estimatedCreditsPerHour`
+  - `RARITY_MULTIPLIERS` map: COMMON_METAL_DEPOSITS=1, PRECIOUS_METAL_DEPOSITS=1.5, RARE_METAL_DEPOSITS=2, MINERAL_DEPOSITS=1, ICE_CRYSTALS=0.8
+  - Private `getBestSellPriceInSystem(tradeSymbol, waypoints, resetDate)` — waypoint-array version of `getBestSellMarket`; avoids needing a Ship object
+  - `rankMinableGoods(systemSymbol, resetDate)` — iterates `MINEABLE_GOODS`; calls `getBestSellPriceInSystem`; applies rarity multiplier from `DEPOSIT_TRAIT_MAP`; excludes goods with no known sell market; returns descending by `estimatedCreditsPerHour`
+  - `shouldAcceptContract(contract, goodValuations)` — returns false if already accepted/fulfilled, if any required good has no known valuation, or if `onFulfilled <= sum(unitsRequired * bestSellPrice)`; returns true when contract payment beats free market
+
+**Build:** `✓ tsc --noEmit` — zero type errors.
+
+
+**New files:**
+- `lib/actions/automation.ts` — `"use server"` actions for fleet automation control:
+  - `enableShipAutomation(shipSymbol)` — upserts ship_roles with `automationEnabled=true` via `enableAutomation()`
+  - `disableShipAutomation(shipSymbol)` — fetches all tasks for ship, marks IN_PROGRESS→FAILED and ASSIGNED→PENDING, then calls `disableAutomation()`
+  - `enableFleetAutomation(shipSymbols[])` — iterates and calls `enableShipAutomation` per ship; fail-fast on first error
+  - `disableFleetAutomation()` — calls `getAutomatedShips()` then `disableShipAutomation` for each; fail-fast on first error
+  - `pauseAutomation()` — calls `pauseDaemon()` from daemon-state
+  - `resumeAutomation()` — calls `resumeDaemon()` from daemon-state
+  - `overrideShipTask(shipSymbol, taskType, metadata)` — fails any IN_PROGRESS/ASSIGNED tasks, creates new task via `createFleetTask`, assigns via `assignFleetTask` + `updateFleetTaskStatus('ASSIGNED')`, sets `currentTaskId` via `setShipCurrentTask`; returns `{ taskId }`
+
+All functions use `try/catch` with `return { error: String(err) }` (DB ops, not SpaceTraders API calls, so `formatApiError` is not needed).
+
+**Build:** `✓ tsc --noEmit` — zero type errors.
+
 
 **New files:**
 - `lib/db/surveys.ts` — SQLite helpers: `saveSurveys(surveys[])` (upsert by signature), `getSurveysForWaypoint(waypointSymbol)` (filter non-expired), `deleteSurveyBySignature(signature)`, `deleteExpiredSurveys()`, `storedSurveyToApiSurvey(row)` (server-side only).
@@ -646,9 +678,23 @@ app/ships/[shipSymbol]/error.tsx       ← last resort: full page
 - `lib/api/queries/jump-gate.ts` — same pattern
 - `lib/routing.ts` — `findRoute` calls `getServerResetDate()` once at top; `resetDate` threaded through `dijkstraInSystem` → `isFuelSource` → `getLatestMarketSnapshot`; `computeFuelAfterLegs` also receives `resetDate`
 
-**One-time cleanup:**
-- Deleted `data/cache.db` to evict stale 20-waypoint partial cache (next request triggers full re-fetch with completion marker)
-
 **Build:** `✓ Compiled successfully` — zero type errors, all routes still PPR.
+
+### Task 1 — DB Schema & CRUD (fleet orchestration)
+
+**Goal:** Add `fleet_tasks` and `ship_roles` tables and synchronous CRUD helpers as the foundation for the fleet automation system.
+
+**Modified files:**
+- `lib/db/schema.ts` — appended `fleetTasks` and `shipRoles` Drizzle table definitions
+- `lib/db/client.ts` — appended `CREATE TABLE IF NOT EXISTS fleet_tasks` + `ship_roles` to the startup SQL block; added indexes `idx_fleet_tasks_ship (ship_symbol, status)` and `idx_fleet_tasks_status (status)`
+
+**New files:**
+- `lib/db/fleet.ts` — `import "server-only"` synchronous better-sqlite3 CRUD helpers:
+  - `fleet_tasks`: `createFleetTask`, `getFleetTask`, `getFleetTasksForShip`, `getPendingFleetTasks`, `assignFleetTask`, `updateFleetTaskStatus`, `completeFleetTask`, `failFleetTask`
+  - `ship_roles`: `getShipRoleRow` (maps `automationEnabled` int→bool), `upsertShipRole` (partial conflict-aware upsert via `onConflictDoUpdate`), `getAutomatedShips`, `enableAutomation`, `disableAutomation`, `setShipCurrentTask`
+  - All mutating functions stamp `updatedAt: Date.now()`
+  - Type casts use `as unknown as FleetTask` to bridge Drizzle's `string` column inference to the narrower union types in `lib/automation/types.ts`
+
+**Build:** `✓ tsc --noEmit` — zero type errors.
 
 

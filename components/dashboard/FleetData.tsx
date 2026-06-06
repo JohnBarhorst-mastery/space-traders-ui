@@ -1,5 +1,37 @@
 import { getMyShips } from "@/lib/dal";
 import FleetShipCard from "@/components/ships/FleetShipCard";
+import FleetAutomationPanel from "@/components/dashboard/FleetAutomationPanel";
+import type { DaemonState, ShipRole, FleetTask } from "@/lib/automation/types";
+
+// ─── Automation status fetch ──────────────────────────────────────────────────
+
+interface AutomationStatus {
+  daemon: DaemonState;
+  ships: Array<{
+    shipSymbol: string;
+    automationEnabled: boolean;
+    role: ShipRole;
+    currentTask: FleetTask | null;
+  }>;
+}
+
+async function fetchAutomationStatus(): Promise<AutomationStatus> {
+  try {
+    // Use an absolute URL since this runs in a Server Component (no browser origin).
+    const baseUrl = process.env.NEXT_PUBLIC_BASE_URL ?? "http://localhost:3000";
+    const res = await fetch(`${baseUrl}/api/automation/status`, {
+      cache: "no-store",
+    });
+    if (!res.ok) throw new Error(`Status ${res.status}`);
+    return res.json();
+  } catch {
+    // Return safe defaults if the status route is unavailable during build/SSR.
+    return {
+      daemon: { status: "paused", lastTickAt: null, tickCount: 0, recentErrors: [] },
+      ships: [],
+    };
+  }
+}
 
 // ─── Overview stat card ──────────────────────────────────────────────────────
 
@@ -19,10 +51,14 @@ function StatCard({ label, value }: { label: string; value: number }) {
 // ─── Main ────────────────────────────────────────────────────────────────────
 
 export default async function FleetData() {
-  const { data: ships, meta } = await getMyShips({ page: 1, limit: 20 });
+  const [{ data: ships, meta }, automationStatus] = await Promise.all([
+    getMyShips({ page: 1, limit: 20 }),
+    fetchAutomationStatus(),
+  ]);
 
   const inTransit = ships.filter((s) => s.nav.status === "IN_TRANSIT").length;
   const docked    = ships.filter((s) => s.nav.status === "DOCKED").length;
+  const allShipSymbols = ships.map((s) => s.symbol);
 
   return (
     <div className="flex flex-col gap-6">
@@ -42,6 +78,12 @@ export default async function FleetData() {
         <StatCard label="In Transit" value={inTransit} />
         <StatCard label="Docked" value={docked} />
       </div>
+
+      {/* Automation panel */}
+      <FleetAutomationPanel
+        allShipSymbols={allShipSymbols}
+        initialStatus={automationStatus}
+      />
 
       {/* Ship cards */}
       {ships.length === 0 ? (
