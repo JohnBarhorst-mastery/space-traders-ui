@@ -1,11 +1,17 @@
 import "server-only";
 
-import { eq, desc, gt } from "drizzle-orm";
+import { eq, desc, inArray, sql, gt } from "drizzle-orm";
 import { db } from "./client";
 import { marketSnapshots } from "./schema";
 import type { components } from "@/lib/api/types";
 
 type Market = components["schemas"]["Market"];
+
+export type MarketSnapshotRow = {
+  waypointSymbol: string;
+  snapshotAt: number;
+  market: Market;
+};
 
 /**
  * Persist a Market snapshot to SQLite.
@@ -82,4 +88,55 @@ export function getMarketSnapshotAge(
   if (row.snapshotAt <= resetDate.getTime()) return Infinity;
 
   return Date.now() - row.snapshotAt;
+}
+
+/**
+ * Return latest post-reset market snapshot rows for a set of waypoints.
+ */
+export function getLatestMarketSnapshotsForWaypoints(
+  waypointSymbols: string[],
+  resetDate: Date
+): Map<string, MarketSnapshotRow> {
+  if (waypointSymbols.length === 0) return new Map();
+
+  const latestPerWaypoint = db
+    .select({
+      waypointSymbol: marketSnapshots.waypointSymbol,
+      snapshotAt: sql<number>`MAX(${marketSnapshots.snapshotAt})`,
+    })
+    .from(marketSnapshots)
+    .where(
+      inArray(marketSnapshots.waypointSymbol, waypointSymbols)
+    )
+    .groupBy(marketSnapshots.waypointSymbol)
+    .having(gt(sql<number>`MAX(${marketSnapshots.snapshotAt})`, resetDate.getTime()))
+    .all();
+
+  if (latestPerWaypoint.length === 0) return new Map();
+
+  const lookup = new Map(
+    latestPerWaypoint.map((row) => [row.waypointSymbol, row.snapshotAt])
+  );
+
+  const candidates = db
+    .select()
+    .from(marketSnapshots)
+    .where(inArray(marketSnapshots.waypointSymbol, waypointSymbols))
+    .all();
+
+  const result = new Map<string, MarketSnapshotRow>();
+
+  for (const row of candidates) {
+    const latestTs = lookup.get(row.waypointSymbol);
+    if (latestTs === undefined) continue;
+    if (row.snapshotAt !== latestTs) continue;
+
+    result.set(row.waypointSymbol, {
+      waypointSymbol: row.waypointSymbol,
+      snapshotAt: row.snapshotAt,
+      market: JSON.parse(row.data) as Market,
+    });
+  }
+
+  return result;
 }

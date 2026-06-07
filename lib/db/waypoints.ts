@@ -1,11 +1,12 @@
 import "server-only";
 
-import { eq, and, gt, sql } from "drizzle-orm";
+import { eq, gt, sql } from "drizzle-orm";
 import { db } from "./client";
 import { waypoints as waypointsTable, appMeta } from "./schema";
 import type { components } from "@/lib/api/types";
 
 type Waypoint = components["schemas"]["Waypoint"];
+type WaypointTraitSymbol = components["schemas"]["WaypointTraitSymbol"];
 
 /** app_meta key prefix for waypoint completion markers */
 const COMPLETE_KEY = (systemSymbol: string) =>
@@ -103,4 +104,26 @@ export function setCachedSystemWaypoints(waypoints: Waypoint[]): void {
       set: { value: now.toString() },
     })
     .run();
+}
+
+/**
+ * Return all cached waypoints (post-reset only) that include a specific trait.
+ *
+ * Useful for building discovered-location hub views without triggering API
+ * requests.
+ */
+export function getCachedWaypointsByTrait(
+  traitSymbol: WaypointTraitSymbol,
+  resetDate: Date
+): Waypoint[] {
+  const rows = db
+    .select({ data: waypointsTable.data })
+    .from(waypointsTable)
+    .where(gt(waypointsTable.cachedAt, resetDate.getTime()))
+    .all();
+
+  const all = rows.map((row) => JSON.parse(row.data) as Waypoint);
+  return all.filter((wp) =>
+    wp.traits.some((trait) => trait.symbol === traitSymbol)
+  );
 }

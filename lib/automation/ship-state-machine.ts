@@ -7,6 +7,7 @@ import type {
   FleetTask,
   TickContext,
   TickResult,
+  TickFailureResult,
   MineTaskMeta,
   HaulTaskMeta,
   SellTaskMeta,
@@ -31,9 +32,6 @@ import {
 import {
   siphonResources,
   createSurvey,
-  orbitShip,
-  dockShip,
-  navigateShip,
   jettisonCargo,
 } from "@/lib/actions/ships";
 import { purchaseShip } from "@/lib/actions/shipyard";
@@ -54,6 +52,8 @@ import {
 } from "@/lib/db/surveys";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 import { safeRevalidateTag } from "@/lib/cache/safe-revalidate-tag";
+import { calcDistance, calcFuelCost } from "@/lib/nav-estimates";
+import { getNearestReachableFuelSource } from "@/lib/automation/market-intelligence";
 
 type Ship = components["schemas"]["Ship"];
 
@@ -128,6 +128,267 @@ function failedTick(reason: string, code?: number) {
   };
 }
 
+type DesiredNavStatus = Extract<components["schemas"]["ShipNavStatus"], "IN_ORBIT" | "DOCKED">;
+
+type TravelPlan = {
+  waypointSymbol: string;
+  flightMode: components["schemas"]["ShipNavFlightMode"];
+  kind: "TARGET" | "REFUEL_STOP";
+};
+
+function planSameSystemTravelLeg(
+  ship: Ship,
+  targetWaypoint: string,
+  ctx: TickContext
+): TravelPlan | { blockedReason: string } {
+  const waypoints = getCachedSystemWaypoints(ship.nav.systemSymbol, ctx.resetDate);
+  if (!waypoints) {
+    return {
+      waypointSymbol: targetWaypoint,
+      flightMode: ship.nav.flightMode,
+      kind: "TARGET",
+    };
+  }
+
+  const target = waypoints.find((wp) => wp.symbol === targetWaypoint);
+  if (!target) {
+    return {
+      blockedReason: `target waypoint ${targetWaypoint} not found in ${ship.nav.systemSymbol}`,
+    };
+  }
+
+  const fuelToTarget = estimateFuelToWaypoint(
+    ship,
+    targetWaypoint,
+    ctx,
+    ship.nav.flightMode
+  );
+  if (fuelToTarget !== null && fuelToTarget <= ship.fuel.current) {
+    return {
+      waypointSymbol: targetWaypoint,
+      flightMode: ship.nav.flightMode,
+      kind: "TARGET",
+    };
+  }
+
+  const fuelToTargetDrift = estimateFuelToWaypoint(
+    ship,
+    targetWaypoint,
+    ctx,
+    "DRIFT"
+  );
+  if (fuelToTargetDrift !== null && fuelToTargetDrift <= ship.fuel.current) {
+    return {
+      waypointSymbol: targetWaypoint,
+      flightMode: "DRIFT",
+      kind: "TARGET",
+    };
+  }
+
+  const reachableFuel = getNearestReachableFuelSource(ship, waypoints, ctx.resetDate);
+  if (!reachableFuel) {
+    return {
+      blockedReason:
+        "insufficient fuel to reach destination and no reachable fuel source",
+    };
+  }
+
+  const fuelToFuelCurrent = estimateFuelToWaypoint(
+    ship,
+    reachableFuel.symbol,
+    ctx,
+    ship.nav.flightMode
+  );
+  if (fuelToFuelCurrent !== null && fuelToFuelCurrent <= ship.fuel.current) {
+    return {
+      waypointSymbol: reachableFuel.symbol,
+      flightMode: ship.nav.flightMode,
+      kind: "REFUEL_STOP",
+    };
+  }
+
+  const fuelToFuelDrift = estimateFuelToWaypoint(
+    ship,
+    reachableFuel.symbol,
+    ctx,
+    "DRIFT"
+  );
+  if (fuelToFuelDrift !== null && fuelToFuelDrift <= ship.fuel.current) {
+    return {
+      waypointSymbol: reachableFuel.symbol,
+      flightMode: "DRIFT",
+      kind: "REFUEL_STOP",
+    };
+  }
+
+  return {
+    blockedReason:
+      "unable to route to destination or fuel source with available fuel",
+  };
+}
+
+async function runInPlaceTravelRefuel(
+  ship: Ship,
+  client: ReturnType<typeof createApiClient>,
+  taskLabel: string
+): Promise<"continue" | TickFailureResult> {
+  const { symbol: shipSymbol } = ship;
+
+  if (ship.nav.status === "IN_ORBIT") {
+    const { error } = await client.POST("/my/ships/{shipSymbol}/dock", {
+      params: { path: { shipSymbol } },
+    });
+    if (error) {
+      const err = extractApiErrorMeta(error);
+      return failedTick(
+        `${taskLabel} dock for refuel stop failed: ${err.message}`,
+        err.code
+      );
+    }
+    updateTag("my-ships");
+    return "continue";
+  }
+
+  const { error } = await client.POST("/my/ships/{shipSymbol}/refuel", {
+    params: { path: { shipSymbol } },
+  });
+  if (error) {
+    const err = extractApiErrorMeta(error);
+    const hasFuelCargo = ship.cargo.inventory.some(
+      (item) => item.symbol === "FUEL" && item.units > 0
+    );
+
+    if (hasFuelCargo) {
+      const { error: cargoRefuelErr } = await client.POST(
+        "/my/ships/{shipSymbol}/refuel",
+        {
+          params: { path: { shipSymbol } },
+          body: { fromCargo: true },
+        }
+      );
+
+      if (!cargoRefuelErr) {
+        updateTag("my-ships");
+        return "continue";
+      }
+
+      const cargoErr = extractApiErrorMeta(cargoRefuelErr);
+      return failedTick(
+        `${taskLabel} refuel stop failed: ${err.message}; ${cargoErr.message}`,
+        cargoErr.code ?? err.code
+      );
+    }
+
+    return failedTick(`${taskLabel} refuel stop failed: ${err.message}`, err.code);
+  }
+
+  updateTag("my-ships");
+  updateTag("my-agent");
+  return "continue";
+}
+
+async function advanceTravelToWaypoint(params: {
+  ship: Ship;
+  client: ReturnType<typeof createApiClient>;
+  ctx: TickContext;
+  targetWaypoint: string;
+  desiredStatus: DesiredNavStatus;
+  taskLabel: string;
+}): Promise<"arrived" | "continue" | TickFailureResult> {
+  const { ship, client, ctx, targetWaypoint, desiredStatus, taskLabel } = params;
+  const { symbol: shipSymbol } = ship;
+
+  if (ship.nav.status === "IN_TRANSIT") return "continue";
+
+  if (ship.nav.waypointSymbol === targetWaypoint) {
+    if (desiredStatus === "DOCKED") {
+      if (ship.nav.status === "DOCKED") return "arrived";
+
+      const { error } = await client.POST("/my/ships/{shipSymbol}/dock", {
+        params: { path: { shipSymbol } },
+      });
+      if (error) {
+        const err = extractApiErrorMeta(error);
+        return failedTick(
+          `${taskLabel} dock at ${targetWaypoint} failed: ${err.message}`,
+          err.code
+        );
+      }
+      updateTag("my-ships");
+      return "continue";
+    }
+
+    if (ship.nav.status === "IN_ORBIT") return "arrived";
+
+    const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
+      params: { path: { shipSymbol } },
+    });
+    if (error) {
+      const err = extractApiErrorMeta(error);
+      return failedTick(
+        `${taskLabel} orbit at ${targetWaypoint} failed: ${err.message}`,
+        err.code
+      );
+    }
+    updateTag("my-ships");
+    return "continue";
+  }
+
+  if (ship.nav.status === "DOCKED") {
+    const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
+      params: { path: { shipSymbol } },
+    });
+    if (error) {
+      const err = extractApiErrorMeta(error);
+      return failedTick(`${taskLabel} orbit failed: ${err.message}`, err.code);
+    }
+    updateTag("my-ships");
+    return "continue";
+  }
+
+  const planned = planSameSystemTravelLeg(ship, targetWaypoint, ctx);
+  if ("blockedReason" in planned) {
+    return failedTick(`${taskLabel} travel blocked: ${planned.blockedReason}`);
+  }
+
+  if (
+    planned.kind === "REFUEL_STOP" &&
+    planned.waypointSymbol === ship.nav.waypointSymbol
+  ) {
+    return runInPlaceTravelRefuel(ship, client, taskLabel);
+  }
+
+  if (ship.nav.flightMode !== planned.flightMode) {
+    const { error } = await client.PATCH("/my/ships/{shipSymbol}/nav", {
+      params: { path: { shipSymbol } },
+      body: { flightMode: planned.flightMode },
+    });
+    if (error) {
+      const err = extractApiErrorMeta(error);
+      return failedTick(
+        `${taskLabel} set flight mode ${planned.flightMode} failed: ${err.message}`,
+        err.code
+      );
+    }
+    updateTag("my-ships");
+    return "continue";
+  }
+
+  const { error } = await client.POST("/my/ships/{shipSymbol}/navigate", {
+    params: { path: { shipSymbol } },
+    body: { waypointSymbol: planned.waypointSymbol },
+  });
+  if (error) {
+    const err = extractApiErrorMeta(error);
+    return failedTick(
+      `${taskLabel} navigate to ${planned.waypointSymbol} failed: ${err.message}`,
+      err.code
+    );
+  }
+  updateTag("my-ships");
+  return "continue";
+}
+
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 
 /**
@@ -141,6 +402,24 @@ function getCurrentWaypoint(ship: Ship, ctx: TickContext) {
   );
   if (!waypoints) return null;
   return waypoints.find((wp) => wp.symbol === ship.nav.waypointSymbol) ?? null;
+}
+
+function estimateFuelToWaypoint(
+  ship: Ship,
+  targetWaypoint: string,
+  ctx: TickContext,
+  mode: components["schemas"]["ShipNavFlightMode"]
+): number | null {
+  if (ship.nav.waypointSymbol === targetWaypoint) return 0;
+  const waypoints = getCachedSystemWaypoints(ship.nav.systemSymbol, ctx.resetDate);
+  if (!waypoints) return null;
+
+  const from = waypoints.find((wp) => wp.symbol === ship.nav.waypointSymbol);
+  const to = waypoints.find((wp) => wp.symbol === targetWaypoint);
+  if (!from || !to) return null;
+
+  const dist = calcDistance(from.x, from.y, to.x, to.y);
+  return calcFuelCost(dist, mode);
 }
 
 // ─── Task tick handlers ───────────────────────────────────────────────────────
@@ -181,51 +460,28 @@ async function tickMine(
     return "failed";
   }
 
-  // ── Navigate to targetWaypoint ───────────────────────────────────────────
-  if (ship.nav.waypointSymbol !== meta.targetWaypoint) {
-    if (ship.nav.status === "DOCKED") {
-      const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
-        params: { path: { shipSymbol } },
-      });
-      if (error) {
-        console.error(`[tickShip] ${shipSymbol} orbit error:`, formatApiError(error));
-        return "failed";
-      }
-      updateTag("my-ships");
-    } else {
-      // IN_ORBIT → navigate
-      const { error } = await client.POST("/my/ships/{shipSymbol}/navigate", {
-        params: { path: { shipSymbol } },
-        body: { waypointSymbol: meta.targetWaypoint },
-      });
-      if (error) {
-        console.error(`[tickShip] ${shipSymbol} navigate error:`, formatApiError(error));
-        return "failed";
-      }
-      updateTag("my-ships");
-    }
-    return "continue";
-  }
-
-  // ── At targetWaypoint — ensure IN_ORBIT ──────────────────────────────────
-  if (ship.nav.status === "DOCKED") {
-    const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
-      params: { path: { shipSymbol } },
-    });
-    if (error) {
-      console.error(`[tickShip] ${shipSymbol} orbit error:`, formatApiError(error));
-      return "failed";
-    }
-    updateTag("my-ships");
-    return "continue";
-  }
+  const travel = await advanceTravelToWaypoint({
+    ship,
+    client,
+    ctx,
+    targetWaypoint: meta.targetWaypoint,
+    desiredStatus: "IN_ORBIT",
+    taskLabel: "MINE",
+  });
+  if (travel !== "arrived") return travel;
 
   // Now IN_ORBIT at targetWaypoint
   if (getCooldownRemaining(ship) > 0) return "continue";
 
   // Hauler handoff mode: once near-full, stay put and wait for pickup.
   if (meta.haulerSymbol) {
-    if (meta.waitingForHauler) return "continue";
+    if (meta.waitingForHauler) {
+      const cargoHasSpace = ship.cargo.units < ship.cargo.capacity;
+      if (meta.haulerSymbol === "PENDING_HAULER" && cargoHasSpace) {
+        return "complete";
+      }
+      return "continue";
+    }
 
     const cargoFraction =
       ship.cargo.capacity > 0 ? ship.cargo.units / ship.cargo.capacity : 0;
@@ -331,8 +587,20 @@ async function tickHaul(
   const meta = JSON.parse(task.metadata) as HaulTaskMeta;
   const client = createApiClient(ctx.token);
   const { symbol: shipSymbol } = ship;
+  const singleRunMode = meta.singleRun === true;
 
-  if (ship.nav.status === "IN_TRANSIT") return "continue";
+  const nonFuelCargoUnits = ship.cargo.inventory
+    .filter((item) => item.symbol !== "FUEL")
+    .reduce((sum, item) => sum + item.units, 0);
+  const singleRunCollectedCargo =
+    meta.singleRunCollectedCargo === true || nonFuelCargoUnits > 0;
+
+  if (singleRunMode && singleRunCollectedCargo && !meta.singleRunCollectedCargo) {
+    updateFleetTaskMetadata(task.id, {
+      ...meta,
+      singleRunCollectedCargo: true,
+    });
+  }
 
   const cargoFraction =
     ship.cargo.capacity > 0 ? ship.cargo.units / ship.cargo.capacity : 0;
@@ -346,45 +614,18 @@ async function tickHaul(
 
   const destination = shouldSell ? meta.sellMarket : meta.miningWaypoint;
 
-  // ── Navigate to destination ───────────────────────────────────────────────
-  if (ship.nav.waypointSymbol !== destination) {
-    if (ship.nav.status === "DOCKED") {
-      const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
-        params: { path: { shipSymbol } },
-      });
-      if (error) {
-        console.error(`[tickHaul] ${shipSymbol} orbit error:`, formatApiError(error));
-        return "failed";
-      }
-      updateTag("my-ships");
-    } else {
-      const { error } = await client.POST("/my/ships/{shipSymbol}/navigate", {
-        params: { path: { shipSymbol } },
-        body: { waypointSymbol: destination },
-      });
-      if (error) {
-        console.error(
-          `[tickHaul] ${shipSymbol} navigate(${destination}) error:`,
-          formatApiError(error)
-        );
-        return "failed";
-      }
-      updateTag("my-ships");
-    }
-    return "continue";
-  }
+  const travel = await advanceTravelToWaypoint({
+    ship,
+    client,
+    ctx,
+    targetWaypoint: destination,
+    desiredStatus: shouldSell ? "DOCKED" : "IN_ORBIT",
+    taskLabel: "HAUL",
+  });
+  if (travel !== "arrived") return travel;
 
   // ── Mining waypoint behavior: collect from waiting miners ─────────────────
   if (!shouldSell) {
-    if (ship.nav.status === "DOCKED") {
-      const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
-        params: { path: { shipSymbol } },
-      });
-      if (error) return "failed";
-      updateTag("my-ships");
-      return "continue";
-    }
-
     // Transfer one cargo item from one waiting miner per tick.
     for (const miner of waitingMiners) {
       const { data: minerData, error: minerErr } = await client.GET(
@@ -425,6 +666,13 @@ async function tickHaul(
         continue;
       }
 
+      if (singleRunMode && !meta.singleRunCollectedCargo) {
+        updateFleetTaskMetadata(task.id, {
+          ...meta,
+          singleRunCollectedCargo: true,
+        });
+      }
+
       // Miner handed off cargo; clear waiting flag so it resumes mining next tick.
       const minerTask = getFleetTask(miner.mineTaskId);
       if (minerTask) {
@@ -439,19 +687,14 @@ async function tickHaul(
       return "continue";
     }
 
+    if (singleRunMode && waitingMiners.length === 0 && nonFuelCargoUnits === 0) {
+      return "complete";
+    }
+
     return "continue";
   }
 
   // ── Sell-market behavior ───────────────────────────────────────────────────
-  if (ship.nav.status === "IN_ORBIT") {
-    const { error } = await client.POST("/my/ships/{shipSymbol}/dock", {
-      params: { path: { shipSymbol } },
-    });
-    if (error) return "failed";
-    updateTag("my-ships");
-    return "continue";
-  }
-
   if (hasOreRefinery(ship)) {
     const produce = pickRefineProduce(ship);
     if (produce) {
@@ -473,7 +716,10 @@ async function tickHaul(
   // Sell one non-fuel item per tick.
   const sellItem = ship.cargo.inventory.find((i) => i.symbol !== "FUEL" && i.units > 0);
   if (!sellItem) {
-    // Done selling. Next tick will navigate back to mining waypoint.
+    // Done selling.
+    // Single-run command haul completes here so the orchestrator can re-evaluate
+    // purchase and contract priorities on the next tick.
+    if (singleRunMode && singleRunCollectedCargo) return "complete";
     return "continue";
   }
 
@@ -544,44 +790,15 @@ async function tickSiphon(
     return "failed";
   }
 
-  // ── Navigate to targetWaypoint ───────────────────────────────────────────
-  if (ship.nav.waypointSymbol !== meta.targetWaypoint) {
-    if (ship.nav.status === "DOCKED") {
-      const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
-        params: { path: { shipSymbol } },
-      });
-      if (error) {
-        console.error(`[tickShip] ${shipSymbol} orbit error:`, formatApiError(error));
-        return "failed";
-      }
-      updateTag("my-ships");
-    } else {
-      // IN_ORBIT → navigate
-      const { error } = await client.POST("/my/ships/{shipSymbol}/navigate", {
-        params: { path: { shipSymbol } },
-        body: { waypointSymbol: meta.targetWaypoint },
-      });
-      if (error) {
-        console.error(`[tickShip] ${shipSymbol} navigate error:`, formatApiError(error));
-        return "failed";
-      }
-      updateTag("my-ships");
-    }
-    return "continue";
-  }
-
-  // ── At targetWaypoint — ensure IN_ORBIT ──────────────────────────────────
-  if (ship.nav.status === "DOCKED") {
-    const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
-      params: { path: { shipSymbol } },
-    });
-    if (error) {
-      console.error(`[tickShip] ${shipSymbol} orbit error:`, formatApiError(error));
-      return "failed";
-    }
-    updateTag("my-ships");
-    return "continue";
-  }
+  const travel = await advanceTravelToWaypoint({
+    ship,
+    client,
+    ctx,
+    targetWaypoint: meta.targetWaypoint,
+    desiredStatus: "IN_ORBIT",
+    taskLabel: "SIPHON",
+  });
+  if (travel !== "arrived") return travel;
 
   // Now IN_ORBIT at targetWaypoint
   if (getCooldownRemaining(ship) > 0) return "continue";
@@ -631,44 +848,15 @@ async function tickSurvey(
   // Waiting for transit to complete
   if (ship.nav.status === "IN_TRANSIT") return "continue";
 
-  // ── Navigate to targetWaypoint ───────────────────────────────────────────
-  if (ship.nav.waypointSymbol !== meta.targetWaypoint) {
-    if (ship.nav.status === "DOCKED") {
-      const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
-        params: { path: { shipSymbol } },
-      });
-      if (error) {
-        console.error(`[tickShip] ${shipSymbol} orbit error:`, formatApiError(error));
-        return "failed";
-      }
-      updateTag("my-ships");
-    } else {
-      // IN_ORBIT → navigate
-      const { error } = await client.POST("/my/ships/{shipSymbol}/navigate", {
-        params: { path: { shipSymbol } },
-        body: { waypointSymbol: meta.targetWaypoint },
-      });
-      if (error) {
-        console.error(`[tickShip] ${shipSymbol} navigate error:`, formatApiError(error));
-        return "failed";
-      }
-      updateTag("my-ships");
-    }
-    return "continue";
-  }
-
-  // ── At targetWaypoint — ensure IN_ORBIT ──────────────────────────────────
-  if (ship.nav.status === "DOCKED") {
-    const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
-      params: { path: { shipSymbol } },
-    });
-    if (error) {
-      console.error(`[tickShip] ${shipSymbol} orbit error:`, formatApiError(error));
-      return "failed";
-    }
-    updateTag("my-ships");
-    return "continue";
-  }
+  const travel = await advanceTravelToWaypoint({
+    ship,
+    client,
+    ctx,
+    targetWaypoint: meta.targetWaypoint,
+    desiredStatus: "IN_ORBIT",
+    taskLabel: "SURVEY",
+  });
+  if (travel !== "arrived") return travel;
 
   // Now IN_ORBIT at targetWaypoint
   if (getCooldownRemaining(ship) > 0) return "continue";
@@ -718,48 +906,15 @@ async function tickSell(
   const client = createApiClient(ctx.token);
   const { symbol: shipSymbol } = ship;
 
-  if (ship.nav.status === "IN_TRANSIT") return "continue";
-
-  // ── Navigate to targetMarket ─────────────────────────────────────────────
-  if (ship.nav.waypointSymbol !== meta.targetMarket) {
-    if (ship.nav.status === "DOCKED") {
-      const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
-        params: { path: { shipSymbol } },
-      });
-      if (error) {
-        const err = extractApiErrorMeta(error);
-        return failedTick(`SELL orbit failed: ${err.message}`, err.code);
-      }
-      updateTag("my-ships");
-    } else {
-      const { error } = await client.POST("/my/ships/{shipSymbol}/navigate", {
-        params: { path: { shipSymbol } },
-        body: { waypointSymbol: meta.targetMarket },
-      });
-      if (error) {
-        const err = extractApiErrorMeta(error);
-        return failedTick(
-          `SELL navigate to ${meta.targetMarket} failed: ${err.message}`,
-          err.code
-        );
-      }
-      updateTag("my-ships");
-    }
-    return "continue";
-  }
-
-  // ── At targetMarket — dock ───────────────────────────────────────────────
-  if (ship.nav.status === "IN_ORBIT") {
-    const { error } = await client.POST("/my/ships/{shipSymbol}/dock", {
-      params: { path: { shipSymbol } },
-    });
-    if (error) {
-      const err = extractApiErrorMeta(error);
-      return failedTick(`SELL dock failed: ${err.message}`, err.code);
-    }
-    updateTag("my-ships");
-    return "continue";
-  }
+  const travel = await advanceTravelToWaypoint({
+    ship,
+    client,
+    ctx,
+    targetWaypoint: meta.targetMarket,
+    desiredStatus: "DOCKED",
+    taskLabel: "SELL",
+  });
+  if (travel !== "arrived") return travel;
 
   // ── DOCKED at market — sell one item per tick ────────────────────────────
   // If the ship has an ore refinery, refine ore before selling when possible.
@@ -895,36 +1050,15 @@ async function tickDeliverContract(
   const client = createApiClient(ctx.token);
   const { symbol: shipSymbol } = ship;
 
-  if (ship.nav.status === "IN_TRANSIT") return "continue";
-
-  // ── Navigate to destinationWaypoint ─────────────────────────────────────
-  if (ship.nav.waypointSymbol !== meta.destinationWaypoint) {
-    if (ship.nav.status === "DOCKED") {
-      const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
-        params: { path: { shipSymbol } },
-      });
-      if (error) return "failed";
-      updateTag("my-ships");
-    } else {
-      const { error } = await client.POST("/my/ships/{shipSymbol}/navigate", {
-        params: { path: { shipSymbol } },
-        body: { waypointSymbol: meta.destinationWaypoint },
-      });
-      if (error) return "failed";
-      updateTag("my-ships");
-    }
-    return "continue";
-  }
-
-  // ── At destination — dock ────────────────────────────────────────────────
-  if (ship.nav.status === "IN_ORBIT") {
-    const { error } = await client.POST("/my/ships/{shipSymbol}/dock", {
-      params: { path: { shipSymbol } },
-    });
-    if (error) return "failed";
-    updateTag("my-ships");
-    return "continue";
-  }
+  const travel = await advanceTravelToWaypoint({
+    ship,
+    client,
+    ctx,
+    targetWaypoint: meta.destinationWaypoint,
+    desiredStatus: "DOCKED",
+    taskLabel: "DELIVER_CONTRACT",
+  });
+  if (travel !== "arrived") return travel;
 
   // ── DOCKED at destination — deliver ──────────────────────────────────────
   const cargoItem = ship.cargo.inventory.find(
@@ -953,6 +1087,9 @@ async function tickDeliverContract(
     );
     return "failed";
   }
+
+  ctx.onContractStateChanged?.();
+
   updateTag("my-contracts");
   updateTag("my-ships"); // cargo changes after delivery
 
@@ -983,14 +1120,45 @@ async function tickRefuel(
       const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
         params: { path: { shipSymbol } },
       });
-      if (error) return "failed";
+      if (error) {
+        const err = extractApiErrorMeta(error);
+        return failedTick(`REFUEL orbit failed: ${err.message}`, err.code);
+      }
       updateTag("my-ships");
     } else {
+      const fuelNeededCurrent = estimateFuelToWaypoint(
+        ship,
+        meta.targetWaypoint,
+        ctx,
+        ship.nav.flightMode
+      );
+
+      if (
+        fuelNeededCurrent !== null &&
+        ship.fuel.current < fuelNeededCurrent &&
+        ship.nav.flightMode !== "DRIFT"
+      ) {
+        const { error: modeErr } = await client.PATCH("/my/ships/{shipSymbol}/nav", {
+          params: { path: { shipSymbol } },
+          body: { flightMode: "DRIFT" },
+        });
+        if (!modeErr) {
+          updateTag("my-ships");
+          return "continue";
+        }
+      }
+
       const { error } = await client.POST("/my/ships/{shipSymbol}/navigate", {
         params: { path: { shipSymbol } },
         body: { waypointSymbol: meta.targetWaypoint },
       });
-      if (error) return "failed";
+      if (error) {
+        const err = extractApiErrorMeta(error);
+        return failedTick(
+          `REFUEL navigate to ${meta.targetWaypoint} failed: ${err.message}`,
+          err.code
+        );
+      }
       updateTag("my-ships");
     }
     return "continue";
@@ -1001,7 +1169,10 @@ async function tickRefuel(
     const { error } = await client.POST("/my/ships/{shipSymbol}/dock", {
       params: { path: { shipSymbol } },
     });
-    if (error) return "failed";
+    if (error) {
+      const err = extractApiErrorMeta(error);
+      return failedTick(`REFUEL dock failed: ${err.message}`, err.code);
+    }
     updateTag("my-ships");
     return "continue";
   }
@@ -1026,6 +1197,12 @@ async function tickRefuel(
       );
 
       if (!cargoRefuelErr) {
+        if (ship.nav.flightMode !== "CRUISE") {
+          await client.PATCH("/my/ships/{shipSymbol}/nav", {
+            params: { path: { shipSymbol } },
+            body: { flightMode: "CRUISE" },
+          });
+        }
         updateTag("my-ships");
         return "complete";
       }
@@ -1044,6 +1221,14 @@ async function tickRefuel(
     console.error(`[tickShip] ${shipSymbol} refuel error:`, err.message);
     return failedTick(`REFUEL failed: ${err.message}`, err.code);
   }
+
+  if (ship.nav.flightMode !== "CRUISE") {
+    await client.PATCH("/my/ships/{shipSymbol}/nav", {
+      params: { path: { shipSymbol } },
+      body: { flightMode: "CRUISE" },
+    });
+  }
+
   updateTag("my-ships");
   updateTag("my-agent"); // credits change when buying fuel
   return "complete";
@@ -1058,36 +1243,15 @@ async function tickRepair(
   const client = createApiClient(ctx.token);
   const { symbol: shipSymbol } = ship;
 
-  if (ship.nav.status === "IN_TRANSIT") return "continue";
-
-  // ── Navigate to targetWaypoint ───────────────────────────────────────────
-  if (ship.nav.waypointSymbol !== meta.targetWaypoint) {
-    if (ship.nav.status === "DOCKED") {
-      const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
-        params: { path: { shipSymbol } },
-      });
-      if (error) return "failed";
-      updateTag("my-ships");
-    } else {
-      const { error } = await client.POST("/my/ships/{shipSymbol}/navigate", {
-        params: { path: { shipSymbol } },
-        body: { waypointSymbol: meta.targetWaypoint },
-      });
-      if (error) return "failed";
-      updateTag("my-ships");
-    }
-    return "continue";
-  }
-
-  // ── At targetWaypoint — dock ─────────────────────────────────────────────
-  if (ship.nav.status === "IN_ORBIT") {
-    const { error } = await client.POST("/my/ships/{shipSymbol}/dock", {
-      params: { path: { shipSymbol } },
-    });
-    if (error) return "failed";
-    updateTag("my-ships");
-    return "continue";
-  }
+  const travel = await advanceTravelToWaypoint({
+    ship,
+    client,
+    ctx,
+    targetWaypoint: meta.targetWaypoint,
+    desiredStatus: "DOCKED",
+    taskLabel: "REPAIR",
+  });
+  if (travel !== "arrived") return travel;
 
   // ── DOCKED — repair ──────────────────────────────────────────────────────
   const { error } = await client.POST("/my/ships/{shipSymbol}/repair", {
@@ -1117,6 +1281,7 @@ async function tickScanMarket(
 ): Promise<TickResult> {
   const meta = JSON.parse(task.metadata) as ScanMarketTaskMeta;
   const { waypointRotation, rotationIndex } = meta;
+  const client = createApiClient(ctx.token);
 
   if (waypointRotation.length === 0) return "continue";
 
@@ -1146,35 +1311,15 @@ async function tickScanMarket(
     return "continue";
   }
 
-  // ── Navigate to stale waypoint ────────────────────────────────────────────
-  if (ship.nav.waypointSymbol !== targetWaypoint) {
-    if (ship.nav.status === "IN_TRANSIT") return "continue";
-    if (ship.nav.status === "DOCKED") {
-      const { error } = await orbitShip(ship.symbol);
-      if (error) {
-        console.error(`[tickScanMarket] ${ship.symbol} orbit error: ${error}`);
-        return "failed";
-      }
-      return "continue";
-    }
-    // IN_ORBIT → navigate
-    const { error } = await navigateShip(ship.symbol, targetWaypoint);
-    if (error) {
-      console.error(`[tickScanMarket] ${ship.symbol} navigate error: ${error}`);
-      return "failed";
-    }
-    return "continue";
-  }
-
-  // ── At targetWaypoint — dock if in orbit ──────────────────────────────────
-  if (ship.nav.status === "IN_ORBIT") {
-    const { error } = await dockShip(ship.symbol);
-    if (error) {
-      console.error(`[tickScanMarket] ${ship.symbol} dock error: ${error}`);
-      return "failed";
-    }
-    return "continue";
-  }
+  const travel = await advanceTravelToWaypoint({
+    ship,
+    client,
+    ctx,
+    targetWaypoint,
+    desiredStatus: "DOCKED",
+    taskLabel: "SCAN_MARKET",
+  });
+  if (travel !== "arrived") return travel;
 
   // ── DOCKED at targetWaypoint — scan the market ────────────────────────────
   if (ship.nav.status === "DOCKED") {
@@ -1186,11 +1331,17 @@ async function tickScanMarket(
     updateFleetTaskMetadata(task.id, { ...meta, rotationIndex: newIndex });
 
     // Return to orbit so the next tick can navigate immediately
-    const { error } = await orbitShip(ship.symbol);
+    const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
+      params: { path: { shipSymbol: ship.symbol } },
+    });
     if (error) {
       // Non-fatal — we already scanned; just log and continue
-      console.warn(`[tickScanMarket] ${ship.symbol} post-scan orbit error: ${error}`);
+      console.warn(
+        `[tickScanMarket] ${ship.symbol} post-scan orbit error: ${formatApiError(error)}`
+      );
     }
+
+    updateTag("my-ships");
 
     return "continue";
   }
@@ -1211,51 +1362,24 @@ async function tickPurchase(
 ): Promise<TickResult> {
   const meta = JSON.parse(task.metadata) as PurchaseTaskMeta;
   const { targetShipyard, shipType } = meta;
-
-  // ── Navigate to shipyard ──────────────────────────────────────────────────
-  if (ship.nav.waypointSymbol !== targetShipyard) {
-    if (ship.nav.status === "IN_TRANSIT") return "continue";
-    if (ship.nav.status === "DOCKED") {
-      const { error } = await orbitShip(ship.symbol);
-      if (error) {
-        console.error(`[tickPurchase] ${ship.symbol} orbit error: ${error}`);
-        return "failed";
-      }
-      return "continue";
-    }
-    // IN_ORBIT → navigate
-    const { error } = await navigateShip(ship.symbol, targetShipyard);
-    if (error) {
-      console.error(`[tickPurchase] ${ship.symbol} navigate error: ${error}`);
-      return "failed";
-    }
-    return "continue";
-  }
-
-  // ── At shipyard — dock if needed ──────────────────────────────────────────
-  if (ship.nav.status === "IN_ORBIT") {
-    const { error } = await dockShip(ship.symbol);
-    if (error) {
-      console.error(`[tickPurchase] ${ship.symbol} dock error: ${error}`);
-      return "failed";
-    }
-    return "continue";
-  }
-
-  if (ship.nav.status !== "DOCKED") return "continue";
+  const client = createApiClient(ctx.token);
+  const travel = await advanceTravelToWaypoint({
+    ship,
+    client,
+    ctx,
+    targetWaypoint: targetShipyard,
+    desiredStatus: "DOCKED",
+    taskLabel: "PURCHASE",
+  });
+  if (travel !== "arrived") return travel;
 
   // ── DOCKED at shipyard — purchase ─────────────────────────────────────────
-  // ctx is passed for potential future use; purchase uses the env token directly
-  void ctx; // suppress unused-variable lint if any
   const result = await purchaseShip(
     shipType as components["schemas"]["ShipType"],
     targetShipyard
   );
   if (result.error) {
-    console.error(
-      `[tickPurchase] ${ship.symbol} purchase failed: ${result.error}`
-    );
-    return "failed";
+    return failedTick(`PURCHASE ${shipType} failed: ${result.error}`);
   }
 
   console.log(

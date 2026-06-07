@@ -5,16 +5,9 @@ import ContractsPanel from "@/components/dashboard/ContractsPanel";
 import FleetPanel from "@/components/dashboard/FleetPanel";
 import RevenuePanel from "@/components/dashboard/RevenuePanel";
 import SystemsPanel from "@/components/dashboard/SystemsPanel";
-
-type Tab = "agent" | "contracts" | "fleet" | "revenue" | "systems";
-const VALID_TABS: Tab[] = ["agent", "contracts", "fleet", "revenue", "systems"];
-
-function resolveTab(raw: string | string[] | undefined): Tab {
-  if (typeof raw === "string" && (VALID_TABS as string[]).includes(raw)) {
-    return raw as Tab;
-  }
-  return "agent";
-}
+import {
+  resolveDashboardTab,
+} from "@/lib/navigation/main-nav";
 
 /**
  * Async Server Component that awaits the searchParams Promise.
@@ -27,7 +20,7 @@ async function DashboardContent({
   searchParamsPromise: Promise<{ [key: string]: string | string[] | undefined }>;
 }) {
   const { tab } = await searchParamsPromise;
-  const activeTab = resolveTab(tab);
+  const activeTab = resolveDashboardTab(tab);
 
   const panel = {
     agent: <AgentPanel />,
@@ -37,7 +30,7 @@ async function DashboardContent({
     systems: <SystemsPanel />,
   }[activeTab];
 
-  return <Dashboard activeTab={activeTab}>{panel}</Dashboard>;
+  return <Dashboard>{panel}</Dashboard>;
 }
 
 function DashboardFallback() {

@@ -125,3 +125,24 @@ export const TASK_FAILURE_BACKOFF_MAX_MS = 10 * 60 * 1000;
  * it after this TTL to avoid indefinite local/Docker data growth.
  */
 export const TASK_FAILURE_TTL_MS = 6 * 60 * 60 * 1000;
+
+/**
+ * Contract snapshot cache TTL used by the orchestrator as a safety backstop.
+ * Primary refresh is event-driven (accept/deliver/fulfill). This TTL ensures
+ * periodic reconciliation if an event is missed.
+ */
+export const CONTRACT_CACHE_TTL_MS = 30 * 60 * 1000;
+
+// ─── Dedicated hauler classification ─────────────────────────────────────────
+
+/**
+ * Non-miner ships meeting this cargo threshold can be treated as dedicated
+ * hauler candidates when role is not explicitly HAULER.
+ */
+export const DEDICATED_HAULER_MIN_CARGO_CAPACITY = 40;
+
+/**
+ * Non-miner ships meeting this fuel threshold can be treated as dedicated
+ * hauler candidates when role is not explicitly HAULER.
+ */
+export const DEDICATED_HAULER_MIN_FUEL_CAPACITY = 120;

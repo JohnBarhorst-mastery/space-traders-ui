@@ -62,6 +62,15 @@ function createDb(): BetterSQLite3Database<typeof schema> {
     CREATE INDEX IF NOT EXISTS idx_market_snapshots_waypoint
       ON market_snapshots (waypoint_symbol);
 
+    CREATE TABLE IF NOT EXISTS shipyard_snapshots (
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      waypoint_symbol TEXT    NOT NULL,
+      snapshot_at     INTEGER NOT NULL,
+      data            TEXT    NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_shipyard_snapshots_waypoint
+      ON shipyard_snapshots (waypoint_symbol);
+
     CREATE TABLE IF NOT EXISTS app_meta (
       key   TEXT PRIMARY KEY,
       value TEXT NOT NULL

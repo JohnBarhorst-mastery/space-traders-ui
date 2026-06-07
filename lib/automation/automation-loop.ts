@@ -1,22 +1,29 @@
 import "server-only";
 
-import { FleetOrchestrator } from "@/lib/automation/fleet-orchestrator";
 import {
-  getDaemonState,
-  recordTickComplete,
-  recordDaemonError,
-  isStopRequested,
   clearStopRequest,
+  getDaemonState,
+  isStopRequested,
+  recordDaemonError,
+  recordTickComplete,
 } from "@/lib/automation/daemon-state";
-import { getServerResetDate } from "@/lib/api/queries/server-status";
+
+import { FleetOrchestrator } from "@/lib/automation/fleet-orchestrator";
+import type { TickContext } from "@/lib/automation/types";
+import type { components } from "@/lib/api/types";
 import { createApiClient } from "@/lib/api/client";
 import { formatApiError } from "@/lib/api/error";
-import type { components } from "@/lib/api/types";
-import type { TickContext } from "@/lib/automation/types";
+import { getServerResetDate } from "@/lib/api/queries/server-status";
 
 const globalForAutomationLoop = globalThis as unknown as {
   _automationLoopRunning: boolean | undefined;
+  _contractsStateVersion: number | undefined;
 };
+
+function bumpContractsStateVersion(): void {
+  globalForAutomationLoop._contractsStateVersion =
+    (globalForAutomationLoop._contractsStateVersion ?? 0) + 1;
+}
 
 export function isAutomationLoopRunning(): boolean {
   return globalForAutomationLoop._automationLoopRunning === true;
@@ -73,7 +80,6 @@ function sleep(ms: number): Promise<void> {
 export async function runAutomationLoop(): Promise<void> {
   console.log("[automation] Loop started.");
 
-  // eslint-disable-next-line no-constant-condition
   while (true) {
     // ── 1. Stop check ──────────────────────────────────────────────────────
     if (isStopRequested()) {
@@ -94,13 +100,17 @@ export async function runAutomationLoop(): Promise<void> {
       const token = process.env.SPACETRADERS_TOKEN;
       if (!token) {
         throw new Error(
-          "SPACETRADERS_TOKEN is not set — automation cannot run."
+          "SPACETRADERS_TOKEN is not set — automation cannot run.",
         );
       }
 
       // Reset date is cached on globalThis after the first network fetch.
       const { resetDate } = await getServerResetDate();
-      const ctx: TickContext = { token, resetDate };
+      const ctx: TickContext = {
+        token,
+        resetDate,
+        onContractStateChanged: bumpContractsStateVersion,
+      };
 
       // Paginated ship fetch — collects all ships across pages.
       const client = createApiClient(token);

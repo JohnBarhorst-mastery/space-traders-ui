@@ -39,6 +39,19 @@ export const marketSnapshots = sqliteTable("market_snapshots", {
 });
 
 /**
+ * Shipyard snapshots. Mirrors market_snapshots for shipyard data.
+ */
+export const shipyardSnapshots = sqliteTable("shipyard_snapshots", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  /** Waypoint symbol for the shipyard — indexed */
+  waypointSymbol: text("waypoint_symbol").notNull(),
+  /** Unix timestamp (ms) of the snapshot */
+  snapshotAt: integer("snapshot_at").notNull(),
+  /** Full serialized Shipyard JSON */
+  data: text("data").notNull(),
+});
+
+/**
  * Arbitrary key-value metadata (e.g. last known server reset timestamp).
  */
 export const appMeta = sqliteTable("app_meta", {

@@ -1,59 +1,108 @@
 # Fleet Orchestration System
 
-## Status: Task 2 COMPLETE
+## Status: ACTIVE (Phase 4 hardening in progress)
 
-## Tasks
+This document reflects the current automation architecture implemented in:
 
-### Task 1 — Types (`lib/automation/types.ts`)
-**Status: Pre-existing / DONE**
-All types already present: FleetTask, FleetTaskType, FleetTaskStatus, MineTaskMeta,
-SellTaskMeta, DeliverContractMeta, RefuelTaskMeta, RepairTaskMeta, TickContext, TickResult,
-DaemonStatus, DaemonState, ShipRole, ShipRoleRow.
+- `lib/automation/fleet-orchestrator.ts`
+- `lib/automation/ship-state-machine.ts`
+- `lib/automation/automation-loop.ts`
+- `lib/automation/market-intelligence.ts`
+- `lib/db/fleet.ts`
 
-### Task 2 — Ship State Machine (`lib/automation/ship-state-machine.ts`)
-**Status: COMPLETE**
+## Core Runtime Model
 
-Created `lib/automation/ship-state-machine.ts` (476 lines, zero TS errors).
+- Server-side daemon loop ticks every 5s with 15s backoff on loop errors.
+- Orchestrator performs assignment, maintenance preemption, and idle remediation.
+- Ship state machine executes at most one action per tick per ship.
+- API client is centralized and rate-limit aware.
+- Contract state is cached in-memory with event-driven invalidation + TTL refresh.
 
-Key design decisions:
-- `import "server-only"` at top; no `"use server"` directive
-- Uses `updateTag` from `next/cache` (this Next.js version uses `updateTag`, not `revalidateTag`)
-- Uses `createApiClient(ctx.token)` for all API calls (goes through rate-limit queue)
-- Stateless per tick — derives all decisions from live `ship` object + task metadata
-- At most one API action per `tickShip` call
+## Task Coverage (Implemented)
 
-#### MINE task
-- Fuel < 15% → return 'failed' (orchestrator creates REFUEL)
-- Navigate (orbit first if DOCKED, then navigate) → dock-then-orbit once arrived
-- Cooldown check → return 'continue'
-- Cargo full check (contractId or plain) → return 'complete'
-- If depositSymbol set: try survey → create survey → plain extract
-- If no depositSymbol: plain extract
+- `MINE`
+  - Extract flow supports survey-aware extraction.
+  - Handles low-fuel/reachability by failing with structured reasons.
+  - Supports miner hold mode for hauler handoff (`waitingForHauler`).
+  - Full miners classify cargo into self-sell, keep-for-hauler, or jettison.
+- `HAUL`
+  - Pulls cargo from waiting miners at mining waypoint.
+  - Sells hauled goods and returns to station.
+- `SELL`
+  - Uses reachable-market routing (fuel-aware).
+  - Distinguishes reachable-after-refuel vs unreachable-even-at-full-tank.
+  - Uses jettison fallback to prevent repeat sell/fail loops for unsellable goods.
+- `DELIVER_CONTRACT`
+  - Prioritized ahead of non-contract disposal paths.
+  - Marks contract cache dirty on successful delivery.
+- `REFUEL`
+  - Uses reachable fuel source targeting.
+  - Attempts DRIFT mode when current mode cannot reach fuel target.
+  - Restores CRUISE after successful refuel.
+  - Supports local cargo-fuel fallback in maintenance paths.
+- `REPAIR`
+  - Navigates and repairs at reachable shipyards.
+- `SCAN_MARKET`
+  - Probe/scout market freshness rotation with next-tick scheduling.
+- `PURCHASE`
+  - Automated shipyard purchasing in bootstrap/growth flows.
+- `JETTISON`
+  - Explicit unsellable-cargo disposal for non-contract/non-fuel goods.
 
-#### SELL task
-- Navigate to targetMarket → dock → sell items one per tick
-- Sells `tradeSymbols` list or everything except FUEL
-- Tags: my-ships + my-agent
+## Assignment and Policy Highlights
 
-#### DELIVER_CONTRACT task
-- Navigate to destinationWaypoint → dock → deliver
-- Checks all delivery terms fulfilled via `contract.terms.deliver?.every(...)`
-- Tags: my-contracts + my-ships
+- Maintenance preempts normal work for low fuel/condition.
+- Reachability checks gate mining and selling assignments.
+- Known sell markets that are unreachable at max fuel are treated as unsellable for that ship.
+- Dedicated hauler path allows miners to hold cargo that miners cannot self-sell.
+- Dedicated haulers include:
+  - explicit role `HAULER`, and
+  - threshold-qualified non-miner ships from fleet config.
 
-#### REFUEL task
-- Navigate to targetWaypoint → dock → refuel
-- Tags: my-ships + my-agent
+## Failure Telemetry and Backoff
 
-#### REPAIR task
-- Navigate to targetWaypoint → dock → repair
-- `repair-ship` has `requestBody?: never` so no body passed
-- Tags: my-ships
+- Ship role rows track bounded failure metadata:
+  - `last_failure_key`
+  - `last_failure_message`
+  - `failure_count`
+  - `last_failure_at`
+  - `failure_backoff_until`
+- Backoff uses exponential delay with config caps:
+  - `TASK_FAILURE_BACKOFF_BASE_MS`
+  - `TASK_FAILURE_BACKOFF_MAX_MS`
+- Failure metadata self-cleans via TTL:
+  - `TASK_FAILURE_TTL_MS`
+- Failures are surfaced through:
+  - `/api/fleet/live`
+  - `/api/automation/status`
+  - `components/dashboard/FleetLivePanel.tsx`
 
-### Task 3 — Orchestrator (`lib/automation/orchestrator.ts`)
-**Status: NOT STARTED**
-Will assign tasks to ships, handle MINE → DELIVER_CONTRACT transitions,
-create REFUEL/REPAIR tasks when needed.
+## Contract Fetch Strategy
 
-### Task 4 — Daemon (`lib/automation/daemon.ts`)
-**Status: NOT STARTED**
-Background loop that calls the orchestrator on each tick.
+- `CONTRACT_CACHE_TTL_MS` controls cache refresh safety window (default 30m).
+- Orchestrator reads contracts from in-memory snapshot by default.
+- Snapshot is invalidated on successful contract-affecting events:
+  - accept
+  - deliver
+- First access and TTL expiry trigger refresh from API.
+
+## Runtime Safety Notes
+
+- Automation-safe cache invalidation uses `lib/cache/safe-revalidate-tag.ts`.
+- Invalid Next static-store cache calls were removed from automation-executed paths.
+- Loop startup is guarded for idempotence and self-heals via status/live endpoints.
+
+## Current Open Work
+
+- Validate live behavior that repeated REFUEL failures now increase streaks as expected.
+- Add/expand targeted tests for:
+  - DRIFT-to-refuel and CRUISE restore behavior.
+  - SELL branching for reachable-after-refuel vs unreachable-at-full-tank.
+  - Contract snapshot TTL + dirty refresh behavior.
+
+## Operational Checklist for Future Changes
+
+- Keep all thresholds/config in `lib/automation/fleet-config.ts`.
+- Add new task metadata to `lib/automation/types.ts` before assignment/execution logic.
+- Emit structured failure reasons from task ticks for consistent backoff grouping.
+- Update live/status API payloads and dashboard when adding new diagnostics fields.

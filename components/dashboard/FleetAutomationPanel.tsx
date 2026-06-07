@@ -141,6 +141,7 @@ function DaemonBanner({
 }
 
 const ROLE_STYLES: Record<ShipRole, string> = {
+  COMMAND:  "text-amber-300  bg-amber-300/10  border border-amber-300/20",
   MINER:    "text-blue-400   bg-blue-400/10   border border-blue-400/20",
   HAULER:   "text-purple-400 bg-purple-400/10 border border-purple-400/20",
   SURVEYOR: "text-cyan-400   bg-cyan-400/10   border border-cyan-400/20",

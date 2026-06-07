@@ -6,6 +6,7 @@ import {
   systems,
   jumpGates,
   marketSnapshots,
+  shipyardSnapshots,
   appMeta,
 } from "./schema";
 
@@ -21,6 +22,7 @@ import {
  *   - systems           — galactic coords may shift
  *   - jump_gates        — connection graph changes
  *   - market_snapshots  — pre-reset trade goods used for fuel-source detection
+ *   - shipyard_snapshots — pre-reset shipyard inventory/fees
  *   - app_meta          — clears waypoints_complete:* markers and old reset dates
  *                         (getServerResetDate writes fresh reset dates right after)
  */
@@ -29,5 +31,6 @@ export function purgeStaleCache(): void {
   db.delete(systems).run();
   db.delete(jumpGates).run();
   db.delete(marketSnapshots).run();
+  db.delete(shipyardSnapshots).run();
   db.delete(appMeta).run();
 }

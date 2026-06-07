@@ -653,6 +653,176 @@ All functions use `try/catch` with `return { error: String(err) }` (DB ops, not 
 
 **Build:** `✓ Compiled successfully` — zero type errors, all routes still PPR.
 
+### 24. Persistent primary nav + Markets/Shipyards top-level hubs
+
+**Goal:** Keep core navigation visible across all main routes and promote Markets/Shipyards to first-class top-level destinations.
+
+**New files:**
+- `lib/navigation/main-nav.ts` — shared nav model + helpers:
+  - `MAIN_NAV_ITEMS` now includes `Agents`, `Contracts`, `Fleet`, `Revenue`, `Systems`, `Markets`, `Shipyards`
+  - `resolveDashboardTab(raw)` preserves existing `/?tab=` behavior for dashboard tabs
+  - `resolveActiveMainNav(pathname, tabParam)` maps active state by route (`/ships/*`→Fleet, `/systems/*`→Systems, `/markets/*`→Markets, `/shipyards/*`→Shipyards)
+- `components/navigation/MainNav.tsx` — client nav component using `usePathname` + `useSearchParams` with active styling parity and a fallback export for Suspense
+
+### 25. Command-role orchestration priority flow (in progress)
+
+**Goal:** Keep the command frigate focused on growth priorities (purchase/contracts), and only use hauling as fallback work with finite start/end conditions.
+
+**Implemented in this pass:**
+- Added `COMMAND` to automation `ShipRole` in `lib/automation/types.ts`.
+- Added command role styling in `components/dashboard/FleetAutomationPanel.tsx` and `components/dashboard/FleetLivePanel.tsx`.
+- Updated orchestrator command selection in `lib/automation/fleet-orchestrator.ts`:
+  - stable command election (prefer existing COMMAND row, fallback lexicographic)
+  - sticky command role preservation across task assignment
+  - phase detection excludes elected command ship from dedicated miner count
+- Reordered tick flow to prioritize purchase attempts before idle assignment in bootstrap/growth phases.
+- Changed command fallback behavior to hauling via hauler coordination (no scout/miner fallback assignment for idle command ship).
+- Added finite command-haul metadata (`HaulTaskMeta.singleRun`) and lifecycle state (`singleRunCollectedCargo`).
+- Updated `tickHaul` in `lib/automation/ship-state-machine.ts` so single-run command haul tasks complete after pickup/unload cycle (or immediately when no pickup work is available), enabling fast priority re-evaluation next tick.
+
+### 26. Same-system unified travel execution (in progress)
+
+**Goal:** Centralize same-system travel decisions/execution (fuel checks, flight mode changes, refuel-stop routing, orbit/dock transitions) so tasks do not duplicate fragile movement logic.
+
+**Implemented in this pass:**
+- Added shared travel planner/executor helpers in `lib/automation/ship-state-machine.ts`:
+  - `planSameSystemTravelLeg(...)`
+  - `runInPlaceTravelRefuel(...)`
+  - `advanceTravelToWaypoint(...)`
+- Unified movement handling for task handlers:
+  - `MINE`, `HAUL`, `SIPHON`, `SURVEY`, `SELL`, `DELIVER_CONTRACT`, `REPAIR`, `SCAN_MARKET`, `PURCHASE`
+- Travel helper now handles:
+  - DOCKED/IN_ORBIT transitions
+  - same-system fuel estimation with preferred mode first, `DRIFT` fallback
+  - reachable fuel stop selection via `getNearestReachableFuelSource`
+  - in-place refuel behavior (market first, cargo fallback)
+  - structured failure messages (`failedTick`) for travel-blocked cases
+- Added PURCHASE-specific failure backoff keying in `lib/automation/fleet-orchestrator.ts` (`PURCHASE:{shipyard}:{shipType}`) to prevent immediate fail/reassign loops when travel is temporarily impossible.
+- `app/markets/page.tsx` — new top-level Markets hub page scaffold
+- `app/shipyards/page.tsx` — new top-level Shipyards hub page scaffold
+- `components/markets/MarketsOverview.tsx` — lightweight hub content + route handoff actions
+- `components/shipyards/ShipyardsOverview.tsx` — lightweight hub content + route handoff actions
+
+**Modified files:**
+- `app/layout.tsx` — renders `MainNav` persistently under the header in a `<Suspense>` boundary (`cacheComponents` compatible)
+- `app/page.tsx` — switched to shared `resolveDashboardTab`; removed duplicated tab constants
+- `components/dashboard/Dashboard.tsx` — removed embedded tab bar; now content-only shell
+- `components/dashboard/TabBar.tsx` — removed (replaced by shared persistent nav)
+- `app/ships/[shipSymbol]/page.tsx` — removed per-page `← Fleet` strip; content now starts directly under persistent nav
+- `app/ships/[shipSymbol]/loading.tsx` — removed static `← Fleet` loading strip
+- `app/ships/[shipSymbol]/error.tsx` — removed redundant Fleet link; retry-only error card under persistent nav
+- `app/systems/[systemSymbol]/page.tsx` — removed per-page `← Fleet` strip
+- `app/systems/[systemSymbol]/error.tsx` — removed redundant Fleet link + stale import
+- `app/markets/[waypointSymbol]/page.tsx` — aligned container with shared layout shell (`flex-1 px-6 py-8 max-w-5xl`)
+- `app/markets/[waypointSymbol]/loading.tsx` — aligned loading shell with shared layout shell
+- `app/markets/[waypointSymbol]/error.tsx` — aligned shell + changed fallback link to `← Markets`
+- `app/shipyards/[waypointSymbol]/page.tsx` — aligned container with shared layout shell
+- `app/shipyards/[waypointSymbol]/loading.tsx` — aligned loading shell with shared layout shell
+- `app/shipyards/[waypointSymbol]/error.tsx` — aligned shell + changed fallback link to `← Shipyards`
+
+**Key decisions:**
+- Kept URL-based dashboard tab routing (`/?tab=...`) for backward compatibility and minimal impact.
+- Added top-level `/markets` and `/shipyards` hubs as stable anchor routes for future expansion.
+- Used route-prefix active matching for non-dashboard routes to avoid prop-drilling active tab state.
+- Wrapped persistent nav in Suspense because `useSearchParams` + `usePathname` run in a client component and `cacheComponents` is enabled.
+
+**Validation:**
+- `npm run build` ✅
+- `npm run lint` ⚠️ shows pre-existing unrelated repo lint issues (no new nav-related build blockers)
+
+### 25. Markets/Shipyards hubs backed by discovered waypoints + SQLite snapshots
+
+**Goal:** Populate `/markets` and `/shipyards` with cards for all discovered waypoints (from cached waypoint discovery), show last-known snapshot age, and provide per-card send-ship controls, while leaving automation behavior unchanged.
+
+**New files:**
+- `lib/db/shipyard.ts` — shipyard snapshot persistence/read helpers:
+  - `saveShipyardSnapshot(shipyard)`
+  - `getLatestShipyardSnapshot(waypointSymbol, resetDate)`
+  - `getLatestShipyardSnapshotsForWaypoints(waypointSymbols, resetDate)`
+- `components/shared/RelativeTime.tsx` — client relative time formatter (`just now`, `Xm ago`, `Xh ago`, `Xd ago`) with 1-minute refresh
+- `components/shared/DiscoveredWaypointCard.tsx` — reusable hub card shell with:
+  - waypoint/system labels
+  - last-known timestamp (or `Never scanned`)
+  - stat badges
+  - `Open` link
+  - inline send-ship accordion controls via existing `WaypointSendShip` components
+
+**Modified files:**
+- `lib/db/schema.ts`
+  - added `shipyardSnapshots` table definition (`shipyard_snapshots`)
+- `lib/db/client.ts`
+  - added `CREATE TABLE IF NOT EXISTS shipyard_snapshots` + `idx_shipyard_snapshots_waypoint`
+- `lib/db/reset.ts`
+  - included `shipyard_snapshots` in reset purge path
+- `lib/db/waypoints.ts`
+  - added `getCachedWaypointsByTrait(traitSymbol, resetDate)` for discovered-waypoint hub reads
+- `lib/db/market.ts`
+  - added `MarketSnapshotRow` type
+  - kept existing `getLatestMarketSnapshot` return shape (`Market | null`) for compatibility
+  - added `getLatestMarketSnapshotsForWaypoints(waypointSymbols, resetDate)` for bulk latest-row lookup
+- `lib/api/queries/shipyard.ts`
+  - now best-effort persists every live shipyard response via `saveShipyardSnapshot`
+- `components/markets/MarketsOverview.tsx`
+  - replaced placeholder text with discovered market cards
+  - source of truth:
+    - discovered list from SQLite waypoint cache (`MARKETPLACE` trait)
+    - latest-known data from `market_snapshots`
+  - includes snapshot age + live-price/export/import counts + per-card send-ship
+  - marks route as dynamic with `connection()` before reset-date read
+- `components/shipyards/ShipyardsOverview.tsx`
+  - replaced placeholder text with discovered shipyard cards
+  - source of truth:
+    - discovered list from SQLite waypoint cache (`SHIPYARD` trait)
+    - latest-known data from `shipyard_snapshots`
+  - includes snapshot age + listing/type/mod-fee stats + per-card send-ship
+  - marks route as dynamic with `connection()` before reset-date read
+
+**Key design decisions:**
+- Show **all discovered** market/shipyard waypoints from cached discovery, even if never scanned.
+- Last-known data is purely snapshot-backed (`market_snapshots` / `shipyard_snapshots`) and reset-safe.
+- No automation changes: probe behavior remains market-scan only; shipyard snapshots are captured when shipyard endpoints are visited.
+- Reused existing send-ship interaction model (`WaypointSendShip`) inside hub cards to avoid introducing a second routing UX.
+- Preserved existing `getLatestMarketSnapshot()` return shape to avoid breaking automation/routing/test consumers; added bulk helper instead.
+
+**Validation:**
+- `npm test` ✅ (65/65)
+- `npm run build` ✅
+- `npm run lint` ⚠️ pre-existing unrelated lint errors remain elsewhere in repo
+
+### 26. Hub card accordions for known imports/exports and prices
+
+**Goal:** Extend market/shipyard hub cards with an accordion that shows detailed known snapshot data, while preserving the existing send-ship accordion and SQLite-backed data model.
+
+**Modified files:**
+- `components/shared/DiscoveredWaypointCard.tsx`
+  - Added `KnownData` typed payload support (`market` / `shipyard` variants)
+  - Added second accordion control: `Known data`
+  - Added market details panel:
+    - import/export/exchange counts
+    - known live pricing table (`tradeGoods`) with good/type/buy/sell/supply
+    - fallback guidance when no live pricing exists in snapshot
+  - Added shipyard details panel:
+    - known ship type badges (`shipTypes`)
+    - listing price table from rich snapshots (`ships[]`)
+    - modifications fee display when known
+    - fallback guidance for sparse snapshots (types known, prices unavailable)
+- `components/markets/MarketsOverview.tsx`
+  - Maps snapshot data into `KnownData` payload per card
+  - passes `knownData` into shared card component
+- `components/shipyards/ShipyardsOverview.tsx`
+  - Maps snapshot data into `KnownData` payload per card
+  - passes `knownData` into shared card component
+
+**Key decisions:**
+- Shipyard card behavior follows option **1**:
+  - always show known ship types from sparse/rich snapshots
+  - show listing prices only when rich snapshot data exists
+  - explicit note when price rows are unavailable
+- Kept send-ship UI unchanged and parallel to known-data accordion.
+
+**Validation:**
+- `npm run build` ✅
+
 ## Next Steps (prioritized)
 
 1. P4 — Fulfill contract button: show on ship detail + contracts tab when all delivery terms met
@@ -696,5 +866,3 @@ All functions use `try/catch` with `return { error: String(err) }` (DB ops, not 
   - Type casts use `as unknown as FleetTask` to bridge Drizzle's `string` column inference to the narrower union types in `lib/automation/types.ts`
 
 **Build:** `✓ tsc --noEmit` — zero type errors.
-
-

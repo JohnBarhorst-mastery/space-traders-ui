@@ -2,13 +2,12 @@
 
 import { useEffect, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import Link from "next/link";
 
 /**
  * Route-level error boundary for the system browser page.
  *
  * Last-resort fallback — PanelErrorBoundary inside page.tsx catches errors
- * from SystemContent first, preserving the ← Fleet back-nav.
+ * from SystemContent first, preserving the persistent top nav.
  * This fires only if something throws outside that inner boundary.
  *
  * Uses startTransition so isPending stays true while router.refresh()
@@ -51,12 +50,6 @@ export default function Error({
         >
           {isPending ? "Retrying…" : "Try Again"}
         </button>
-        <Link
-          href="/?tab=fleet"
-          className="font-mono text-xs text-zinc-400 hover:text-zinc-200 tracking-wider uppercase transition-colors"
-        >
-          ← Fleet
-        </Link>
       </div>
     </div>
   );

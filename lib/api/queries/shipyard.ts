@@ -2,6 +2,7 @@ import "server-only";
 
 import { cacheLife, cacheTag } from "next/cache";
 import { createApiClient } from "../client";
+import { saveShipyardSnapshot } from "@/lib/db/shipyard";
 import type { components } from "../types";
 
 type Shipyard = components["schemas"]["Shipyard"];
@@ -46,6 +47,12 @@ export async function getShipyard(
     throw new Error(
       `Failed to fetch shipyard at ${waypointSymbol}: ${JSON.stringify(error)}`
     );
+  }
+
+  try {
+    saveShipyardSnapshot(data.data);
+  } catch {
+    // Non-fatal — live data is still returned
   }
 
   return data.data;

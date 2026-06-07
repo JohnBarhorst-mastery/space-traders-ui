@@ -1,6 +1,8 @@
 import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import Link from "next/link";
+import { Suspense } from "react";
+import MainNav, { MainNavFallback } from "@/components/navigation/MainNav";
 import "./globals.css";
 
 const geistSans = Geist({
@@ -45,6 +47,11 @@ export default function RootLayout({
             v2.3.0
           </div>
         </header>
+        <div className="max-w-6xl w-full mx-auto px-6">
+          <Suspense fallback={<MainNavFallback />}>
+            <MainNav />
+          </Suspense>
+        </div>
         {children}
       </body>
     </html>

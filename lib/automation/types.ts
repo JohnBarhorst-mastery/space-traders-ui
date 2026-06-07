@@ -9,7 +9,13 @@
 // ─── Ship roles ───────────────────────────────────────────────────────────────
 
 /** The high-level role a ship is playing in the fleet at any given time. */
-export type ShipRole = "MINER" | "HAULER" | "SURVEYOR" | "IDLE" | "SCOUT";
+export type ShipRole =
+  | "COMMAND"
+  | "MINER"
+  | "HAULER"
+  | "SURVEYOR"
+  | "IDLE"
+  | "SCOUT";
 
 // ─── Fleet task system ────────────────────────────────────────────────────────
 
@@ -106,6 +112,14 @@ export interface HaulTaskMeta {
   miningWaypoint: string;
   /** Market waypoint where hauler sells collected cargo. */
   sellMarket: string;
+  /**
+   * When true, this is a finite haul cycle used for COMMAND fallback.
+   * The task completes after pickup + unload so the orchestrator can re-evaluate
+   * higher-priority command goals (purchase/contracts) on the next tick.
+   */
+  singleRun?: boolean;
+  /** Internal state for single-run command haul lifecycle. */
+  singleRunCollectedCargo?: boolean;
 }
 
 export interface SellTaskMeta {
@@ -243,6 +257,8 @@ export interface TickContext {
   token: string;
   /** Post-reset date used to reject stale SQLite cache entries. */
   resetDate: Date;
+  /** Optional callback for event-driven contract-cache invalidation. */
+  onContractStateChanged?: () => void;
 }
 
 // ─── State machine tick result ────────────────────────────────────────────────

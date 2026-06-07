@@ -229,6 +229,33 @@ Progress:
    - Added `safeRevalidateTag()` wrapper to avoid daemon crashes when Next static generation store is unavailable
    - Replaced direct `revalidateTag()` usage in automation/actions paths that can execute outside request/cache contexts
    - Behavior is now best-effort: cache tags update when available, otherwise we skip with a one-time warning
+ - ✅ Miner/hauler low-fuel behavior refinement
+   - Added dedicated-hauler classification that includes explicit HAULER role or threshold-based non-miner ships
+   - Full miners now classify cargo by self-sell / hauler-keep / jettison:
+     - Known but unreachable-by-miner goods are treated as unsellable unless a dedicated hauler path exists
+     - If no miner/hauler sell path exists, miner jettisons those goods before leaving post
+   - Added miner hold task for hauler pickup (`MINE` with `waitingForHauler=true`) so miners can stay on station
+   - MINE assignment now filters unreachable targets by max-fuel feasibility and refuels before mining when target is feasible only after refuel
+   - `tickMine()` now returns structured navigate failure reasons for better failure/backoff diagnostics
+ - ✅ Refuel-loop stopgap for permanently unreachable sell markets
+   - SELL assignment now distinguishes between:
+     - known market reachable after refuel (keeps REFUEL recovery), and
+     - known market unreachable even at max fuel capacity (forces JETTISON instead of refuel loop)
+ - ✅ Event-driven contract snapshot refresh (reduced per-tick fetches)
+   - Added orchestrator in-memory contract snapshot cache with 30-minute TTL safety backstop
+   - Contract reads now use cached snapshot (`getContractsSnapshot`) instead of GET /my/contracts on each assignment pass
+   - Cache is marked dirty on successful contract-affecting automation events (accept, deliver)
+   - Startup/first use still fetches contracts once, then reuses snapshot until events or TTL
+ - ✅ Fuel-starved travel mode strategy + maintenance loop hardening
+    - REFUEL task now attempts DRIFT mode when current flight mode fuel cost cannot reach target waypoint
+    - REFUEL task restores CRUISE mode after successful refuel
+    - REFUEL orbit/navigate/dock failures now return structured reasons for better streak aggregation
+    - Maintenance refuel assignment now prefers reachable fuel sources (or local cargo-fuel refuel fallback)
+    - Removed premature failure-streak clearing on maintenance task assignment so repeated failures accumulate correctly
+ - ✅ Reachability intelligence tests added
+   - Added `__tests__/lib/automation/market-intelligence.test.ts`
+   - Covers best reachable sell market ranking, known-market fuel requirements, and reachable fuel-source selection
+   - Validation: `npx tsc --noEmit` and `npm test` both passing (65 tests)
 - ✅ On-ship refining pass implemented
   - Added `hasOreRefinery()` capability predicate
   - Added refine-before-sell behavior in `tickSell()`
