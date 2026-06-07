@@ -24,17 +24,23 @@ This document reflects the current automation architecture implemented in:
   - Persistent `ShipRole` intent (`COMMAND`, `MINER`, `HAULER`, `SURVEYOR`, `SCOUT`, `IDLE`)
   - Determines default task families and fallback priorities.
 - Task layer (operational):
-  - `FleetTaskType` objective (`MINE`, `HAUL`, `SELL`, `REFUEL`, `SCAN_MARKET`, etc.)
+  - `FleetTaskType` objective (`MINE`, `HAUL`, `SELL`, `REFUEL`, `ACQUIRE_PRICING_DATA`, etc.)
   - Stored in `fleet_tasks` with metadata and lifecycle status.
 - Action layer (atomic):
   - One concrete mutation/posture step per tick (dock/orbit/navigate/sell/refuel/etc.)
   - Encoded in task policy decisions + state-machine execution.
 
 Current implementation status:
-- ✅ `SCAN_MARKET` policy extracted to `lib/automation/tasks/scan-market-policy.ts`
+- ✅ `ACQUIRE_PRICING_DATA` policy implemented in `lib/automation/tasks/scan-market-policy.ts`
 - ✅ `MINE` policy extracted to `lib/automation/tasks/mine-policy.ts`
+- ✅ `HAUL` policy extracted to `lib/automation/tasks/haul-policy.ts`
 - ✅ `SELL` policy extracted to `lib/automation/tasks/sell-policy.ts`
 - ✅ `REFUEL` policy extracted to `lib/automation/tasks/refuel-policy.ts`
+- ✅ `SIPHON` policy extracted to `lib/automation/tasks/siphon-policy.ts`
+- ✅ `SURVEY` policy extracted to `lib/automation/tasks/survey-policy.ts`
+- ✅ `DELIVER_CONTRACT` policy extracted to `lib/automation/tasks/deliver-contract-policy.ts`
+- ✅ `PURCHASE` policy extracted to `lib/automation/tasks/purchase-policy.ts`
+- ✅ `REPAIR` policy extracted to `lib/automation/tasks/repair-policy.ts`
 - ⏳ Remaining tasks still partially inline in `lib/automation/ship-state-machine.ts`
 
 Target organization for future work:
@@ -56,6 +62,7 @@ Target organization for future work:
 - `HAUL`
   - Pulls cargo from waiting miners at mining waypoint.
   - Sells hauled goods and returns to station.
+  - Decision policy extracted to `tasks/haul-policy.ts`.
 - `SELL`
   - Uses reachable-market routing (fuel-aware).
   - Distinguishes reachable-after-refuel vs unreachable-even-at-full-tank.
@@ -72,9 +79,10 @@ Target organization for future work:
   - Decision policy extracted to `tasks/refuel-policy.ts`.
 - `REPAIR`
   - Navigates and repairs at reachable shipyards.
-- `SCAN_MARKET`
-  - Probe/scout market freshness rotation with next-tick scheduling.
-  - Stays docked after scan; policy extracted to `tasks/scan-market-policy.ts`.
+- `ACQUIRE_PRICING_DATA`
+  - Scout/probe deterministic route loop for in-system pricing intel.
+  - Collects both market and shipyard snapshots at dual-trait waypoints.
+  - Supports route partitioning across multiple scouts in a system.
 - `PURCHASE`
   - Automated shipyard purchasing in bootstrap/growth flows.
 - `JETTISON`
@@ -125,6 +133,14 @@ Target organization for future work:
 
 ## Current Open Work
 
+- 2026-06-07 naming standardization applied across extracted task policies:
+  - posture action naming now uses `ENSURE_POSTURE` consistently
+  - explicit `desiredStatus` is now included in posture decisions
+  - removes mixed `DOCK` / `ENSURE_ORBIT` naming from policy layer
+- 2026-06-07 travel-action naming standardization applied:
+  - refuel policy now uses shared action vocabulary (`TRAVEL`, `ENSURE_POSTURE`, `SET_FLIGHT_MODE`)
+  - removed task-specific legacy names (`ORBIT_TO_TRAVEL`, `SET_DRIFT_FOR_RANGE`, `NAVIGATE`, `DOCK_AT_TARGET`)
+  - state-machine execution branches now align with the shared policy action terms
 - 2026-06-07 hotfix applied: SCAN_MARKET no longer forces post-scan orbit.
 - 2026-06-07 hotfix applied: SCAN_MARKET now advances rotation from the
   scanned waypoint index (prevents stale-target re-scan loops).
@@ -135,6 +151,18 @@ Target organization for future work:
   `lib/automation/tasks/refuel-policy.ts` with focused unit tests.
 - 2026-06-07 refactor applied: MINE decision logic extracted to
   `lib/automation/tasks/mine-policy.ts` with focused unit tests.
+- 2026-06-07 refactor applied: HAUL decision logic extracted to
+  `lib/automation/tasks/haul-policy.ts` with focused unit tests.
+- 2026-06-07 refactor applied: SIPHON decision logic extracted to
+  `lib/automation/tasks/siphon-policy.ts` with focused unit tests.
+- 2026-06-07 refactor applied: SURVEY decision logic extracted to
+  `lib/automation/tasks/survey-policy.ts` with focused unit tests.
+- 2026-06-07 refactor applied: DELIVER_CONTRACT decision logic extracted to
+  `lib/automation/tasks/deliver-contract-policy.ts` with focused unit tests.
+- 2026-06-07 refactor applied: PURCHASE decision logic extracted to
+  `lib/automation/tasks/purchase-policy.ts` with focused unit tests.
+- 2026-06-07 refactor applied: REPAIR decision logic extracted to
+  `lib/automation/tasks/repair-policy.ts` with focused unit tests.
 - Validate live behavior that repeated REFUEL failures now increase streaks as expected.
 - Add/expand targeted tests for:
   - DRIFT-to-refuel and CRUISE restore behavior.
@@ -147,3 +175,5 @@ Target organization for future work:
 - Add new task metadata to `lib/automation/types.ts` before assignment/execution logic.
 - Emit structured failure reasons from task ticks for consistent backoff grouping.
 - Update live/status API payloads and dashboard when adding new diagnostics fields.
+- Follow policy naming and extraction standards in
+  `.opencode/plans/automation-policy-standards.md`.

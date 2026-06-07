@@ -3,6 +3,7 @@ import type { MineTaskMeta } from "@/lib/automation/types";
 import { MINER_HANDOFF_THRESHOLD } from "@/lib/automation/fleet-config";
 
 type Ship = components["schemas"]["Ship"];
+type DesiredMineStatus = Extract<components["schemas"]["ShipNavStatus"], "IN_ORBIT">;
 
 const FUEL_FAIL_THRESHOLD = 0.15;
 
@@ -10,7 +11,11 @@ export type MineDecision =
   | { kind: "WAIT_IN_TRANSIT" }
   | { kind: "FAIL_LOW_FUEL"; fuelFraction: number }
   | { kind: "TRAVEL"; targetWaypoint: string }
-  | { kind: "ENSURE_ORBIT"; targetWaypoint: string }
+  | {
+      kind: "ENSURE_POSTURE";
+      targetWaypoint: string;
+      desiredStatus: DesiredMineStatus;
+    }
   | { kind: "WAIT_COOLDOWN" }
   | { kind: "WAIT_FOR_HAULER" }
   | { kind: "SET_WAITING_FOR_HAULER" }
@@ -44,7 +49,11 @@ export function decideMineStep(params: {
   }
 
   if (ship.nav.status !== "IN_ORBIT") {
-    return { kind: "ENSURE_ORBIT", targetWaypoint: meta.targetWaypoint };
+    return {
+      kind: "ENSURE_POSTURE",
+      targetWaypoint: meta.targetWaypoint,
+      desiredStatus: "IN_ORBIT",
+    };
   }
 
   if (cooldownRemaining > 0) {

@@ -9,6 +9,7 @@ import {
 } from "@/lib/automation/daemon-state";
 
 import { FleetOrchestrator } from "@/lib/automation/fleet-orchestrator";
+import { createAutomationLogger } from "@/lib/automation/logger";
 import type { TickContext } from "@/lib/automation/types";
 import type { components } from "@/lib/api/types";
 import { createApiClient } from "@/lib/api/client";
@@ -19,6 +20,8 @@ const globalForAutomationLoop = globalThis as unknown as {
   _automationLoopRunning: boolean | undefined;
   _contractsStateVersion: number | undefined;
 };
+
+const automationLogger = createAutomationLogger("automation");
 
 function bumpContractsStateVersion(): void {
   globalForAutomationLoop._contractsStateVersion =
@@ -35,7 +38,7 @@ export function ensureAutomationLoopRunning(): void {
   globalForAutomationLoop._automationLoopRunning = true;
   runAutomationLoop()
     .catch((err) => {
-      console.error("[automation] Loop crashed unexpectedly:", err);
+      automationLogger.error("Loop crashed unexpectedly", undefined, err);
     })
     .finally(() => {
       globalForAutomationLoop._automationLoopRunning = false;
@@ -78,13 +81,13 @@ function sleep(ms: number): Promise<void> {
  * retry. The loop never exits due to errors — only due to requestStop().
  */
 export async function runAutomationLoop(): Promise<void> {
-  console.log("[automation] Loop started.");
+  automationLogger.info("Loop started");
 
   while (true) {
     // ── 1. Stop check ──────────────────────────────────────────────────────
     if (isStopRequested()) {
       clearStopRequest();
-      console.log("[automation] Stop requested — loop exiting cleanly.");
+      automationLogger.info("Stop requested - loop exiting cleanly");
       return;
     }
 
@@ -140,7 +143,7 @@ export async function runAutomationLoop(): Promise<void> {
       recordTickComplete();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      console.error("[automation] Tick error:", message);
+      automationLogger.error("Tick error", { message });
       recordDaemonError(message);
       // Backoff before retrying to avoid hammering a broken endpoint.
       await sleep(ERROR_BACKOFF_MS);

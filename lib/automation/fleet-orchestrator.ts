@@ -13,7 +13,8 @@ import type {
   SurveyTaskMeta,
   RefuelTaskMeta,
   RepairTaskMeta,
-  ScanMarketTaskMeta,
+  AcquirePricingDataTaskMeta,
+  PricingDataRouteTarget,
   PurchaseTaskMeta,
 } from "@/lib/automation/types";
 import {
@@ -40,6 +41,7 @@ import {
   rankMinableGoods,
   shouldAcceptContract,
 } from "@/lib/automation/trade-valuation";
+import { createAutomationLogger } from "@/lib/automation/logger";
 import {
   createFleetTask,
   getFleetTask,
@@ -92,6 +94,97 @@ type MinerCargoDisposition = {
   jettisonSymbols: string[];
 };
 
+function buildPricingDataTargets(waypoints: Waypoint[]): PricingDataRouteTarget[] {
+  const targets = waypoints
+    .map((wp) => {
+      const hasMarket = wp.traits.some((t) => t.symbol === "MARKETPLACE");
+      const hasShipyard = wp.traits.some((t) => t.symbol === "SHIPYARD");
+      if (!hasMarket && !hasShipyard) return null;
+
+      return {
+        waypointSymbol: wp.symbol,
+        hasMarket,
+        hasShipyard,
+      };
+    })
+    .filter((target): target is PricingDataRouteTarget => target !== null);
+
+  if (targets.length <= 2) {
+    return targets.sort((a, b) => a.waypointSymbol.localeCompare(b.waypointSymbol));
+  }
+
+  const waypointBySymbol = new Map(waypoints.map((wp) => [wp.symbol, wp]));
+  const unvisited = new Map(targets.map((target) => [target.waypointSymbol, target]));
+  const start = [...targets]
+    .sort((a, b) => a.waypointSymbol.localeCompare(b.waypointSymbol))[0];
+  const route: PricingDataRouteTarget[] = [];
+  let current: PricingDataRouteTarget | null = start;
+
+  while (current) {
+    route.push(current);
+    unvisited.delete(current.waypointSymbol);
+    if (unvisited.size === 0) break;
+
+    const currentWp = waypointBySymbol.get(current.waypointSymbol);
+    if (!currentWp) break;
+
+    let next: PricingDataRouteTarget | null = null;
+    let bestDist = Infinity;
+
+    for (const candidate of unvisited.values()) {
+      const candidateWp = waypointBySymbol.get(candidate.waypointSymbol);
+      if (!candidateWp) continue;
+      const dist = calcDistance(currentWp.x, currentWp.y, candidateWp.x, candidateWp.y);
+
+      if (dist < bestDist) {
+        bestDist = dist;
+        next = candidate;
+        continue;
+      }
+
+      if (dist === bestDist && next) {
+        if (candidate.waypointSymbol.localeCompare(next.waypointSymbol) < 0) {
+          next = candidate;
+        }
+      }
+    }
+
+    current = next;
+  }
+
+  for (const leftover of unvisited.values()) {
+    route.push(leftover);
+  }
+
+  return route;
+}
+
+function partitionPricingRoute(
+  route: PricingDataRouteTarget[],
+  partitions: number
+): PricingDataRouteTarget[][] {
+  if (partitions <= 0 || route.length === 0) return [];
+
+  const actualPartitions = Math.min(partitions, route.length);
+  const baseSize = Math.floor(route.length / actualPartitions);
+  const remainder = route.length % actualPartitions;
+  const slices: PricingDataRouteTarget[][] = [];
+  let cursor = 0;
+
+  for (let i = 0; i < actualPartitions; i++) {
+    const size = baseSize + (i < remainder ? 1 : 0);
+    slices.push(route.slice(cursor, cursor + size));
+    cursor += size;
+  }
+
+  return slices;
+}
+
+export const __test_only = {
+  buildPricingDataTargets,
+  partitionPricingRoute,
+};
+
 function parseTaskFailureCodeHint(taskMessage: string): string | null {
   const match = taskMessage.match(/^([A-Z_]+)\s.*code=(\d+)/);
   if (!match) return null;
@@ -131,6 +224,8 @@ let contractSnapshotCache: {
   fetchedAt: 0,
   dirty: true,
 };
+
+const orchestratorLogger = createAutomationLogger("orchestrator");
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -408,9 +503,12 @@ export class FleetOrchestrator {
       role: this.getRoleForAssignment(ship.symbol, "MINER"),
       currentTaskId: task.id,
     });
-    console.log(
-      `[orchestrator] ${ship.symbol} holding cargo for hauler pickup at ${waypoint} (task ${task.id})`
-    );
+    orchestratorLogger.info("Holding cargo for hauler pickup", {
+      shipSymbol: ship.symbol,
+      waypointSymbol: waypoint,
+      taskId: task.id,
+      taskType: "MINE",
+    });
   }
 
   /**
@@ -436,10 +534,11 @@ export class FleetOrchestrator {
 
       try {
         await getSystemWaypoints(this.ctx.token, systemSymbol);
-        console.log(`[orchestrator] prewarmed waypoints for ${systemSymbol}`);
+        orchestratorLogger.info("Prewarmed waypoints", { systemSymbol });
       } catch (err) {
-        console.warn(
-          `[orchestrator] failed to prewarm waypoints for ${systemSymbol}:`,
+        orchestratorLogger.warn(
+          "Failed to prewarm waypoints",
+          { systemSymbol },
           err
         );
       }
@@ -600,9 +699,13 @@ export class FleetOrchestrator {
             assignedHauler = hauler.symbol;
             haulingByWaypoint.set(miningWaypoint, assignedHauler);
 
-            console.log(
-              `[orchestrator] ${hauler.symbol} → HAUL task ${haulTask.id} at ${miningWaypoint} → ${sellMarket}`
-            );
+            orchestratorLogger.info("Assigned HAUL task", {
+              shipSymbol: hauler.symbol,
+              taskId: haulTask.id,
+              taskType: "HAUL",
+              waypointSymbol: miningWaypoint,
+              targetMarket: sellMarket,
+            });
           }
         }
       }
@@ -621,9 +724,11 @@ export class FleetOrchestrator {
 
         const minerShip = shipBySymbol.get(miner.ship.symbol);
         if (minerShip) {
-          console.log(
-            `[orchestrator] ${minerShip.symbol} linked to hauler ${assignedHauler} at ${miningWaypoint}`
-          );
+          orchestratorLogger.info("Linked miner to hauler", {
+            shipSymbol: minerShip.symbol,
+            haulerSymbol: assignedHauler,
+            waypointSymbol: miningWaypoint,
+          });
         }
       }
     }
@@ -637,8 +742,8 @@ export class FleetOrchestrator {
     // Bootstrap aggressively evaluates contracts each tick.
     await this.evaluateContracts(ships);
 
-    // Keep one scout/probe refreshing market intel.
-    await this.assignScanMarketToScouts(ships, automatedSymbols);
+    // Keep scouts/probes continuously collecting pricing intel.
+    await this.assignPricingDataToScouts(ships, automatedSymbols);
 
     // Normal maintenance + task progression.
     await this.checkMaintenance(ships);
@@ -651,10 +756,12 @@ export class FleetOrchestrator {
     await this.coordinateHaulers(ships);
   }
 
-  private async assignScanMarketToScouts(
+  private async assignPricingDataToScouts(
     ships: Ship[],
     automatedSymbols: Set<string>
   ): Promise<void> {
+    const eligibleBySystem = new Map<string, Ship[]>();
+
     for (const ship of ships) {
       if (!automatedSymbols.has(ship.symbol)) continue;
 
@@ -664,25 +771,42 @@ export class FleetOrchestrator {
       if (!isScout) continue;
       if (roleRow?.currentTaskId != null) continue;
 
-      const waypoints =
-        getCachedSystemWaypoints(ship.nav.systemSymbol, this.ctx.resetDate) ?? [];
-      const rotation = waypoints
-        .filter((wp) => wp.traits.some((t) => t.symbol === "MARKETPLACE"))
-        .map((wp) => wp.symbol);
+      const list = eligibleBySystem.get(ship.nav.systemSymbol) ?? [];
+      list.push(ship);
+      eligibleBySystem.set(ship.nav.systemSymbol, list);
+    }
 
-      if (rotation.length === 0) continue;
+    for (const [systemSymbol, scouts] of eligibleBySystem.entries()) {
+      const waypoints = getCachedSystemWaypoints(systemSymbol, this.ctx.resetDate) ?? [];
+      const fullRoute = buildPricingDataTargets(waypoints);
+      if (fullRoute.length === 0) continue;
 
-      const meta: ScanMarketTaskMeta = {
-        waypointRotation: rotation,
-        rotationIndex: 0,
-      };
-      const task = createFleetTask({ type: "SCAN_MARKET", metadata: meta });
-      assignFleetTask(task.id, ship.symbol);
-      upsertShipRole(ship.symbol, { role: "SCOUT", currentTaskId: task.id });
+      const sortedScouts = [...scouts].sort((a, b) => a.symbol.localeCompare(b.symbol));
+      const partitions = partitionPricingRoute(fullRoute, sortedScouts.length);
 
-      console.log(
-        `[orchestrator] ${ship.symbol} → SCAN_MARKET task ${task.id} (${rotation.length} waypoints)`
-      );
+      for (let i = 0; i < partitions.length; i++) {
+        const scout = sortedScouts[i];
+        const route = partitions[i];
+        if (!scout || route.length === 0) continue;
+
+        const meta: AcquirePricingDataTaskMeta = {
+          route,
+          routeIndex: 0,
+        };
+        const task = createFleetTask({
+          type: "ACQUIRE_PRICING_DATA",
+          metadata: meta,
+        });
+        assignFleetTask(task.id, scout.symbol);
+        upsertShipRole(scout.symbol, { role: "SCOUT", currentTaskId: task.id });
+
+        orchestratorLogger.info("Assigned ACQUIRE_PRICING_DATA task", {
+          shipSymbol: scout.symbol,
+          taskId: task.id,
+          taskType: "ACQUIRE_PRICING_DATA",
+          routeWaypoints: route.length,
+        });
+      }
     }
   }
 
@@ -760,9 +884,13 @@ export class FleetOrchestrator {
       currentTaskId: task.id,
     });
 
-    console.log(
-      `[orchestrator] ${commandFrigate.symbol} → PURCHASE task ${task.id} (${nextShipType}) at ${shipyard.symbol}`
-    );
+    orchestratorLogger.info("Assigned PURCHASE task", {
+      shipSymbol: commandFrigate.symbol,
+      taskId: task.id,
+      taskType: "PURCHASE",
+      shipType: nextShipType,
+      targetWaypoint: shipyard.symbol,
+    });
   }
 
   // ─── tickShips ─────────────────────────────────────────────────────────────
@@ -812,9 +940,11 @@ export class FleetOrchestrator {
           completeFleetTask(task.id);
           clearShipFailureTracking(ship.symbol);
           upsertShipRole(ship.symbol, { currentTaskId: null });
-          console.log(
-            `[orchestrator] ${ship.symbol} completed task ${task.id} (${task.type})`
-          );
+          orchestratorLogger.info("Completed task", {
+            shipSymbol: ship.symbol,
+            taskId: task.id,
+            taskType: task.type,
+          });
         } else if (result === "failed" || (typeof result === "object" && result.status === "failed")) {
           const reason = typeof result === "object" ? result.reason : undefined;
           const explicitHint =
@@ -845,15 +975,21 @@ export class FleetOrchestrator {
 
           failFleetTask(task.id);
           upsertShipRole(ship.symbol, { currentTaskId: null });
-          console.warn(
-            `[orchestrator] ${ship.symbol} failed task ${task.id} (${task.type}) — ${
-              reason ?? "no reason provided"
-            } [streak=${tracked.failureCount}]`
-          );
+          orchestratorLogger.warn("Failed task", {
+            shipSymbol: ship.symbol,
+            taskId: task.id,
+            taskType: task.type,
+            reason: reason ?? "no reason provided",
+            failureStreak: tracked.failureCount,
+          });
         }
         // 'continue' — no state change needed; tick again next loop.
       } catch (err) {
-        console.error(`[orchestrator] ${ship.symbol} tick threw:`, err);
+        orchestratorLogger.error(
+          "Ship tick threw",
+          { shipSymbol: ship.symbol, taskType: task.type },
+          err
+        );
         const message = err instanceof Error ? err.message : String(err);
         recordShipTaskFailure({
           shipSymbol: ship.symbol,
@@ -887,6 +1023,8 @@ export class FleetOrchestrator {
       const roleRow = getShipRoleRow(ship.symbol);
       // Use loose inequality so both null and undefined are treated as "no task".
       if (roleRow?.currentTaskId != null) continue;
+
+      if (ship.nav.status === "IN_TRANSIT") continue;
 
       const prevIdleTicks = roleRow?.idleTicks ?? 0;
       const isCommandShip = roleRow?.role === "COMMAND";
@@ -922,8 +1060,12 @@ export class FleetOrchestrator {
             cargoSymbols,
             new Map<string, OutstandingContractTerm[]>()
           );
-          console.warn(
-            `[orchestrator] ${ship.symbol} has contract cargo [${protectedCargoSymbols.join(", ")}] with no deliverable target — assigned JETTISON fallback`
+          orchestratorLogger.warn(
+            "Contract cargo has no deliverable target; assigned JETTISON fallback",
+            {
+              shipSymbol: ship.symbol,
+              tradeSymbols: protectedCargoSymbols,
+            }
           );
         }
 
@@ -1136,17 +1278,18 @@ export class FleetOrchestrator {
   ): Promise<boolean> {
     const waypoints =
       getCachedSystemWaypoints(ship.nav.systemSymbol, this.ctx.resetDate) ?? [];
-    const rotation = waypoints
-      .filter((wp) => wp.traits.some((t) => t.symbol === "MARKETPLACE"))
-      .map((wp) => wp.symbol);
+    const route = buildPricingDataTargets(waypoints);
 
-    if (rotation.length === 0) return false;
+    if (route.length === 0) return false;
 
-    const meta: ScanMarketTaskMeta = {
-      waypointRotation: rotation,
-      rotationIndex: 0,
+    const meta: AcquirePricingDataTaskMeta = {
+      route,
+      routeIndex: 0,
     };
-    const task = createFleetTask({ type: "SCAN_MARKET", metadata: meta });
+    const task = createFleetTask({
+      type: "ACQUIRE_PRICING_DATA",
+      metadata: meta,
+    });
     assignFleetTask(task.id, ship.symbol);
     upsertShipRole(ship.symbol, {
       role:
@@ -1160,9 +1303,12 @@ export class FleetOrchestrator {
       currentTaskId: task.id,
     });
 
-    console.log(
-      `[orchestrator] ${ship.symbol} → SCAN_MARKET fallback task ${task.id} (${rotation.length} waypoints)`
-    );
+    orchestratorLogger.info("Assigned ACQUIRE_PRICING_DATA fallback task", {
+      shipSymbol: ship.symbol,
+      taskId: task.id,
+      taskType: "ACQUIRE_PRICING_DATA",
+      routeWaypoints: route.length,
+    });
     return true;
   }
 
@@ -1174,9 +1320,11 @@ export class FleetOrchestrator {
     try {
       contracts = await this.getContractsSnapshot();
     } catch (error) {
-      console.warn("[orchestrator] failed to fetch contracts for assignment guard");
+      orchestratorLogger.warn("Failed to fetch contracts for assignment guard");
       if (error instanceof Error) {
-        console.warn(`[orchestrator] contract snapshot error: ${error.message}`);
+        orchestratorLogger.warn("Contract snapshot error", {
+          message: error.message,
+        });
       }
       return termsBySymbol;
     }
@@ -1237,9 +1385,14 @@ export class FleetOrchestrator {
         currentTaskId: task.id,
       });
 
-      console.log(
-        `[orchestrator] ${ship.symbol} → DELIVER_CONTRACT task ${task.id} (${term.tradeSymbol}) to ${term.destinationWaypoint}`
-      );
+      orchestratorLogger.info("Assigned DELIVER_CONTRACT task", {
+        shipSymbol: ship.symbol,
+        taskId: task.id,
+        taskType: "DELIVER_CONTRACT",
+        contractId: term.contractId,
+        tradeSymbol: term.tradeSymbol,
+        targetWaypoint: term.destinationWaypoint,
+      });
       return true;
     }
 
@@ -1287,16 +1440,22 @@ export class FleetOrchestrator {
       // No market snapshots yet — fall back to any extractable asteroid.
       const wp = findBestMiningWaypoint(waypoints, "", shipX, shipY);
       if (!wp) {
-        console.log(
-          `[orchestrator] ${ship.symbol} — no minable waypoints in ${systemSymbol}, ship is IDLE`
-        );
+        orchestratorLogger.info("No minable waypoints found - ship set to IDLE", {
+          shipSymbol: ship.symbol,
+          systemSymbol,
+        });
         upsertShipRole(ship.symbol, { role: "IDLE" });
         return false;
       }
 
       if (!this.canShipReachWaypointWithFuelCapacity(ship, wp, ship.fuel.capacity)) {
-        console.log(
-          `[orchestrator] ${ship.symbol} — nearest minable waypoint ${wp.symbol} is unreachable at max fuel (${ship.fuel.capacity})`
+        orchestratorLogger.info(
+          "Nearest minable waypoint unreachable at max fuel",
+          {
+            shipSymbol: ship.symbol,
+            waypointSymbol: wp.symbol,
+            fuelCapacity: ship.fuel.capacity,
+          }
         );
         upsertShipRole(ship.symbol, { role: "IDLE" });
         return false;
@@ -1333,9 +1492,13 @@ export class FleetOrchestrator {
           role: this.getRoleForAssignment(ship.symbol, "MINER"),
           currentTaskId: refuelTask.id,
         });
-        console.log(
-          `[orchestrator] ${ship.symbol} mine target ${targetWaypoint} needs refuel first; assigned REFUEL ${refuelTask.id} at ${refuelTarget}`
-        );
+        orchestratorLogger.info("Assigned REFUEL before MINE", {
+          shipSymbol: ship.symbol,
+          taskId: refuelTask.id,
+          taskType: "REFUEL",
+          targetWaypoint,
+          waypointSymbol: refuelTarget,
+        });
         return true;
       }
 
@@ -1350,10 +1513,13 @@ export class FleetOrchestrator {
       currentTaskId: task.id,
     });
 
-    console.log(
-      `[orchestrator] ${ship.symbol} → MINE task ${task.id} at ${targetWaypoint}` +
-        (depositSymbol ? ` for ${depositSymbol}` : " (any deposit)")
-    );
+    orchestratorLogger.info("Assigned MINE task", {
+      shipSymbol: ship.symbol,
+      taskId: task.id,
+      taskType: "MINE",
+      targetWaypoint,
+      depositSymbol: depositSymbol ?? "ANY",
+    });
     return true;
   }
 
@@ -1373,9 +1539,12 @@ export class FleetOrchestrator {
       currentTaskId: task.id,
     });
 
-    console.log(
-      `[orchestrator] ${ship.symbol} → SURVEY task ${task.id} at ${targetWaypoint}`
-    );
+    orchestratorLogger.info("Assigned SURVEY task", {
+      shipSymbol: ship.symbol,
+      taskId: task.id,
+      taskType: "SURVEY",
+      targetWaypoint,
+    });
   }
 
   /**
@@ -1423,10 +1592,13 @@ export class FleetOrchestrator {
               "Known sell markets are unreachable even at max fuel; assigned JETTISON",
           });
 
-          console.warn(
-            `[orchestrator] ${ship.symbol} sell markets for [${tradeSymbols.join(
-              ", "
-            )}] are unreachable at max fuel (${ship.fuel.capacity}); assigned JETTISON`
+          orchestratorLogger.warn(
+            "Sell markets unreachable at max fuel; assigned JETTISON",
+            {
+              shipSymbol: ship.symbol,
+              tradeSymbols,
+              fuelCapacity: ship.fuel.capacity,
+            }
           );
           return true;
         }
@@ -1464,10 +1636,15 @@ export class FleetOrchestrator {
               "No reachable sell market with current fuel; assigned REFUEL recovery",
           });
 
-          console.warn(
-            `[orchestrator] ${ship.symbol} has no reachable sell market for [${tradeSymbols.join(
-              ", "
-            )}] — assigned REFUEL ${task.id} at ${refuelTarget}`
+          orchestratorLogger.warn(
+            "No reachable sell market with current fuel; assigned REFUEL recovery",
+            {
+              shipSymbol: ship.symbol,
+              tradeSymbols,
+              taskId: task.id,
+              taskType: "REFUEL",
+              targetWaypoint: refuelTarget,
+            }
           );
           return true;
         }
@@ -1478,21 +1655,25 @@ export class FleetOrchestrator {
           message: "No reachable sell market and no reachable fuel source",
         });
 
-        console.warn(
-          `[orchestrator] ${ship.symbol} has no reachable sell market for [${tradeSymbols.join(
-            ", "
-          )}] — backoff ${Math.max(
+        orchestratorLogger.warn("No reachable sell market; entering backoff", {
+          shipSymbol: ship.symbol,
+          tradeSymbols,
+          backoffSeconds: Math.max(
             0,
             Math.ceil((tracked.backoffUntil - Date.now()) / 1000)
-          )}s`
-        );
+          ),
+        });
         return false;
       }
 
       await this.createAndAssignJettisonTask(ship, tradeSymbols, contractTermsBySymbol);
 
-      console.log(
-        `[orchestrator] ${ship.symbol} — no sell market found for [${tradeSymbols.join(", ")}], assigned JETTISON`
+      orchestratorLogger.info(
+        "No sell market found; assigned JETTISON",
+        {
+          shipSymbol: ship.symbol,
+          tradeSymbols,
+        }
       );
       return true;
     }
@@ -1505,9 +1686,13 @@ export class FleetOrchestrator {
       currentTaskId: task.id,
     });
 
-    console.log(
-      `[orchestrator] ${ship.symbol} → SELL task ${task.id} at ${bestMarket} (${tradeSymbols.join(", ")})`
-    );
+    orchestratorLogger.info("Assigned SELL task", {
+      shipSymbol: ship.symbol,
+      taskId: task.id,
+      taskType: "SELL",
+      targetMarket: bestMarket,
+      tradeSymbols,
+    });
     return true;
   }
 
@@ -1542,9 +1727,13 @@ export class FleetOrchestrator {
       currentTaskId: task.id,
     });
 
-    console.log(
-      `[orchestrator] ${ship.symbol} → JETTISON task ${task.id} (${jettisonSymbols.join(", ")})`
-    );
+    orchestratorLogger.info("Assigned JETTISON task", {
+      shipSymbol: ship.symbol,
+      taskId: task.id,
+      taskType: "JETTISON",
+      tradeSymbols: jettisonSymbols,
+      keepSymbols,
+    });
   }
 
   // ─── checkMaintenance ──────────────────────────────────────────────────────
@@ -1562,6 +1751,8 @@ export class FleetOrchestrator {
 
     for (const ship of ships) {
       if (!automatedSymbols.has(ship.symbol)) continue;
+
+      if (ship.nav.status === "IN_TRANSIT") continue;
 
       const systemWaypoints = getCachedSystemWaypoints(
         ship.nav.systemSymbol,
@@ -1608,9 +1799,13 @@ export class FleetOrchestrator {
         assignFleetTask(task.id, ship.symbol);
         upsertShipRole(ship.symbol, { currentTaskId: task.id });
 
-        console.log(
-          `[orchestrator] ${ship.symbol} — fuel ${Math.round(fuelFraction * 100)}% < 20% → REFUEL task ${task.id} at ${refuelTarget}`
-        );
+        orchestratorLogger.info("Maintenance assigned REFUEL task", {
+          shipSymbol: ship.symbol,
+          taskId: task.id,
+          taskType: "REFUEL",
+          fuelPercent: Math.round(fuelFraction * 100),
+          targetWaypoint: refuelTarget,
+        });
         // Fuel handled — skip condition check this tick to avoid dual preemption.
         continue;
       }
@@ -1645,9 +1840,13 @@ export class FleetOrchestrator {
         assignFleetTask(task.id, ship.symbol);
         upsertShipRole(ship.symbol, { currentTaskId: task.id });
 
-        console.log(
-          `[orchestrator] ${ship.symbol} — condition ${Math.round(minCondition * 100)}% < 50% → REPAIR task ${task.id} at ${shipyard.symbol}`
-        );
+        orchestratorLogger.info("Maintenance assigned REPAIR task", {
+          shipSymbol: ship.symbol,
+          taskId: task.id,
+          taskType: "REPAIR",
+          conditionPercent: Math.round(minCondition * 100),
+          targetWaypoint: shipyard.symbol,
+        });
       }
     }
   }
@@ -1670,10 +1869,9 @@ export class FleetOrchestrator {
     try {
       contracts = await this.getContractsSnapshot();
     } catch (error) {
-      console.error(
-        "[orchestrator] Failed to fetch contracts:",
-        error instanceof Error ? error.message : String(error)
-      );
+      orchestratorLogger.error("Failed to fetch contracts", {
+        message: error instanceof Error ? error.message : String(error),
+      });
       return;
     }
 
@@ -1699,13 +1897,15 @@ export class FleetOrchestrator {
       );
 
       if (acceptError) {
-        console.error(
-          `[orchestrator] Failed to accept contract ${contract.id}:`,
-          formatApiError(acceptError)
-        );
+        orchestratorLogger.error("Failed to accept contract", {
+          contractId: contract.id,
+          message: formatApiError(acceptError),
+        });
       } else {
         this.markContractCacheDirty();
-        console.log(`[orchestrator] Accepted contract ${contract.id}`);
+        orchestratorLogger.info("Accepted contract", {
+          contractId: contract.id,
+        });
       }
     }
   }

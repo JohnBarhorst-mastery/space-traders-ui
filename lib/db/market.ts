@@ -68,7 +68,7 @@ export function getLatestMarketSnapshot(
  *   - no snapshot exists for the waypoint, OR
  *   - the most recent snapshot predates `resetDate` (stale from a prior reset)
  *
- * A return value >= MARKET_FRESHNESS_MS means the waypoint needs rescanning.
+ * Higher values indicate older intel; callers decide refresh policy.
  */
 export function getMarketSnapshotAge(
   waypointSymbol: string,

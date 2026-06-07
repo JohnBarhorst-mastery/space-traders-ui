@@ -33,7 +33,7 @@ describe("decideRefuelStep", () => {
     expect(decision).toEqual({ kind: "WAIT_IN_TRANSIT" });
   });
 
-  it("orbits before travel when docked away from target", () => {
+  it("ensures orbit posture before travel when docked away from target", () => {
     const decision = decideRefuelStep({
       ship: makeShip({
         nav: {
@@ -47,12 +47,13 @@ describe("decideRefuelStep", () => {
     });
 
     expect(decision).toEqual({
-      kind: "ORBIT_TO_TRAVEL",
-      targetWaypoint: "X1-TEST-A2",
+      kind: "ENSURE_POSTURE",
+      targetWaypoint: "X1-TEST-A1",
+      desiredStatus: "IN_ORBIT",
     });
   });
 
-  it("switches to drift when current mode cannot reach target", () => {
+  it("sets drift flight mode when current mode cannot reach target", () => {
     const decision = decideRefuelStep({
       ship: makeShip({
         nav: {
@@ -69,12 +70,13 @@ describe("decideRefuelStep", () => {
     });
 
     expect(decision).toEqual({
-      kind: "SET_DRIFT_FOR_RANGE",
+      kind: "SET_FLIGHT_MODE",
+      flightMode: "DRIFT",
       targetWaypoint: "X1-TEST-A2",
     });
   });
 
-  it("navigates when travel is possible", () => {
+  it("travels when travel is possible", () => {
     const decision = decideRefuelStep({
       ship: makeShip(),
       targetWaypoint: "X1-TEST-A2",
@@ -82,12 +84,12 @@ describe("decideRefuelStep", () => {
     });
 
     expect(decision).toEqual({
-      kind: "NAVIGATE",
+      kind: "TRAVEL",
       targetWaypoint: "X1-TEST-A2",
     });
   });
 
-  it("docks at target when orbiting", () => {
+  it("ensures docked posture at target when orbiting", () => {
     const decision = decideRefuelStep({
       ship: makeShip({
         nav: {
@@ -101,8 +103,9 @@ describe("decideRefuelStep", () => {
     });
 
     expect(decision).toEqual({
-      kind: "DOCK_AT_TARGET",
+      kind: "ENSURE_POSTURE",
       targetWaypoint: "X1-TEST-A2",
+      desiredStatus: "DOCKED",
     });
   });
 

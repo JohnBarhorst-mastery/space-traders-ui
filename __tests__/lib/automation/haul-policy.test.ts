@@ -27,6 +27,20 @@ function makeMeta(overrides?: Partial<HaulTaskMeta>): HaulTaskMeta {
 }
 
 describe("decideHaulStep", () => {
+  it("waits while in transit", () => {
+    const decision = decideHaulStep({
+      ship: makeShip({ nav: { status: "IN_TRANSIT", waypointSymbol: "X1-TEST-MINE" } }),
+      meta: makeMeta(),
+      waitingMinersCount: 2,
+      nonFuelCargoUnits: 0,
+      singleRunCollectedCargo: false,
+      hasSellableCargo: false,
+      refineProduce: null,
+    });
+
+    expect(decision).toEqual({ kind: "WAIT_IN_TRANSIT" });
+  });
+
   it("travels to mining waypoint when pickup phase and away", () => {
     const decision = decideHaulStep({
       ship: makeShip({ nav: { status: "IN_ORBIT", waypointSymbol: "X1-TEST-A2" } }),
@@ -148,7 +162,7 @@ describe("decideHaulStep", () => {
   it("completes single-run haul when no cargo remains after collection", () => {
     const decision = decideHaulStep({
       ship: makeShip({
-        nav: { status: "DOCKED", waypointSymbol: "X1-TEST-MARKET" },
+        nav: { status: "IN_ORBIT", waypointSymbol: "X1-TEST-MINE" },
         cargo: { units: 0, capacity: 100, inventory: [] },
       }),
       meta: makeMeta({ singleRun: true }),
@@ -165,7 +179,7 @@ describe("decideHaulStep", () => {
   it("waits when nothing to sell in non-single-run mode", () => {
     const decision = decideHaulStep({
       ship: makeShip({
-        nav: { status: "DOCKED", waypointSymbol: "X1-TEST-MARKET" },
+        nav: { status: "IN_ORBIT", waypointSymbol: "X1-TEST-MINE" },
         cargo: { units: 0, capacity: 100, inventory: [] },
       }),
       meta: makeMeta(),

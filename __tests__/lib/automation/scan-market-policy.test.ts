@@ -1,111 +1,99 @@
 import { describe, expect, it } from "vitest";
 
-import { MARKET_FRESHNESS_MS } from "@/lib/automation/fleet-config";
-import { decideScanMarketStep } from "@/lib/automation/tasks/scan-market-policy";
+import { SCOUT_ROUTE_EMPTY_SLEEP_MS } from "@/lib/automation/fleet-config";
+import { decideAcquirePricingDataStep } from "@/lib/automation/tasks/scan-market-policy";
 
-function ageLookup(ages: Record<string, number>) {
-  return (waypointSymbol: string) => ages[waypointSymbol] ?? Infinity;
-}
+describe("decideAcquirePricingDataStep", () => {
+  it("waits while in transit", () => {
+    const decision = decideAcquirePricingDataStep({
+      route: [{ waypointSymbol: "A", hasMarket: true, hasShipyard: false }],
+      routeIndex: 0,
+      shipWaypointSymbol: "A",
+      shipNavStatus: "IN_TRANSIT",
+    });
 
-describe("decideScanMarketStep", () => {
-  it("sleeps when rotation is empty", () => {
-    const decision = decideScanMarketStep({
-      waypointRotation: [],
-      rotationIndex: 0,
+    expect(decision).toEqual({ kind: "WAIT_IN_TRANSIT" });
+  });
+
+  it("sleeps when route is empty", () => {
+    const decision = decideAcquirePricingDataStep({
+      route: [],
+      routeIndex: 0,
       shipWaypointSymbol: "X1-TEST-A1",
       shipNavStatus: "IN_ORBIT",
-      getSnapshotAge: () => Infinity,
     });
 
-    expect(decision).toEqual({ kind: "SLEEP", sleepMs: 0 });
+    expect(decision).toEqual({ kind: "SLEEP", sleepMs: SCOUT_ROUTE_EMPTY_SLEEP_MS });
   });
 
-  it("sleeps until earliest stale time when all markets are fresh", () => {
-    const decision = decideScanMarketStep({
-      waypointRotation: ["A", "B", "C"],
-      rotationIndex: 0,
-      shipWaypointSymbol: "A",
-      shipNavStatus: "DOCKED",
-      getSnapshotAge: ageLookup({
-        A: MARKET_FRESHNESS_MS - 5000,
-        B: MARKET_FRESHNESS_MS - 2000,
-        C: MARKET_FRESHNESS_MS - 9000,
-      }),
-    });
-
-    expect(decision).toEqual({ kind: "SLEEP", sleepMs: 2000 });
-  });
-
-  it("travels to first stale waypoint in rotated order", () => {
-    const decision = decideScanMarketStep({
-      waypointRotation: ["A", "B", "C", "D"],
-      rotationIndex: 1,
+  it("travels to route index waypoint", () => {
+    const decision = decideAcquirePricingDataStep({
+      route: [
+        { waypointSymbol: "A", hasMarket: true, hasShipyard: false },
+        { waypointSymbol: "B", hasMarket: false, hasShipyard: true },
+        { waypointSymbol: "C", hasMarket: true, hasShipyard: true },
+      ],
+      routeIndex: 1,
       shipWaypointSymbol: "A",
       shipNavStatus: "IN_ORBIT",
-      getSnapshotAge: ageLookup({
-        A: MARKET_FRESHNESS_MS - 1000,
-        B: MARKET_FRESHNESS_MS - 1000,
-        C: MARKET_FRESHNESS_MS,
-        D: MARKET_FRESHNESS_MS - 1000,
-      }),
     });
 
-    expect(decision).toEqual({ kind: "TRAVEL", targetWaypoint: "C" });
+    expect(decision).toEqual({ kind: "TRAVEL", targetWaypoint: "B" });
   });
 
-  it("docks when already at stale waypoint but not docked", () => {
-    const decision = decideScanMarketStep({
-      waypointRotation: ["A", "B"],
-      rotationIndex: 0,
+  it("docks when already at target waypoint but not docked", () => {
+    const decision = decideAcquirePricingDataStep({
+      route: [
+        { waypointSymbol: "A", hasMarket: true, hasShipyard: true },
+        { waypointSymbol: "B", hasMarket: true, hasShipyard: false },
+      ],
+      routeIndex: 0,
       shipWaypointSymbol: "A",
       shipNavStatus: "IN_ORBIT",
-      getSnapshotAge: ageLookup({
-        A: MARKET_FRESHNESS_MS,
-        B: MARKET_FRESHNESS_MS - 1000,
-      }),
-    });
-
-    expect(decision).toEqual({ kind: "DOCK", targetWaypoint: "A" });
-  });
-
-  it("scans and advances to the index after the scanned waypoint", () => {
-    const decision = decideScanMarketStep({
-      waypointRotation: ["A", "B", "C", "D"],
-      rotationIndex: 0,
-      shipWaypointSymbol: "C",
-      shipNavStatus: "DOCKED",
-      getSnapshotAge: ageLookup({
-        A: MARKET_FRESHNESS_MS - 1000,
-        B: MARKET_FRESHNESS_MS - 1000,
-        C: MARKET_FRESHNESS_MS,
-        D: MARKET_FRESHNESS_MS - 1000,
-      }),
     });
 
     expect(decision).toEqual({
-      kind: "SCAN",
-      targetWaypoint: "C",
-      nextRotationIndex: 3,
+      kind: "ENSURE_POSTURE",
+      targetWaypoint: "A",
+      desiredStatus: "DOCKED",
     });
   });
 
-  it("wraps next rotation index at end of list", () => {
-    const decision = decideScanMarketStep({
-      waypointRotation: ["A", "B", "C"],
-      rotationIndex: 2,
+  it("acquires pricing data and advances route index", () => {
+    const decision = decideAcquirePricingDataStep({
+      route: [
+        { waypointSymbol: "A", hasMarket: true, hasShipyard: false },
+        { waypointSymbol: "B", hasMarket: false, hasShipyard: true },
+        { waypointSymbol: "C", hasMarket: true, hasShipyard: true },
+      ],
+      routeIndex: 2,
       shipWaypointSymbol: "C",
       shipNavStatus: "DOCKED",
-      getSnapshotAge: ageLookup({
-        A: MARKET_FRESHNESS_MS - 1000,
-        B: MARKET_FRESHNESS_MS - 1000,
-        C: MARKET_FRESHNESS_MS,
-      }),
     });
 
     expect(decision).toEqual({
-      kind: "SCAN",
+      kind: "ACQUIRE_PRICING_DATA",
       targetWaypoint: "C",
-      nextRotationIndex: 0,
+      nextRouteIndex: 0,
+    });
+  });
+
+  it("normalizes negative route index", () => {
+    const decision = decideAcquirePricingDataStep({
+      route: [
+        { waypointSymbol: "A", hasMarket: true, hasShipyard: false },
+        { waypointSymbol: "B", hasMarket: true, hasShipyard: false },
+        { waypointSymbol: "C", hasMarket: true, hasShipyard: false },
+      ],
+      routeIndex: -1,
+      shipWaypointSymbol: "C",
+      shipNavStatus: "DOCKED",
+    });
+
+    expect(decision).toEqual({
+      kind: "ACQUIRE_PRICING_DATA",
+      targetWaypoint: "C",
+      nextRouteIndex: 0,
     });
   });
 });

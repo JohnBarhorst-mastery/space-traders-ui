@@ -52,6 +52,9 @@ function describeTask(task: FleetTask): string {
         return "Jettisoning unsellable cargo";
       case "HAUL":
         return `Hauling ${meta.miningWaypoint} -> ${meta.sellMarket}`;
+      case "ACQUIRE_PRICING_DATA":
+      case "SCAN_MARKET":
+        return "Acquiring pricing data";
       case "DELIVER_CONTRACT":
         return `Delivering ${meta.tradeSymbol} to ${meta.destinationWaypoint}`;
       case "REFUEL":

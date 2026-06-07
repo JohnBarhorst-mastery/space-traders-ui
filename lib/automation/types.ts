@@ -6,6 +6,8 @@
  * union types only. It is safe to import in both server and client contexts.
  */
 
+import type { components } from "@/lib/api/types";
+
 // ─── Ship roles ───────────────────────────────────────────────────────────────
 
 /**
@@ -36,6 +38,8 @@ export type FleetTaskType =
   | "DELIVER_CONTRACT"
   | "REFUEL"
   | "REPAIR"
+  | "ACQUIRE_PRICING_DATA"
+  /** Legacy compatibility for existing persisted tasks. */
   | "SCAN_MARKET"
   | "PURCHASE";
 
@@ -52,7 +56,7 @@ export type FleetActionType =
   | "DOCK"
   | "ORBIT"
   | "SET_FLIGHT_MODE"
-  | "SCAN_MARKET"
+  | "ACQUIRE_PRICING_DATA"
   | "EXTRACT"
   | "EXTRACT_WITH_SURVEY"
   | "SURVEY"
@@ -64,6 +68,21 @@ export type FleetActionType =
   | "REFUEL"
   | "REPAIR"
   | "PURCHASE";
+
+export type TaskRouteLegType = "NAVIGATE" | "REFUEL_STOP";
+
+export interface TaskRouteLeg {
+  waypointSymbol: string;
+  flightMode: components["schemas"]["ShipNavFlightMode"];
+  legType: TaskRouteLegType;
+}
+
+export interface TaskRouteState {
+  destinationWaypoint: string;
+  legs: TaskRouteLeg[];
+  legIndex: number;
+  plannedAt: number;
+}
 
 /**
  * Lifecycle of a fleet task row.
@@ -139,6 +158,8 @@ export interface HaulTaskMeta {
   singleRun?: boolean;
   /** Internal state for single-run command haul lifecycle. */
   singleRunCollectedCargo?: boolean;
+  /** Optional persisted route plan for current destination leg. */
+  routeState?: TaskRouteState;
 }
 
 export interface SellTaskMeta {
@@ -149,6 +170,8 @@ export interface SellTaskMeta {
    * (except FUEL, which is kept for travel).
    */
   tradeSymbols?: string[];
+  /** Optional persisted route plan to the sell market. */
+  routeState?: TaskRouteState;
 }
 
 export interface JettisonTaskMeta {
@@ -168,6 +191,8 @@ export interface DeliverContractMeta {
    * for display / initial planning only.
    */
   requiredUnitsSnapshot: number;
+  /** Optional persisted route plan to the contract destination. */
+  routeState?: TaskRouteState;
 }
 
 export interface RefuelTaskMeta {
@@ -178,12 +203,33 @@ export interface RefuelTaskMeta {
 export interface RepairTaskMeta {
   /** Nearest shipyard waypoint in the ship's current system. */
   targetWaypoint: string;
+  /** Optional persisted route plan to the shipyard. */
+  routeState?: TaskRouteState;
 }
 
-export interface ScanMarketTaskMeta {
-  /** Ordered list of marketplace waypoint symbols to patrol in rotation. */
+export interface PricingDataRouteTarget {
+  /** Waypoint symbol to visit for pricing intel. */
+  waypointSymbol: string;
+  /** True when this waypoint has a marketplace. */
+  hasMarket: boolean;
+  /** True when this waypoint has a shipyard. */
+  hasShipyard: boolean;
+}
+
+export interface AcquirePricingDataTaskMeta {
+  /** Ordered loop of pricing-intel waypoints for this scout. */
+  route: PricingDataRouteTarget[];
+  /** Index into route — next waypoint to visit. */
+  routeIndex: number;
+  /** Optional persisted route plan to the current pricing waypoint. */
+  routeState?: TaskRouteState;
+}
+
+/**
+ * Legacy metadata shape for SCAN_MARKET tasks persisted before rename.
+ */
+export interface LegacyScanMarketTaskMeta {
   waypointRotation: string[];
-  /** Index into waypointRotation — next waypoint to check. */
   rotationIndex: number;
 }
 
@@ -192,6 +238,8 @@ export interface PurchaseTaskMeta {
   targetShipyard: string;
   /** Ship type to purchase (e.g. "SHIP_MINING_DRONE"). */
   shipType: string;
+  /** Optional persisted route plan to the shipyard. */
+  routeState?: TaskRouteState;
 }
 
 export type FleetTaskMeta =
@@ -204,7 +252,8 @@ export type FleetTaskMeta =
   | DeliverContractMeta
   | RefuelTaskMeta
   | RepairTaskMeta
-  | ScanMarketTaskMeta
+  | AcquirePricingDataTaskMeta
+  | LegacyScanMarketTaskMeta
   | PurchaseTaskMeta;
 
 // ─── DB row shapes ────────────────────────────────────────────────────────────

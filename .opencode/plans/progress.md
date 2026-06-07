@@ -462,7 +462,7 @@ app/ships/[shipSymbol]/error.tsx       ← last resort: full page
   - Added explicit decision union:
     - `SLEEP { sleepMs }`
     - `TRAVEL { targetWaypoint }`
-    - `DOCK { targetWaypoint }`
+    - `ENSURE_POSTURE { targetWaypoint, desiredStatus: "DOCKED" }`
     - `SCAN { targetWaypoint, nextRotationIndex }`
   - Uses `MARKET_FRESHNESS_MS` and rotation order to decide the next step deterministically
 
@@ -492,19 +492,19 @@ app/ships/[shipSymbol]/error.tsx       ← last resort: full page
 **New files:**
 - `lib/automation/tasks/sell-policy.ts`
   - Added `decideSellStep(...)` pure decision function with explicit decisions:
-    - `TRAVEL`, `DOCK`, `REFINE`, `SELL`, `COMPLETE`
+    - `TRAVEL`, `ENSURE_POSTURE`, `REFINE`, `SELL`, `COMPLETE`
   - Encodes sell flow ordering (arrive, dock, optional refine, sell item, finish).
 
 - `lib/automation/tasks/refuel-policy.ts`
   - Added `decideRefuelStep(...)` pure decision function with explicit decisions:
-    - `WAIT_IN_TRANSIT`, `ORBIT_TO_TRAVEL`, `SET_DRIFT_FOR_RANGE`, `NAVIGATE`, `DOCK_AT_TARGET`, `REFUEL`
+    - `WAIT_IN_TRANSIT`, `ENSURE_POSTURE`, `SET_FLIGHT_MODE`, `TRAVEL`, `REFUEL`
   - Encodes refuel progression + drift fallback trigger as deterministic policy.
 
 - `__tests__/lib/automation/sell-policy.test.ts`
   - Added focused policy tests for travel/dock/refine/sell/complete branches.
 
 - `__tests__/lib/automation/refuel-policy.test.ts`
-  - Added focused policy tests for transit wait, orbit-to-travel, drift switch, navigate, dock, and refuel branches.
+  - Added focused policy tests for transit wait, posture ensure, flight-mode switch, travel, and refuel branches.
 
 **Modified files:**
 - `lib/automation/ship-state-machine.ts`
@@ -531,7 +531,7 @@ app/ships/[shipSymbol]/error.tsx       ← last resort: full page
 **New files:**
 - `lib/automation/tasks/mine-policy.ts`
   - Added `decideMineStep(...)` pure decision function with explicit decisions:
-    - `WAIT_IN_TRANSIT`, `FAIL_LOW_FUEL`, `TRAVEL`, `ENSURE_ORBIT`, `WAIT_COOLDOWN`,
+    - `WAIT_IN_TRANSIT`, `FAIL_LOW_FUEL`, `TRAVEL`, `ENSURE_POSTURE`, `WAIT_COOLDOWN`,
       `WAIT_FOR_HAULER`, `SET_WAITING_FOR_HAULER`, `COMPLETE`,
       `EXTRACT_WITH_SURVEY`, `CREATE_SURVEY`, `EXTRACT`
   - Encodes handoff threshold, contract-full completion, cooldown wait, and survey/extract branching.
@@ -554,6 +554,31 @@ app/ships/[shipSymbol]/error.tsx       ← last resort: full page
 
 **Validation:**
 - `npm test` ✅ (95/95)
+- `npm run build` ✅
+
+### 31. Orchestration hierarchy expansion — HAUL policy extraction
+
+**Goal:** Continue role->task->action modularization by extracting HAUL task branching into a pure policy module while keeping transfer/sell/refine API effects in the state machine.
+
+**New files:**
+- `lib/automation/tasks/haul-policy.ts`
+  - Added `decideHaulStep(...)` pure decision function with explicit decisions:
+    - `TRAVEL`, `ENSURE_POSTURE`, `PICKUP_FROM_MINERS`, `REFINE`, `SELL`, `COMPLETE`, `WAIT`
+  - Encodes pickup-vs-sell phase selection, posture requirements, refine-before-sell ordering, and single-run completion behavior.
+
+- `__tests__/lib/automation/haul-policy.test.ts`
+  - Added focused policy tests for travel/posture/pickup/refine/sell/single-run-complete/wait branches.
+
+**Modified files:**
+- `lib/automation/ship-state-machine.ts`
+  - `tickHaul` now delegates branching to `decideHaulStep`.
+  - Preserved existing side effects for miner cargo transfer, miner waiting-flag clearing, refine, sell, sell fallback/jettison behavior, and credit-event recording.
+
+- `.opencode/plans/fleet-orchestration.md`
+  - Updated hierarchy extraction status and task coverage to mark `HAUL` policy extraction.
+
+**Validation:**
+- `npm test` ✅ (104/104)
 - `npm run build` ✅
 
 ### 27. Travel posture decoupling in fleet tick handlers
@@ -948,6 +973,376 @@ All functions use `try/catch` with `return { error: String(err) }` (DB ops, not 
 
 **Validation:**
 - `npm run build` ✅
+
+### 27. Orchestration refactor: SIPHON policy extraction
+
+**Goal:** Continue the role -> task -> action rewrite by extracting SIPHON task decision logic from the state machine into a pure policy module, matching the existing MINE/HAUL/SELL/REFUEL/SCAN_MARKET pattern.
+
+**New files:**
+- `lib/automation/tasks/siphon-policy.ts`
+  - Added `SiphonDecision` union covering transit wait, low-fuel fail, travel, ensure-orbit, cooldown wait, full-cargo complete, capability-fail, and siphon action.
+  - Added `decideSiphonStep(...)` pure decision function with deterministic branching and no side effects.
+
+**Modified files:**
+- `lib/automation/ship-state-machine.ts`
+  - `tickSiphon` now delegates branching to `decideSiphonStep(...)`.
+  - Kept action execution behavior unchanged (travel/orbit, siphon call, cooldown scheduling, logging/failure semantics).
+  - Preserved waypoint-capability guard behavior by passing `canSiphonAtWaypoint` as `true | false | null` (null when cache is unavailable).
+- `.opencode/plans/fleet-orchestration.md`
+  - Updated policy extraction status and open-work notes to include SIPHON.
+
+**New tests:**
+- `__tests__/lib/automation/siphon-policy.test.ts`
+  - Added focused unit coverage for all major SIPHON decision branches:
+    - transit wait
+    - low-fuel fail
+    - travel to target
+    - ensure orbit posture
+    - cooldown wait
+    - full-cargo complete
+    - capability fail
+    - siphon action when ready
+
+**Validation:**
+- Pending run in this pass (recommended: `npm test -- siphon-policy` then full `npm test`)
+
+### 28. Orchestration refactor: SURVEY policy extraction
+
+**Goal:** Continue the role -> task -> action rewrite by extracting SURVEY task decision policy from the state machine into a pure task policy module.
+
+**New files:**
+- `lib/automation/tasks/survey-policy.ts`
+  - Added `SurveyDecision` union for transit wait, travel, ensure-orbit posture, cooldown wait, surveyor-mount fail, waypoint-capability fail, and survey action.
+  - Added `decideSurveyStep(...)` pure decision function with deterministic inputs and no side effects.
+
+**Modified files:**
+- `lib/automation/ship-state-machine.ts`
+  - `tickSurvey` now delegates branching to `decideSurveyStep(...)`.
+  - Preserved existing behavior for travel/orbit execution, survey action invocation, cooldown next-tick scheduling, and completion semantics.
+  - Preserved optional cache-based waypoint capability guard by passing `canSurveyAtWaypoint` as `true | false | null`.
+- `.opencode/plans/fleet-orchestration.md`
+  - Updated extraction status/open-work notes to include SURVEY.
+
+**New tests:**
+- `__tests__/lib/automation/survey-policy.test.ts`
+  - Added focused unit coverage for all primary decision branches:
+    - transit wait
+    - travel to target
+    - ensure orbit posture
+    - cooldown wait
+    - missing surveyor mount fail
+    - unsurveyable waypoint fail
+    - survey action when ready
+
+**Validation:**
+- Pending run in this pass (recommended: `npm test -- survey-policy` then full `npm test`)
+
+### 29. Orchestration refactor: DELIVER_CONTRACT policy extraction
+
+**Goal:** Continue the role -> task -> action rewrite by extracting DELIVER_CONTRACT decision policy from the state machine into a pure task policy module.
+
+**New files:**
+- `lib/automation/tasks/deliver-contract-policy.ts`
+  - Added `DeliverContractDecision` union for transit wait, travel, dock, no-cargo fail, and deliver action.
+  - Added `decideDeliverContractStep(...)` pure decision function with deterministic branching and no side effects.
+
+**Modified files:**
+- `lib/automation/ship-state-machine.ts`
+  - `tickDeliverContract` now delegates branching to `decideDeliverContractStep(...)`.
+  - Preserved existing behavior for travel/dock execution, delivery API call, contract cache invalidation callback, UI tag invalidation, and completion vs continue semantics.
+- `.opencode/plans/fleet-orchestration.md`
+  - Updated extraction status/open-work notes to include DELIVER_CONTRACT.
+
+**New tests:**
+- `__tests__/lib/automation/deliver-contract-policy.test.ts`
+  - Added focused unit coverage for all primary decision branches:
+    - transit wait
+    - travel to destination
+    - dock posture
+    - fail when cargo missing/zero
+    - deliver with held units
+
+**Validation:**
+- Pending run in this pass (recommended: `npm test -- deliver-contract-policy` then full `npm test`)
+
+### 30. Orchestration refactor: PURCHASE policy extraction
+
+**Goal:** Continue the role -> task -> action rewrite by extracting PURCHASE decision policy from the state machine into a pure task policy module.
+
+**New files:**
+- `lib/automation/tasks/purchase-policy.ts`
+  - Added `PurchaseDecision` union for transit wait, travel, dock, and purchase action.
+  - Added `decidePurchaseStep(...)` pure decision function with deterministic branching and no side effects.
+
+**Modified files:**
+- `lib/automation/ship-state-machine.ts`
+  - `tickPurchase` now delegates branching to `decidePurchaseStep(...)`.
+  - Preserved existing behavior for travel/dock execution, ship purchase action, and failure/completion semantics.
+- `.opencode/plans/fleet-orchestration.md`
+  - Updated extraction status/open-work notes to include PURCHASE.
+
+**New tests:**
+- `__tests__/lib/automation/purchase-policy.test.ts`
+  - Added focused unit coverage for all primary decision branches:
+    - transit wait
+    - travel to target shipyard
+    - dock posture at shipyard
+    - purchase action when ready
+
+**Validation:**
+- Pending run in this pass (recommended: `npm test -- purchase-policy` then full `npm test`)
+
+### 31. Orchestration refactor: REPAIR policy extraction
+
+**Goal:** Continue the role -> task -> action rewrite by extracting REPAIR decision policy from the state machine into a pure task policy module.
+
+**New files:**
+- `lib/automation/tasks/repair-policy.ts`
+  - Added `RepairDecision` union for transit wait, travel, dock, and repair action.
+  - Added `decideRepairStep(...)` pure decision function with deterministic branching and no side effects.
+
+**Modified files:**
+- `lib/automation/ship-state-machine.ts`
+  - `tickRepair` now delegates branching to `decideRepairStep(...)`.
+  - Preserved existing behavior for travel/dock execution, repair action, and failure/completion semantics.
+- `.opencode/plans/fleet-orchestration.md`
+  - Updated extraction status/open-work notes to include REPAIR.
+
+**New tests:**
+- `__tests__/lib/automation/repair-policy.test.ts`
+  - Added focused unit coverage for all primary decision branches:
+    - transit wait
+    - travel to target shipyard
+    - dock posture at target
+    - repair action when ready
+
+**Validation:**
+- Pending run in this pass (recommended: `npm test -- repair-policy` then full `npm test`)
+
+### 32. Policy naming standardization (posture decisions)
+
+**Goal:** Normalize action naming across all extracted task policies so posture transitions are represented consistently.
+
+**Standardization applied:**
+- Replaced mixed posture decision names with one canonical action:
+  - `ENSURE_ORBIT` -> `ENSURE_POSTURE`
+  - `DOCK` -> `ENSURE_POSTURE`
+- Added explicit posture target in decision payloads:
+  - `desiredStatus: "IN_ORBIT" | "DOCKED"` (task-specific narrow union)
+
+**Modified policy files:**
+- `lib/automation/tasks/mine-policy.ts`
+- `lib/automation/tasks/siphon-policy.ts`
+- `lib/automation/tasks/survey-policy.ts`
+- `lib/automation/tasks/sell-policy.ts`
+- `lib/automation/tasks/scan-market-policy.ts`
+- `lib/automation/tasks/deliver-contract-policy.ts`
+- `lib/automation/tasks/purchase-policy.ts`
+- `lib/automation/tasks/repair-policy.ts`
+
+**Modified execution wiring:**
+- `lib/automation/ship-state-machine.ts`
+  - Updated task handlers to consume `ENSURE_POSTURE` uniformly and forward `decision.desiredStatus` to `ensureShipStatusAtWaypoint(...)`.
+
+**Modified tests:**
+- `__tests__/lib/automation/mine-policy.test.ts`
+- `__tests__/lib/automation/siphon-policy.test.ts`
+- `__tests__/lib/automation/survey-policy.test.ts`
+- `__tests__/lib/automation/sell-policy.test.ts`
+- `__tests__/lib/automation/scan-market-policy.test.ts`
+- `__tests__/lib/automation/deliver-contract-policy.test.ts`
+- `__tests__/lib/automation/purchase-policy.test.ts`
+- `__tests__/lib/automation/repair-policy.test.ts`
+
+**Validation:**
+- Pending run in this pass (recommended: `npm test -- __tests__/lib/automation/*.test.ts` and `npm run build`)
+
+### 33. Policy naming standardization (travel + flight-mode actions)
+
+**Goal:** Extend policy vocabulary standardization beyond posture naming by normalizing refuel travel/flight-mode decisions to the shared action language used by other extracted tasks.
+
+**Standardization applied:**
+- Refuel policy decision names aligned with shared action vocabulary:
+  - `ORBIT_TO_TRAVEL` -> `ENSURE_POSTURE` (`desiredStatus: "IN_ORBIT"`)
+  - `DOCK_AT_TARGET` -> `ENSURE_POSTURE` (`desiredStatus: "DOCKED"`)
+  - `SET_DRIFT_FOR_RANGE` -> `SET_FLIGHT_MODE` (`flightMode: "DRIFT"`)
+  - `NAVIGATE` -> `TRAVEL`
+- Resulting refuel decision set now uses:
+  - `WAIT_IN_TRANSIT`, `ENSURE_POSTURE`, `SET_FLIGHT_MODE`, `TRAVEL`, `REFUEL`
+
+**Modified files:**
+- `lib/automation/tasks/refuel-policy.ts`
+  - Updated decision union and output branches to canonical terms.
+- `lib/automation/ship-state-machine.ts`
+  - Updated `tickRefuel` switch branches to new decision names.
+  - Reused `ensureShipStatusAtWaypoint(...)` for posture transitions (orbit/dock) to match other task handlers.
+- `__tests__/lib/automation/refuel-policy.test.ts`
+  - Updated expected decision names/payloads to standardized terms.
+- `.opencode/plans/fleet-orchestration.md`
+  - Added note for travel-action naming standardization in open-work/history section.
+- `.opencode/plans/progress.md`
+  - Updated historical extraction notes so older sections reflect current canonical naming.
+
+**Remaining migration terminology check:**
+- Searched automation task policies, state-machine handlers, tests, and planning notes for legacy terms (`DOCK`, `ENSURE_ORBIT`, `ORBIT_TO_TRAVEL`, `SET_DRIFT_FOR_RANGE`, `NAVIGATE`, `DOCK_AT_TARGET`).
+- No active code/test usages remain; only intentionally historical mention retained in notes (`ENSURE_ORBIT` -> `ENSURE_POSTURE`).
+
+**Validation:**
+- `npm test -- __tests__/lib/automation/*.test.ts` ✅ (12 files, 79 tests)
+- `npm run build` ✅
+
+### 34. Policy standards documentation for future agents
+
+**Goal:** Preserve canonical policy conventions in a durable doc so future agents continue the migration with consistent naming and structure.
+
+**New file:**
+- `.opencode/plans/automation-policy-standards.md`
+  - Defines role/task/action contract and purity boundary for policy modules.
+  - Defines canonical decision vocabulary (`TRAVEL`, `ENSURE_POSTURE`, `SET_FLIGHT_MODE`, etc.).
+  - Documents prohibited legacy synonyms (`DOCK`, `ENSURE_ORBIT`, `ORBIT_TO_TRAVEL`, `DOCK_AT_TARGET`, etc.).
+  - Documents policy module pattern, state-machine execution pattern, and test expectations.
+  - Adds migration checklist for future task extractions and refactors.
+
+**Cross-reference update:**
+- `.opencode/plans/fleet-orchestration.md`
+  - Added link in Operational Checklist to the new standards document.
+
+**Validation:**
+- Docs-only addition (no runtime behavior changes)
+
+### 35. Scout pricing-intel loop expansion (same-system)
+
+**Goal:** Rename scout scan task to reflect dual-source intel collection and move to deterministic in-system route loops with multi-scout partitioning.
+
+**Modified files:**
+- `lib/automation/types.ts`
+  - Added `ACQUIRE_PRICING_DATA` fleet task/action naming.
+  - Added `PricingDataRouteTarget` and `AcquirePricingDataTaskMeta` (`route`, `routeIndex`).
+  - Kept legacy `SCAN_MARKET` + legacy metadata shape for persisted-row compatibility.
+
+- `lib/automation/tasks/scan-market-policy.ts`
+  - Reworked policy to `decideAcquirePricingDataStep(...)` with deterministic route behavior.
+  - Removed staleness-based selection and freshness timing from normal scout loop behavior.
+  - `SLEEP` now only applies when route is empty (fallback).
+
+- `lib/automation/ship-state-machine.ts`
+  - Replaced scout tick handler with `tickAcquirePricingData`.
+  - At each waypoint, scans both data sources when available:
+    - `getMarket(...)` when `hasMarket`
+    - `getShipyard(...)` when `hasShipyard`
+  - Supports legacy `SCAN_MARKET` metadata by upgrading old `waypointRotation` payloads in-memory.
+  - Routes both `ACQUIRE_PRICING_DATA` and legacy `SCAN_MARKET` task types through the same handler.
+
+- `lib/automation/fleet-orchestrator.ts`
+  - Added waypoint target builder for both MARKETPLACE and SHIPYARD traits.
+  - Added deterministic nearest-neighbor route ordering helper.
+  - Added contiguous route partitioning helper for N scouts in a system.
+  - Scout assignment now groups idle scouts by system and assigns partitioned `ACQUIRE_PRICING_DATA` tasks.
+  - Fallback scout assignment now uses `ACQUIRE_PRICING_DATA` route metadata.
+
+- `lib/automation/fleet-config.ts`
+  - Replaced market-freshness scout constant with `SCOUT_ROUTE_EMPTY_SLEEP_MS`.
+  - Updated idle fallback docs to reference `ACQUIRE_PRICING_DATA`.
+
+- `components/dashboard/FleetLivePanel.tsx`
+  - Updated task label display to `Task: ACQUIRE_PRICING_DATA` (including legacy case).
+
+- `components/dashboard/FleetAutomationPanel.tsx`
+  - Updated task description display for `ACQUIRE_PRICING_DATA` (including legacy case).
+
+- `lib/db/fleet.ts`, `lib/db/market.ts`
+  - Updated comments/docs to remove stale `SCAN_MARKET` freshness language.
+
+- `.opencode/plans/fleet-orchestration.md`
+  - Updated task naming/coverage docs for `ACQUIRE_PRICING_DATA` behavior.
+
+**New files:**
+- `__tests__/lib/automation/pricing-route.test.ts`
+  - Validates pricing-target extraction (including dual-trait waypoint behavior).
+  - Validates route partitioning coverage and partition caps.
+
+**Modified tests:**
+- `__tests__/lib/automation/scan-market-policy.test.ts`
+  - Rewritten for `decideAcquirePricingDataStep` deterministic route behavior.
+
+**Validation:**
+- `npm test -- __tests__/lib/automation/scan-market-policy.test.ts __tests__/lib/automation/pricing-route.test.ts` ✅ (2 files, 8 tests)
+- `npm run build` ✅
+
+### 36. Transit-aware task execution hardening
+
+**Goal:** Prevent command issuance while ships are in transit and reduce posture/travel loops by enforcing ETA-aware waiting at task execution level.
+
+**Modified files:**
+- `lib/automation/ship-state-machine.ts`
+  - Added top-level transit guard in `tickShip(...)`:
+    - if `ship.nav.status === "IN_TRANSIT"`, sets `nextTickAt` via `calcNextTickAt(ship)` and returns `continue`.
+  - Added transit guard in `ensureShipStatusAtWaypoint(...)` to avoid dock/orbit commands during transit.
+  - Updated `advanceTravelToWaypoint(...)` ordering so same-waypoint refuel-stop handling runs before dock->orbit transition (prevents orbit/dock oscillation at refuel-stop points).
+  - Added `WAIT_IN_TRANSIT` execution branches for policy-driven tasks where missing:
+    - `HAUL`, `SELL`, `ACQUIRE_PRICING_DATA`.
+
+- `lib/automation/tasks/haul-policy.ts`
+  - Added explicit `WAIT_IN_TRANSIT` decision branch and early return when ship is moving.
+
+- `lib/automation/tasks/sell-policy.ts`
+  - Added explicit `WAIT_IN_TRANSIT` decision branch and early return when ship is moving.
+
+- `lib/automation/tasks/scan-market-policy.ts`
+  - Added explicit `WAIT_IN_TRANSIT` decision branch for scout pricing route policy.
+
+- `lib/automation/fleet-orchestrator.ts`
+  - Added assignment guard in `assignIdleShips(...)` to skip ships currently in transit.
+  - Added maintenance guard in `checkMaintenance(...)` to skip in-transit ships so orchestrator avoids preemptive command churn while moving.
+
+**Modified tests:**
+- `__tests__/lib/automation/haul-policy.test.ts`
+  - Added transit-wait coverage.
+- `__tests__/lib/automation/sell-policy.test.ts`
+  - Added transit-wait coverage.
+- `__tests__/lib/automation/scan-market-policy.test.ts`
+  - Added transit-wait coverage for pricing route decisions.
+
+**Validation:**
+- `npm test -- __tests__/lib/automation/sell-policy.test.ts __tests__/lib/automation/haul-policy.test.ts __tests__/lib/automation/scan-market-policy.test.ts __tests__/lib/automation/pricing-route.test.ts` ✅ (4 files, 26 tests)
+- `npm run build` ✅
+
+### 37. Travel and route architecture plan logged
+
+**Goal:** Capture the phased architecture plan for task-level route execution before session rollover/compaction.
+
+**New file:**
+- `.opencode/plans/travel-route-architecture-plan.md`
+  - Defines objective, current-state gap, target architecture, scope, and phased implementation.
+  - Includes testing strategy, acceptance criteria, risk controls, and rollout notes.
+
+**Execution status:**
+- Planning only; no implementation work started from this plan.
+
+### 35. Automation structured logger + agent logging guidance
+
+**Goal:** Centralize automation logging behind a reusable helper so log formatting and transport can evolve without touching every task/orchestrator call site.
+
+**New file:**
+- `lib/automation/logger.ts`
+  - Added `createAutomationLogger(scope)` with `info/warn/error` methods.
+  - Added stable structured context formatting (`key=value`) with priority ordering for core fields (`shipSymbol`, `taskId`, `taskType`, waypoint/contract fields).
+  - Added optional error passthrough for stack/object logging.
+
+**Modified files:**
+- `lib/automation/automation-loop.ts`
+  - Replaced raw `console.*` loop lifecycle/error logs with scoped structured logger usage.
+- `lib/automation/fleet-orchestrator.ts`
+  - Replaced all orchestrator `console.log/warn/error` calls with `orchestratorLogger`.
+  - Preserved existing event coverage while standardizing context-rich payloads.
+- `lib/automation/ship-state-machine.ts`
+  - Replaced all task-level `console.log/warn/error` calls with scoped loggers (`tickShip`, `tickHaul`, `tickJettison`, `tickPurchase`).
+  - Added structured context for ship/task/action/error details.
+- `AGENTS.md`
+  - Added Automation Logging Standard instructing future agents to use `lib/automation/logger.ts` for `lib/automation/**` logging.
+
+**Validation:**
+- Pending run in this pass (recommended: `npm test -- __tests__/lib/automation/*.test.ts` and `npm run build`)
 
 ## Next Steps (prioritized)
 

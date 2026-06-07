@@ -62,8 +62,9 @@ function describeTask(task: FleetTask): string {
         return `Task: SURVEY @ ${meta.targetWaypoint}`;
       case "SIPHON":
         return `Task: SIPHON @ ${meta.targetWaypoint}`;
+      case "ACQUIRE_PRICING_DATA":
       case "SCAN_MARKET":
-        return "Task: SCAN_MARKET";
+        return "Task: ACQUIRE_PRICING_DATA";
       case "PURCHASE":
         return `Task: PURCHASE ${meta.shipType} @ ${meta.targetShipyard}`;
       case "DELIVER_CONTRACT":

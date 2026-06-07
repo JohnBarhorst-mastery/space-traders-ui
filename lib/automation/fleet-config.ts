@@ -60,17 +60,13 @@ export const CONDITION_LOW_THRESHOLD = 0.5;
  */
 export const CREDIT_RESERVE = 50_000;
 
-// ─── Market intelligence ──────────────────────────────────────────────────────
+// ─── Scout pricing intel ─────────────────────────────────────────────────────
 
 /**
- * Minimum milliseconds before the SCAN_MARKET probe will revisit the
- * same marketplace waypoint. Waypoints refreshed more recently than this
- * are considered "fresh" and skipped.
- *
- * When all markets are fresh, the probe uses nextTickAt to sleep until
- * the earliest market needs refreshing — no wasted ticks.
+ * Fallback sleep duration when a scout has no pricing route entries
+ * (no market or shipyard waypoints discovered in-system yet).
  */
-export const MARKET_FRESHNESS_MS = 30 * 60 * 1000; // 30 minutes
+export const SCOUT_ROUTE_EMPTY_SLEEP_MS = 30_000;
 
 // ─── Contract evaluation ──────────────────────────────────────────────────────
 
@@ -95,7 +91,7 @@ export const MINER_HANDOFF_THRESHOLD = 0.9;
 
 /**
  * Idle assignment passes before a general-purpose ship is force-assigned a
- * fallback task (typically SCAN_MARKET) when no primary task is available.
+ * fallback task (typically ACQUIRE_PRICING_DATA) when no primary task is available.
  */
 export const IDLE_ESCALATE_TICKS = 3;
 

@@ -77,7 +77,11 @@ describe("decideMineStep", () => {
       canSurveyAtWaypoint: false,
     });
 
-    expect(decision).toEqual({ kind: "ENSURE_ORBIT", targetWaypoint: "X1-TEST-A1" });
+    expect(decision).toEqual({
+      kind: "ENSURE_POSTURE",
+      targetWaypoint: "X1-TEST-A1",
+      desiredStatus: "IN_ORBIT",
+    });
   });
 
   it("waits during cooldown", () => {

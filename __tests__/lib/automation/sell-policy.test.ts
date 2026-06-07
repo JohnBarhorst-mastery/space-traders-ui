@@ -16,6 +16,21 @@ function makeShip(overrides?: Partial<Record<string, unknown>>) {
 }
 
 describe("decideSellStep", () => {
+  it("waits while in transit", () => {
+    const decision = decideSellStep({
+      ship: makeShip({
+        nav: {
+          waypointSymbol: "X1-TEST-A1",
+          status: "IN_TRANSIT",
+        },
+      }),
+      targetMarket: "X1-TEST-A2",
+      refineProduce: null,
+    });
+
+    expect(decision).toEqual({ kind: "WAIT_IN_TRANSIT" });
+  });
+
   it("travels when not at target market", () => {
     const decision = decideSellStep({
       ship: makeShip(),
@@ -42,8 +57,9 @@ describe("decideSellStep", () => {
     });
 
     expect(decision).toEqual({
-      kind: "DOCK",
+      kind: "ENSURE_POSTURE",
       targetWaypoint: "X1-TEST-A1",
+      desiredStatus: "DOCKED",
     });
   });
 

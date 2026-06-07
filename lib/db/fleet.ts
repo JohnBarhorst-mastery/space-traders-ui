@@ -126,8 +126,8 @@ export function failFleetTask(id: number): void {
 
 /**
  * Update the metadata JSON blob for a fleet task.
- * Used by tasks that mutate their own state across ticks (e.g. SCAN_MARKET
- * advances rotationIndex after each successful market scan).
+ * Used by tasks that mutate their own state across ticks (e.g.
+ * ACQUIRE_PRICING_DATA advances routeIndex after each successful intel sweep).
  */
 export function updateFleetTaskMetadata(taskId: number, metadata: object): void {
   db.update(fleetTasks)

@@ -9,6 +9,9 @@ type DesiredHaulStatus = Extract<
 
 export type HaulDecision =
   | {
+      kind: "WAIT_IN_TRANSIT";
+    }
+  | {
       kind: "TRAVEL";
       targetWaypoint: string;
     }
@@ -74,6 +77,11 @@ export function decideHaulStep(params: {
   } = params;
 
   const singleRunMode = meta.singleRun === true;
+
+  if (ship.nav.status === "IN_TRANSIT") {
+    return { kind: "WAIT_IN_TRANSIT" };
+  }
+
   const cargoFraction =
     ship.cargo.capacity > 0 ? ship.cargo.units / ship.cargo.capacity : 0;
 

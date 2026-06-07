@@ -1,25 +1,27 @@
 import type { components } from "@/lib/api/types";
 
 type Ship = components["schemas"]["Ship"];
+type DesiredRefuelStatus = Extract<
+  components["schemas"]["ShipNavStatus"],
+  "IN_ORBIT" | "DOCKED"
+>;
 
 export type RefuelDecision =
   | {
       kind: "WAIT_IN_TRANSIT";
     }
   | {
-      kind: "ORBIT_TO_TRAVEL";
+      kind: "ENSURE_POSTURE";
+      targetWaypoint: string;
+      desiredStatus: DesiredRefuelStatus;
+    }
+  | {
+      kind: "SET_FLIGHT_MODE";
+      flightMode: Extract<components["schemas"]["ShipNavFlightMode"], "DRIFT">;
       targetWaypoint: string;
     }
   | {
-      kind: "SET_DRIFT_FOR_RANGE";
-      targetWaypoint: string;
-    }
-  | {
-      kind: "NAVIGATE";
-      targetWaypoint: string;
-    }
-  | {
-      kind: "DOCK_AT_TARGET";
+      kind: "TRAVEL";
       targetWaypoint: string;
     }
   | {
@@ -41,8 +43,9 @@ export function decideRefuelStep(params: {
   if (ship.nav.waypointSymbol !== targetWaypoint) {
     if (ship.nav.status === "DOCKED") {
       return {
-        kind: "ORBIT_TO_TRAVEL",
-        targetWaypoint,
+        kind: "ENSURE_POSTURE",
+        targetWaypoint: ship.nav.waypointSymbol,
+        desiredStatus: "IN_ORBIT",
       };
     }
 
@@ -52,21 +55,23 @@ export function decideRefuelStep(params: {
       ship.nav.flightMode !== "DRIFT"
     ) {
       return {
-        kind: "SET_DRIFT_FOR_RANGE",
+        kind: "SET_FLIGHT_MODE",
+        flightMode: "DRIFT",
         targetWaypoint,
       };
     }
 
     return {
-      kind: "NAVIGATE",
+      kind: "TRAVEL",
       targetWaypoint,
     };
   }
 
   if (ship.nav.status === "IN_ORBIT") {
     return {
-      kind: "DOCK_AT_TARGET",
+      kind: "ENSURE_POSTURE",
       targetWaypoint,
+      desiredStatus: "DOCKED",
     };
   }
 

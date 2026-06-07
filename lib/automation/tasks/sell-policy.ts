@@ -1,15 +1,20 @@
 import type { components } from "@/lib/api/types";
 
 type Ship = components["schemas"]["Ship"];
+type DesiredSellStatus = Extract<components["schemas"]["ShipNavStatus"], "DOCKED">;
 
 export type SellDecision =
+  | {
+      kind: "WAIT_IN_TRANSIT";
+    }
   | {
       kind: "TRAVEL";
       targetWaypoint: string;
     }
   | {
-      kind: "DOCK";
+      kind: "ENSURE_POSTURE";
       targetWaypoint: string;
+      desiredStatus: DesiredSellStatus;
     }
   | {
       kind: "REFINE";
@@ -52,6 +57,10 @@ export function decideSellStep(params: {
 }): SellDecision {
   const { ship, targetMarket, tradeSymbols, refineProduce } = params;
 
+  if (ship.nav.status === "IN_TRANSIT") {
+    return { kind: "WAIT_IN_TRANSIT" };
+  }
+
   if (ship.nav.waypointSymbol !== targetMarket) {
     return {
       kind: "TRAVEL",
@@ -61,8 +70,9 @@ export function decideSellStep(params: {
 
   if (ship.nav.status !== "DOCKED") {
     return {
-      kind: "DOCK",
+      kind: "ENSURE_POSTURE",
       targetWaypoint: targetMarket,
+      desiredStatus: "DOCKED",
     };
   }
 
