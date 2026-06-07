@@ -18,6 +18,33 @@ This document reflects the current automation architecture implemented in:
 - API client is centralized and rate-limit aware.
 - Contract state is cached in-memory with event-driven invalidation + TTL refresh.
 
+## Hierarchy (Role -> Task -> Action)
+
+- Role layer (strategic):
+  - Persistent `ShipRole` intent (`COMMAND`, `MINER`, `HAULER`, `SURVEYOR`, `SCOUT`, `IDLE`)
+  - Determines default task families and fallback priorities.
+- Task layer (operational):
+  - `FleetTaskType` objective (`MINE`, `HAUL`, `SELL`, `REFUEL`, `SCAN_MARKET`, etc.)
+  - Stored in `fleet_tasks` with metadata and lifecycle status.
+- Action layer (atomic):
+  - One concrete mutation/posture step per tick (dock/orbit/navigate/sell/refuel/etc.)
+  - Encoded in task policy decisions + state-machine execution.
+
+Current implementation status:
+- ✅ `SCAN_MARKET` policy extracted to `lib/automation/tasks/scan-market-policy.ts`
+- ✅ `MINE` policy extracted to `lib/automation/tasks/mine-policy.ts`
+- ✅ `SELL` policy extracted to `lib/automation/tasks/sell-policy.ts`
+- ✅ `REFUEL` policy extracted to `lib/automation/tasks/refuel-policy.ts`
+- ⏳ Remaining tasks still partially inline in `lib/automation/ship-state-machine.ts`
+
+Target organization for future work:
+- `lib/automation/tasks/*-policy.ts`
+  - Pure decision functions (no API calls, deterministic from inputs).
+- `lib/automation/ship-state-machine.ts`
+  - Executes decisions into API actions and persists side effects.
+- `lib/automation/fleet-orchestrator.ts`
+  - Role/task assignment and fleet-wide coordination only.
+
 ## Task Coverage (Implemented)
 
 - `MINE`
@@ -25,6 +52,7 @@ This document reflects the current automation architecture implemented in:
   - Handles low-fuel/reachability by failing with structured reasons.
   - Supports miner hold mode for hauler handoff (`waitingForHauler`).
   - Full miners classify cargo into self-sell, keep-for-hauler, or jettison.
+  - Decision policy extracted to `tasks/mine-policy.ts`.
 - `HAUL`
   - Pulls cargo from waiting miners at mining waypoint.
   - Sells hauled goods and returns to station.
@@ -32,6 +60,7 @@ This document reflects the current automation architecture implemented in:
   - Uses reachable-market routing (fuel-aware).
   - Distinguishes reachable-after-refuel vs unreachable-even-at-full-tank.
   - Uses jettison fallback to prevent repeat sell/fail loops for unsellable goods.
+  - Decision policy extracted to `tasks/sell-policy.ts`.
 - `DELIVER_CONTRACT`
   - Prioritized ahead of non-contract disposal paths.
   - Marks contract cache dirty on successful delivery.
@@ -40,10 +69,12 @@ This document reflects the current automation architecture implemented in:
   - Attempts DRIFT mode when current mode cannot reach fuel target.
   - Restores CRUISE after successful refuel.
   - Supports local cargo-fuel fallback in maintenance paths.
+  - Decision policy extracted to `tasks/refuel-policy.ts`.
 - `REPAIR`
   - Navigates and repairs at reachable shipyards.
 - `SCAN_MARKET`
   - Probe/scout market freshness rotation with next-tick scheduling.
+  - Stays docked after scan; policy extracted to `tasks/scan-market-policy.ts`.
 - `PURCHASE`
   - Automated shipyard purchasing in bootstrap/growth flows.
 - `JETTISON`
@@ -94,6 +125,16 @@ This document reflects the current automation architecture implemented in:
 
 ## Current Open Work
 
+- 2026-06-07 hotfix applied: SCAN_MARKET no longer forces post-scan orbit.
+- 2026-06-07 hotfix applied: SCAN_MARKET now advances rotation from the
+  scanned waypoint index (prevents stale-target re-scan loops).
+- 2026-06-07 refactor applied: SCAN_MARKET decision logic extracted to
+  `lib/automation/tasks/scan-market-policy.ts` with focused unit tests.
+- 2026-06-07 refactor applied: SELL and REFUEL decision logic extracted to
+  `lib/automation/tasks/sell-policy.ts` and
+  `lib/automation/tasks/refuel-policy.ts` with focused unit tests.
+- 2026-06-07 refactor applied: MINE decision logic extracted to
+  `lib/automation/tasks/mine-policy.ts` with focused unit tests.
 - Validate live behavior that repeated REFUEL failures now increase streaks as expected.
 - Add/expand targeted tests for:
   - DRIFT-to-refuel and CRUISE restore behavior.

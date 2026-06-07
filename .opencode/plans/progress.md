@@ -452,6 +452,132 @@ app/ships/[shipSymbol]/error.tsx       ← last resort: full page
 
 **Build:** `✓ tsc --noEmit` — zero type errors.
 
+### 28. Orchestration hardening — SCAN_MARKET policy extraction
+
+**Goal:** Continue the orchestration refactor by separating scan task decision policy from ship action execution, reducing regressions and making role->task->action layering clearer.
+
+**New files:**
+- `lib/automation/tasks/scan-market-policy.ts`
+  - Added `decideScanMarketStep(...)` pure policy function
+  - Added explicit decision union:
+    - `SLEEP { sleepMs }`
+    - `TRAVEL { targetWaypoint }`
+    - `DOCK { targetWaypoint }`
+    - `SCAN { targetWaypoint, nextRotationIndex }`
+  - Uses `MARKET_FRESHNESS_MS` and rotation order to decide the next step deterministically
+
+- `__tests__/lib/automation/scan-market-policy.test.ts`
+  - Added focused unit coverage for policy behavior:
+    - empty rotation sleep fallback
+    - all-fresh sleep timing
+    - rotated stale-target selection
+    - dock vs travel decision split
+    - scanned-index rotation advancement and wraparound
+
+**Modified files:**
+- `lib/automation/ship-state-machine.ts`
+  - `tickScanMarket` now delegates branching to `decideScanMarketStep`
+  - Kept action execution in state machine (travel/dock/scan side effects)
+  - Removed inlined stale-waypoint selection logic from `tickScanMarket`
+  - Normalized `arrived` posture/travel helper outcomes to `TickResult` (`continue`)
+
+**Validation:**
+- `npm test` ✅ (71/71)
+- `npm run build` ✅
+
+### 29. Orchestration hierarchy expansion — SELL/REFUEL policy extraction
+
+**Goal:** Continue role->task->action modularization by extracting policy logic for SELL and REFUEL tasks into pure decision modules, keeping side-effect execution in the state machine.
+
+**New files:**
+- `lib/automation/tasks/sell-policy.ts`
+  - Added `decideSellStep(...)` pure decision function with explicit decisions:
+    - `TRAVEL`, `DOCK`, `REFINE`, `SELL`, `COMPLETE`
+  - Encodes sell flow ordering (arrive, dock, optional refine, sell item, finish).
+
+- `lib/automation/tasks/refuel-policy.ts`
+  - Added `decideRefuelStep(...)` pure decision function with explicit decisions:
+    - `WAIT_IN_TRANSIT`, `ORBIT_TO_TRAVEL`, `SET_DRIFT_FOR_RANGE`, `NAVIGATE`, `DOCK_AT_TARGET`, `REFUEL`
+  - Encodes refuel progression + drift fallback trigger as deterministic policy.
+
+- `__tests__/lib/automation/sell-policy.test.ts`
+  - Added focused policy tests for travel/dock/refine/sell/complete branches.
+
+- `__tests__/lib/automation/refuel-policy.test.ts`
+  - Added focused policy tests for transit wait, orbit-to-travel, drift switch, navigate, dock, and refuel branches.
+
+**Modified files:**
+- `lib/automation/ship-state-machine.ts`
+  - `tickSell` now delegates decision-making to `decideSellStep` and executes each returned decision branch.
+  - `tickRefuel` now delegates decision-making to `decideRefuelStep` and executes each returned decision branch.
+  - Preserved existing side effects, fallback behavior, failure formatting, and credit event recording.
+
+- `lib/automation/types.ts`
+  - Added documented `FleetActionType` union to formalize action layer vocabulary.
+  - Clarified role/task/action hierarchy comments for long-term organization.
+
+- `.opencode/plans/fleet-orchestration.md`
+  - Added explicit hierarchy section (`Role -> Task -> Action`), status of extracted policies, and target file organization.
+  - Updated task coverage notes for SCAN_MARKET/SELL/REFUEL policy extraction.
+
+**Validation:**
+- `npm test` ✅ (83/83)
+- `npm run build` ✅
+
+### 30. Orchestration hierarchy expansion — MINE policy extraction
+
+**Goal:** Continue role->task->action modularization by extracting MINE task branching into a pure policy module while keeping all API side effects in the state machine.
+
+**New files:**
+- `lib/automation/tasks/mine-policy.ts`
+  - Added `decideMineStep(...)` pure decision function with explicit decisions:
+    - `WAIT_IN_TRANSIT`, `FAIL_LOW_FUEL`, `TRAVEL`, `ENSURE_ORBIT`, `WAIT_COOLDOWN`,
+      `WAIT_FOR_HAULER`, `SET_WAITING_FOR_HAULER`, `COMPLETE`,
+      `EXTRACT_WITH_SURVEY`, `CREATE_SURVEY`, `EXTRACT`
+  - Encodes handoff threshold, contract-full completion, cooldown wait, and survey/extract branching.
+
+- `__tests__/lib/automation/mine-policy.test.ts`
+  - Added focused policy tests for transit/fuel/travel/orbit/cooldown/hauler/contract/survey/extract branches.
+
+**Modified files:**
+- `lib/automation/ship-state-machine.ts`
+  - `tickMine` now delegates decision-making to `decideMineStep` and executes each returned decision branch.
+  - Preserved existing behavior for:
+    - low-fuel failure signaling,
+    - hauler wait metadata updates,
+    - survey exhaustion cleanup,
+    - survey creation persistence,
+    - extract fallback flow.
+
+- `.opencode/plans/fleet-orchestration.md`
+  - Updated hierarchy status and task coverage to mark `MINE` policy extraction.
+
+**Validation:**
+- `npm test` ✅ (95/95)
+- `npm run build` ✅
+
+### 27. Travel posture decoupling in fleet tick handlers
+
+**Goal:** Make same-system travel helper movement-only so task handlers own dock/orbit posture decisions explicitly.
+
+**Modified files:**
+- `lib/automation/ship-state-machine.ts`
+  - `advanceTravelToWaypoint(...)` no longer accepts `desiredStatus` and no longer auto-docks/auto-orbits at destination; it now only:
+    - returns `"arrived"` when at `targetWaypoint`
+    - handles origin posture prep (dock->orbit), fuel-stop routing, flight-mode patching, and navigate requests
+  - Added `ensureShipStatusAtWaypoint(...)` helper to own destination posture transitions with structured failures:
+    - validates waypoint match
+    - enforces `DOCKED` or `IN_ORBIT`
+  - Updated all major task tick handlers to call travel + explicit posture steps:
+    - `MINE`, `SIPHON`, `SURVEY`: travel to waypoint then explicitly ensure `IN_ORBIT`
+    - `HAUL`: travel to destination then ensure `DOCKED` (sell) or `IN_ORBIT` (pickup)
+    - `SELL`, `DELIVER_CONTRACT`, `REPAIR`, `PURCHASE`: travel then explicitly ensure `DOCKED`
+    - `SCAN_MARKET`: travel only, then explicitly dock before scan; keeps post-scan orbit behavior
+
+**Validation:**
+- `npm run test` ✅ (65/65)
+- `npx tsc --noEmit` ✅
+
 ### Task 3 — Market Intelligence & Trade Valuation
 
 **New files:**

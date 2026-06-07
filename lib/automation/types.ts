@@ -8,7 +8,10 @@
 
 // ─── Ship roles ───────────────────────────────────────────────────────────────
 
-/** The high-level role a ship is playing in the fleet at any given time. */
+/**
+ * Role layer (strategic):
+ * decides what class of work a ship should focus on over time.
+ */
 export type ShipRole =
   | "COMMAND"
   | "MINER"
@@ -20,18 +23,8 @@ export type ShipRole =
 // ─── Fleet task system ────────────────────────────────────────────────────────
 
 /**
- * The kind of work a fleet task represents.
- *
- * MINE             — extract resources at a target asteroid
- * SIPHON           — siphon gases at a gas giant
- * SURVEY           — survey an asteroid field to generate targeted extraction deposits
- * SELL             — travel to a market and sell cargo
- * JETTISON         — discard unsellable cargo (never fuel/contract-protected goods)
- * DELIVER_CONTRACT — deliver specific goods to a contract destination
- * REFUEL           — navigate to nearest fuel source and top up
- * REPAIR           — navigate to nearest shipyard and repair components
- * SCAN_MARKET      — patrol a rotation of marketplace waypoints and refresh snapshots
- * PURCHASE         — travel to a shipyard and purchase a specific ship type
+ * Task layer (operational):
+ * medium-horizon objective chosen by role and fleet policy.
  */
 export type FleetTaskType =
   | "MINE"
@@ -44,6 +37,32 @@ export type FleetTaskType =
   | "REFUEL"
   | "REPAIR"
   | "SCAN_MARKET"
+  | "PURCHASE";
+
+/**
+ * Action layer (atomic):
+ * one API mutation or state transition a task can execute on a single tick.
+ *
+ * This is documentation-first for architecture clarity and telemetry grouping.
+ * Not all actions are implemented in every task.
+ */
+export type FleetActionType =
+  | "WAIT"
+  | "TRAVEL"
+  | "DOCK"
+  | "ORBIT"
+  | "SET_FLIGHT_MODE"
+  | "SCAN_MARKET"
+  | "EXTRACT"
+  | "EXTRACT_WITH_SURVEY"
+  | "SURVEY"
+  | "SIPHON"
+  | "REFINE"
+  | "SELL"
+  | "JETTISON"
+  | "DELIVER_CONTRACT"
+  | "REFUEL"
+  | "REPAIR"
   | "PURCHASE";
 
 /**
