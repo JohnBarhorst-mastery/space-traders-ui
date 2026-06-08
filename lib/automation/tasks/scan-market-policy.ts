@@ -1,6 +1,9 @@
 import type { components } from "@/lib/api/types";
 import { SCOUT_ROUTE_EMPTY_SLEEP_MS } from "@/lib/automation/fleet-config";
-import type { PricingDataRouteTarget } from "@/lib/automation/types";
+import type {
+  AcquirePricingDataTaskMeta,
+  PricingDataRouteTarget,
+} from "@/lib/automation/types";
 
 type ShipNavStatus = components["schemas"]["ShipNavStatus"];
 type DesiredAcquirePricingDataStatus = Extract<ShipNavStatus, "DOCKED">;
@@ -76,4 +79,11 @@ export function decideAcquirePricingDataStep(params: {
     targetWaypoint,
     nextRouteIndex: (normalizedIndex + 1) % route.length,
   };
+}
+
+export function shouldCompleteAcquirePricingDataSinglePass(
+  meta: AcquirePricingDataTaskMeta,
+  nextRouteIndex: number
+): boolean {
+  return meta.singlePass === true && meta.route.length > 0 && nextRouteIndex === 0;
 }

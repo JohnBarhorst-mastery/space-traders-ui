@@ -76,6 +76,7 @@ space-traders-ui/
 │   │       ├── ships.ts            # getMyShip, getShipCooldown
 │   │       ├── systems.ts          # getSystemWaypoints (SQLite-backed), getSystem (SQLite-backed)
 │   │       ├── market.ts           # getMarket ('use cache' + SQLite snapshot on each fetch)
+│   │       ├── shipyard.ts         # getShipyard ('use cache' wrapper), getLiveShipyard (background-safe)
 │   │       └── jump-gate.ts        # getJumpGate (SQLite-backed)
 │   ├── dal.ts                      # React.cache wrappers; token resolution; server-only
 │   ├── actions/
@@ -159,8 +160,16 @@ never in Client Components.
 
 ### Query functions — `lib/api/queries/*.ts`
 
-All query files are `server-only`. They contain the actual `openapi-fetch` calls and own the
-caching configuration via Next.js 16's `'use cache'` directive.
+All query files are `server-only`. They contain the actual `openapi-fetch` calls.
+
+For endpoints that need both UI caching and background-loop safety, use a split pattern:
+
+- `getXxx(...)` — cached wrapper (`"use cache"` + `cacheTag`/`cacheLife`) for RSC/UI reads
+- `getLiveXxx(...)` — uncached live fetch for automation/background code
+
+Do not call `cacheTag`/`cacheLife` from automation paths (`lib/automation/**`,
+`instrumentation.ts`) because those paths can execute outside a React `"use cache"`
+work-unit context.
 
 ```ts
 // lib/api/queries/fleet.ts
@@ -190,6 +199,7 @@ export async function getMyShips(token: string, opts = {}): Promise<ShipsPage> {
 | `getMyShips` | `'use cache'` | `my-ships` | `minutes` |
 | `getMyShip` | `'use cache'` | `my-ships` | `minutes` |
 | `getMarket` | `'use cache'` + **SQLite snapshot** | `market-{symbol}` | `minutes` |
+| `getShipyard` | `'use cache'` wrapper over `getLiveShipyard` | `shipyard-{symbol}` | `minutes` |
 | `getSystemWaypoints` | **SQLite 7-day TTL** | _(none)_ | — |
 | `getSystem` | **SQLite 1-day TTL** | _(none)_ | — |
 | `getJumpGate` | **SQLite 1-day TTL** | _(none)_ | — |
@@ -199,7 +209,9 @@ export async function getMyShips(token: string, opts = {}): Promise<ShipsPage> {
 because their data must survive process restarts (waypoints/system coords/jump connections are
 static within a weekly server reset cycle). `getMarket` uses both: `'use cache'` is the hot
 path (sub-minute revalidation); SQLite snapshots are the persistent history used by the
-routing engine for fuel-source detection. `getShipCooldown` is uncached because it's real-time.
+routing engine for fuel-source detection. `getShipyard` follows the split wrapper pattern:
+`getShipyard` for RSC/UI reads and `getLiveShipyard` for automation/background scans.
+`getShipCooldown` is uncached because it's real-time.
 
 ---
 
@@ -840,3 +852,9 @@ required.
     for a MARKETPLACE waypoint, it is conservatively excluded from fuel sources. Visiting any
     market page populates its snapshot; `FUEL_STATION` type waypoints are always included
     regardless of snapshot availability.
+
+12. **Automation/background code must not call query helpers that use
+    `cacheTag`/`cacheLife`.** Those helpers require a React `"use cache"` context and can
+    throw `cacheTag() can only be called inside a "use cache" function.` when executed from
+    the automation loop. Use the corresponding `getLive*` helper (for shipyards:
+    `getLiveShipyard`).

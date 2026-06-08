@@ -2,60 +2,54 @@ import "server-only";
 
 import { createApiClient } from "@/lib/api/client";
 import { formatApiError } from "@/lib/api/error";
-import type { components } from "@/lib/api/types";
 import type {
   FleetTask,
   TickContext,
   TickResult,
-  TickFailureResult,
   MineTaskMeta,
   HaulTaskMeta,
   SellTaskMeta,
-  JettisonTaskMeta,
   SiphonTaskMeta,
-  SurveyTaskMeta,
   DeliverContractMeta,
   RefuelTaskMeta,
-  RepairTaskMeta,
   AcquirePricingDataTaskMeta,
   LegacyScanMarketTaskMeta,
   PricingDataRouteTarget,
-  PurchaseTaskMeta,
 } from "@/lib/automation/types";
 import { decideMineStep } from "@/lib/automation/tasks/mine-policy";
 import { decideHaulStep } from "@/lib/automation/tasks/haul-policy";
 import { decideRefuelStep } from "@/lib/automation/tasks/refuel-policy";
-import { decideAcquirePricingDataStep } from "@/lib/automation/tasks/scan-market-policy";
+import {
+  decideAcquirePricingDataStep,
+  shouldCompleteAcquirePricingDataSinglePass,
+} from "@/lib/automation/tasks/scan-market-policy";
 import { decideSellStep } from "@/lib/automation/tasks/sell-policy";
 import { decideSiphonStep } from "@/lib/automation/tasks/siphon-policy";
-import { decideSurveyStep } from "@/lib/automation/tasks/survey-policy";
 import { decideDeliverContractStep } from "@/lib/automation/tasks/deliver-contract-policy";
-import { decidePurchaseStep } from "@/lib/automation/tasks/purchase-policy";
-import { decideRepairStep } from "@/lib/automation/tasks/repair-policy";
+import { classifyMinerTeamCargo } from "@/lib/automation/tasks/miner-team-policy";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import {
   getCooldownRemaining,
   canSiphon,
   canSurvey,
-  hasSurveyor,
   hasOreRefinery,
+  hasFuelRefinery,
 } from "@/lib/ship-capabilities";
 import {
   siphonResources,
-  createSurvey,
   jettisonCargo,
 } from "@/lib/actions/ships";
-import { purchaseShip } from "@/lib/actions/shipyard";
 import {
   updateNextTickAt,
   recordCreditEvent,
   updateFleetTaskMetadata,
   getMinersAtWaypoint,
+  getSiphonersAtWaypoint,
   getFleetTask,
 } from "@/lib/db/fleet";
 import { saveMarketSnapshot } from "@/lib/db/market";
 import { getMarket } from "@/lib/api/queries/market";
-import { getShipyard } from "@/lib/api/queries/shipyard";
+import { getLiveShipyard } from "@/lib/api/queries/shipyard";
 import { pickBestSurvey, storedSurveyToApiSurvey } from "@/lib/mining-utils";
 import {
   getSurveysForWaypoint,
@@ -63,421 +57,43 @@ import {
   saveSurveys,
 } from "@/lib/db/surveys";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
-import { safeRevalidateTag } from "@/lib/cache/safe-revalidate-tag";
-import { calcDistance, calcFuelCost } from "@/lib/nav-estimates";
-import { getNearestReachableFuelSource } from "@/lib/automation/market-intelligence";
-
-type Ship = components["schemas"]["Ship"];
+import {
+  clearTaskRouteStateIfPresent,
+} from "./shared/route-state";
+import {
+  extractApiErrorMeta,
+  failedTick,
+  shouldJettisonAfterSellError,
+  shouldRetrySellError,
+} from "./shared/api-errors";
+import { calcNextTickAt } from "./shared/timing";
+import { pickRefineProduceForSymbols } from "./shared/refining";
+import {
+  getOutstandingContractDemandByDestinationWaypoint,
+  type OutstandingContractDemand,
+  pickDeliverableCargo,
+  toTeamPolicyContractTermMap,
+} from "./shared/contracts";
+import {
+  advanceTravelToWaypoint,
+  ensureShipStatusAtWaypoint,
+  executeTaskRouteStep,
+} from "./shared/navigation";
+import {
+  estimateFuelToWaypoint,
+  getCurrentWaypoint,
+} from "./shared/waypoints";
+import { updateTag } from "./shared/update-tag";
+import { tickJettison } from "./tasks/jettison";
+import { tickPurchase } from "./tasks/purchase";
+import { tickRepair } from "./tasks/repair";
+import { tickSurvey } from "./tasks/survey";
+import type { Ship } from "./types";
 
 const tickShipLogger = createAutomationLogger("tickShip");
 const tickHaulLogger = createAutomationLogger("tickHaul");
-const tickJettisonLogger = createAutomationLogger("tickJettison");
-const tickPurchaseLogger = createAutomationLogger("tickPurchase");
-
-function updateTag(tag: string): void {
-  safeRevalidateTag(tag);
-}
-
-const ORE_REFINING_RECIPES: Array<{
-  raw: components["schemas"]["TradeSymbol"];
-  produce: Extract<
-    components["schemas"]["TradeSymbol"],
-    "IRON" | "COPPER" | "SILVER" | "GOLD" | "ALUMINUM" | "PLATINUM" | "URANITE" | "MERITIUM"
-  >;
-}> = [
-  { raw: "IRON_ORE", produce: "IRON" },
-  { raw: "COPPER_ORE", produce: "COPPER" },
-  { raw: "SILVER_ORE", produce: "SILVER" },
-  { raw: "GOLD_ORE", produce: "GOLD" },
-  { raw: "ALUMINUM_ORE", produce: "ALUMINUM" },
-  { raw: "PLATINUM_ORE", produce: "PLATINUM" },
-  { raw: "URANITE_ORE", produce: "URANITE" },
-  { raw: "MERITIUM_ORE", produce: "MERITIUM" },
-];
-
-function pickRefineProduce(ship: Ship):
-  | Extract<
-      components["schemas"]["TradeSymbol"],
-      "IRON" | "COPPER" | "SILVER" | "GOLD" | "ALUMINUM" | "PLATINUM" | "URANITE" | "MERITIUM"
-    >
-  | null {
-  for (const recipe of ORE_REFINING_RECIPES) {
-    const units = ship.cargo.inventory.find((i) => i.symbol === recipe.raw)?.units ?? 0;
-    if (units >= 100) return recipe.produce;
-  }
-  return null;
-}
-
-function shouldRetrySellError(message: string): boolean {
-  return message.includes("Rate limit");
-}
-
-function shouldJettisonAfterSellError(message: string): boolean {
-  const msg = message.toLowerCase();
-  return (
-    msg.includes("market") ||
-    msg.includes("trade volume") ||
-    msg.includes("not accepted") ||
-    msg.includes("cannot be sold")
-  );
-}
-
-function extractApiErrorMeta(error: unknown): { message: string; code?: number } {
-  if (
-    typeof error === "object" &&
-    error !== null &&
-    "error" in error &&
-    typeof (error as { error?: { message?: unknown } }).error?.message === "string"
-  ) {
-    const raw = error as { error: { message: string; code?: unknown } };
-    const code = typeof raw.error.code === "number" ? raw.error.code : undefined;
-    return { message: raw.error.message, code };
-  }
-
-  return { message: formatApiError(error) };
-}
-
-function failedTick(reason: string, code?: number) {
-  return {
-    status: "failed" as const,
-    reason: code ? `${reason} code=${code}` : reason,
-    failureKeyHint: code ? `API_${code}` : undefined,
-  };
-}
-
-type DesiredNavStatus = Extract<components["schemas"]["ShipNavStatus"], "IN_ORBIT" | "DOCKED">;
-
-type TravelPlan = {
-  waypointSymbol: string;
-  flightMode: components["schemas"]["ShipNavFlightMode"];
-  kind: "TARGET" | "REFUEL_STOP";
-};
-
-function planSameSystemTravelLeg(
-  ship: Ship,
-  targetWaypoint: string,
-  ctx: TickContext
-): TravelPlan | { blockedReason: string } {
-  const waypoints = getCachedSystemWaypoints(ship.nav.systemSymbol, ctx.resetDate);
-  if (!waypoints) {
-    return {
-      waypointSymbol: targetWaypoint,
-      flightMode: ship.nav.flightMode,
-      kind: "TARGET",
-    };
-  }
-
-  const target = waypoints.find((wp) => wp.symbol === targetWaypoint);
-  if (!target) {
-    return {
-      blockedReason: `target waypoint ${targetWaypoint} not found in ${ship.nav.systemSymbol}`,
-    };
-  }
-
-  const fuelToTarget = estimateFuelToWaypoint(
-    ship,
-    targetWaypoint,
-    ctx,
-    ship.nav.flightMode
-  );
-  if (fuelToTarget !== null && fuelToTarget <= ship.fuel.current) {
-    return {
-      waypointSymbol: targetWaypoint,
-      flightMode: ship.nav.flightMode,
-      kind: "TARGET",
-    };
-  }
-
-  const fuelToTargetDrift = estimateFuelToWaypoint(
-    ship,
-    targetWaypoint,
-    ctx,
-    "DRIFT"
-  );
-  if (fuelToTargetDrift !== null && fuelToTargetDrift <= ship.fuel.current) {
-    return {
-      waypointSymbol: targetWaypoint,
-      flightMode: "DRIFT",
-      kind: "TARGET",
-    };
-  }
-
-  const reachableFuel = getNearestReachableFuelSource(ship, waypoints, ctx.resetDate);
-  if (!reachableFuel) {
-    return {
-      blockedReason:
-        "insufficient fuel to reach destination and no reachable fuel source",
-    };
-  }
-
-  const fuelToFuelCurrent = estimateFuelToWaypoint(
-    ship,
-    reachableFuel.symbol,
-    ctx,
-    ship.nav.flightMode
-  );
-  if (fuelToFuelCurrent !== null && fuelToFuelCurrent <= ship.fuel.current) {
-    return {
-      waypointSymbol: reachableFuel.symbol,
-      flightMode: ship.nav.flightMode,
-      kind: "REFUEL_STOP",
-    };
-  }
-
-  const fuelToFuelDrift = estimateFuelToWaypoint(
-    ship,
-    reachableFuel.symbol,
-    ctx,
-    "DRIFT"
-  );
-  if (fuelToFuelDrift !== null && fuelToFuelDrift <= ship.fuel.current) {
-    return {
-      waypointSymbol: reachableFuel.symbol,
-      flightMode: "DRIFT",
-      kind: "REFUEL_STOP",
-    };
-  }
-
-  return {
-    blockedReason:
-      "unable to route to destination or fuel source with available fuel",
-  };
-}
-
-async function runInPlaceTravelRefuel(
-  ship: Ship,
-  client: ReturnType<typeof createApiClient>,
-  taskLabel: string
-): Promise<"continue" | TickFailureResult> {
-  const { symbol: shipSymbol } = ship;
-
-  if (ship.nav.status === "IN_ORBIT") {
-    const { error } = await client.POST("/my/ships/{shipSymbol}/dock", {
-      params: { path: { shipSymbol } },
-    });
-    if (error) {
-      const err = extractApiErrorMeta(error);
-      return failedTick(
-        `${taskLabel} dock for refuel stop failed: ${err.message}`,
-        err.code
-      );
-    }
-    updateTag("my-ships");
-    return "continue";
-  }
-
-  const { error } = await client.POST("/my/ships/{shipSymbol}/refuel", {
-    params: { path: { shipSymbol } },
-  });
-  if (error) {
-    const err = extractApiErrorMeta(error);
-    const hasFuelCargo = ship.cargo.inventory.some(
-      (item) => item.symbol === "FUEL" && item.units > 0
-    );
-
-    if (hasFuelCargo) {
-      const { error: cargoRefuelErr } = await client.POST(
-        "/my/ships/{shipSymbol}/refuel",
-        {
-          params: { path: { shipSymbol } },
-          body: { fromCargo: true },
-        }
-      );
-
-      if (!cargoRefuelErr) {
-        updateTag("my-ships");
-        return "continue";
-      }
-
-      const cargoErr = extractApiErrorMeta(cargoRefuelErr);
-      return failedTick(
-        `${taskLabel} refuel stop failed: ${err.message}; ${cargoErr.message}`,
-        cargoErr.code ?? err.code
-      );
-    }
-
-    return failedTick(`${taskLabel} refuel stop failed: ${err.message}`, err.code);
-  }
-
-  updateTag("my-ships");
-  updateTag("my-agent");
-  return "continue";
-}
-
-async function advanceTravelToWaypoint(params: {
-  ship: Ship;
-  client: ReturnType<typeof createApiClient>;
-  ctx: TickContext;
-  targetWaypoint: string;
-  taskLabel: string;
-}): Promise<"arrived" | "continue" | TickFailureResult> {
-  const { ship, client, ctx, targetWaypoint, taskLabel } = params;
-  const { symbol: shipSymbol } = ship;
-
-  if (ship.nav.status === "IN_TRANSIT") {
-    updateNextTickAt(ship.symbol, calcNextTickAt(ship));
-    return "continue";
-  }
-
-  if (ship.nav.waypointSymbol === targetWaypoint) return "arrived";
-
-  const planned = planSameSystemTravelLeg(ship, targetWaypoint, ctx);
-  if ("blockedReason" in planned) {
-    return failedTick(`${taskLabel} travel blocked: ${planned.blockedReason}`);
-  }
-
-  if (
-    planned.kind === "REFUEL_STOP" &&
-    planned.waypointSymbol === ship.nav.waypointSymbol
-  ) {
-    return runInPlaceTravelRefuel(ship, client, taskLabel);
-  }
-
-  if (ship.nav.status === "DOCKED") {
-    const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
-      params: { path: { shipSymbol } },
-    });
-    if (error) {
-      const err = extractApiErrorMeta(error);
-      return failedTick(`${taskLabel} orbit failed: ${err.message}`, err.code);
-    }
-    updateTag("my-ships");
-    return "continue";
-  }
-
-  if (ship.nav.flightMode !== planned.flightMode) {
-    const { error } = await client.PATCH("/my/ships/{shipSymbol}/nav", {
-      params: { path: { shipSymbol } },
-      body: { flightMode: planned.flightMode },
-    });
-    if (error) {
-      const err = extractApiErrorMeta(error);
-      return failedTick(
-        `${taskLabel} set flight mode ${planned.flightMode} failed: ${err.message}`,
-        err.code
-      );
-    }
-    updateTag("my-ships");
-    return "continue";
-  }
-
-  const { error } = await client.POST("/my/ships/{shipSymbol}/navigate", {
-    params: { path: { shipSymbol } },
-    body: { waypointSymbol: planned.waypointSymbol },
-  });
-  if (error) {
-    const err = extractApiErrorMeta(error);
-    return failedTick(
-      `${taskLabel} navigate to ${planned.waypointSymbol} failed: ${err.message}`,
-      err.code
-    );
-  }
-  updateTag("my-ships");
-  return "continue";
-}
-
-async function ensureShipStatusAtWaypoint(params: {
-  ship: Ship;
-  client: ReturnType<typeof createApiClient>;
-  targetWaypoint: string;
-  desiredStatus: DesiredNavStatus;
-  taskLabel: string;
-}): Promise<"arrived" | "continue" | TickFailureResult> {
-  const { ship, client, targetWaypoint, desiredStatus, taskLabel } = params;
-  const { symbol: shipSymbol } = ship;
-
-  if (ship.nav.status === "IN_TRANSIT") {
-    updateNextTickAt(ship.symbol, calcNextTickAt(ship));
-    return "continue";
-  }
-
-  if (ship.nav.waypointSymbol !== targetWaypoint) {
-    return failedTick(
-      `${taskLabel} posture requires ${targetWaypoint} but ship is at ${ship.nav.waypointSymbol}`
-    );
-  }
-
-  if (desiredStatus === "DOCKED") {
-    if (ship.nav.status === "DOCKED") return "arrived";
-
-    const { error } = await client.POST("/my/ships/{shipSymbol}/dock", {
-      params: { path: { shipSymbol } },
-    });
-    if (error) {
-      const err = extractApiErrorMeta(error);
-      return failedTick(
-        `${taskLabel} dock at ${targetWaypoint} failed: ${err.message}`,
-        err.code
-      );
-    }
-    updateTag("my-ships");
-    return "continue";
-  }
-
-  if (ship.nav.status === "IN_ORBIT") return "arrived";
-
-  const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
-    params: { path: { shipSymbol } },
-  });
-  if (error) {
-    const err = extractApiErrorMeta(error);
-    return failedTick(
-      `${taskLabel} orbit at ${targetWaypoint} failed: ${err.message}`,
-      err.code
-    );
-  }
-  updateTag("my-ships");
-  return "continue";
-}
-
-// ─── Internal helpers ─────────────────────────────────────────────────────────
-
-/**
- * Return the Waypoint object for the ship's current nav position using the
- * SQLite waypoint cache. Returns null when the system cache is not populated.
- */
-function getCurrentWaypoint(ship: Ship, ctx: TickContext) {
-  const waypoints = getCachedSystemWaypoints(
-    ship.nav.systemSymbol,
-    ctx.resetDate
-  );
-  if (!waypoints) return null;
-  return waypoints.find((wp) => wp.symbol === ship.nav.waypointSymbol) ?? null;
-}
-
-function estimateFuelToWaypoint(
-  ship: Ship,
-  targetWaypoint: string,
-  ctx: TickContext,
-  mode: components["schemas"]["ShipNavFlightMode"]
-): number | null {
-  if (ship.nav.waypointSymbol === targetWaypoint) return 0;
-  const waypoints = getCachedSystemWaypoints(ship.nav.systemSymbol, ctx.resetDate);
-  if (!waypoints) return null;
-
-  const from = waypoints.find((wp) => wp.symbol === ship.nav.waypointSymbol);
-  const to = waypoints.find((wp) => wp.symbol === targetWaypoint);
-  if (!from || !to) return null;
-
-  const dist = calcDistance(from.x, from.y, to.x, to.y);
-  return calcFuelCost(dist, mode);
-}
 
 // ─── Task tick handlers ───────────────────────────────────────────────────────
-
-/**
- * Returns the timestamp (ms) when the ship will next be ready for a tick.
- * Uses cooldown expiry or transit arrival from the already-fetched ship payload.
- * Zero = ready immediately.
- */
-function calcNextTickAt(ship: Ship): number {
-  const cooldownMs = getCooldownRemaining(ship) * 1000;
-  if (ship.nav.status === "IN_TRANSIT") {
-    const arrival = new Date(ship.nav.route.arrival).getTime();
-    return Math.max(Date.now() + cooldownMs, arrival + 500);
-  }
-  return cooldownMs > 0 ? Date.now() + cooldownMs : 0;
-}
 
 async function tickMine(
   ship: Ship,
@@ -487,6 +103,71 @@ async function tickMine(
   const meta = JSON.parse(task.metadata) as MineTaskMeta;
   const client = createApiClient(ctx.token);
   const { symbol: shipSymbol } = ship;
+
+  const cargoTradeSymbols = ship.cargo.inventory
+    .filter((item) => item.symbol !== "FUEL" && item.units > 0)
+    .map((item) => item.symbol);
+
+  let teamPolicy: ReturnType<typeof classifyMinerTeamCargo> | null = null;
+  if (meta.teamBaseMarket && cargoTradeSymbols.length > 0) {
+    let contractDemandBySymbol = new Map<string, OutstandingContractDemand[]>();
+
+    if (meta.teamBaseContractWaypoint) {
+      const demand = await getOutstandingContractDemandByDestinationWaypoint({
+        client,
+        destinationWaypoint: meta.teamBaseContractWaypoint,
+      });
+
+      if (demand.error) {
+        tickShipLogger.warn("Failed to fetch contracts for team MINE policy", {
+          shipSymbol,
+          taskType: "MINE",
+          message: demand.error,
+        });
+      } else {
+        contractDemandBySymbol = demand.demandBySymbol;
+      }
+    }
+
+    teamPolicy = classifyMinerTeamCargo({
+      tradeSymbols: cargoTradeSymbols,
+      baseMarketWaypoint: meta.teamBaseMarket,
+      localDeliverableTermsBySymbol:
+        toTeamPolicyContractTermMap(contractDemandBySymbol),
+      resetDate: ctx.resetDate,
+    });
+  }
+
+  const jettisonTeamCargoSymbol = teamPolicy?.jettisonSymbols.find((symbol) =>
+    ship.cargo.inventory.some((item) => item.symbol === symbol && item.units > 0)
+  );
+  if (jettisonTeamCargoSymbol) {
+    const item = ship.cargo.inventory.find(
+      (cargoItem) =>
+        cargoItem.symbol === jettisonTeamCargoSymbol && cargoItem.units > 0
+    );
+    if (item) {
+      const jettison = await jettisonCargo(shipSymbol, item.symbol, item.units);
+      if (jettison.error) {
+        tickShipLogger.warn("Failed to jettison non-team cargo", {
+          shipSymbol,
+          taskType: "MINE",
+          tradeSymbol: item.symbol,
+          units: item.units,
+          message: jettison.error,
+        });
+      } else {
+        tickShipLogger.info("Jettisoned non-team cargo", {
+          shipSymbol,
+          taskType: "MINE",
+          tradeSymbol: item.symbol,
+          units: item.units,
+        });
+      }
+
+      return "continue";
+    }
+  }
 
   const currentWaypoint = getCurrentWaypoint(ship, ctx);
   const surveys = getSurveysForWaypoint(ship.nav.waypointSymbol);
@@ -625,6 +306,129 @@ async function tickHaul(
   const { symbol: shipSymbol } = ship;
   const singleRunMode = meta.singleRun === true;
 
+  const cargoTradeSymbols = ship.cargo.inventory
+    .filter((item) => item.symbol !== "FUEL" && item.units > 0)
+    .map((item) => item.symbol);
+
+  let contractDemandBySymbol = new Map<string, OutstandingContractDemand[]>();
+  if (meta.teamBaseContractWaypoint && cargoTradeSymbols.length > 0) {
+    const demand = await getOutstandingContractDemandByDestinationWaypoint({
+      client,
+      destinationWaypoint: meta.teamBaseContractWaypoint,
+    });
+    if (demand.error) {
+      tickHaulLogger.warn("Failed to fetch contracts for team HAUL policy", {
+        shipSymbol,
+        taskType: "HAUL",
+        message: demand.error,
+      });
+      return "continue";
+    }
+    contractDemandBySymbol = demand.demandBySymbol;
+  }
+
+  const teamPolicy =
+    meta.teamBaseMarket && cargoTradeSymbols.length > 0
+      ? classifyMinerTeamCargo({
+          tradeSymbols: cargoTradeSymbols,
+          baseMarketWaypoint: meta.teamBaseMarket,
+          localDeliverableTermsBySymbol:
+            toTeamPolicyContractTermMap(contractDemandBySymbol),
+          resetDate: ctx.resetDate,
+        })
+      : null;
+
+  const jettisonTeamCargoSymbol = teamPolicy?.jettisonSymbols.find((symbol) =>
+    ship.cargo.inventory.some((item) => item.symbol === symbol && item.units > 0)
+  );
+  if (jettisonTeamCargoSymbol) {
+    const item = ship.cargo.inventory.find(
+      (cargoItem) =>
+        cargoItem.symbol === jettisonTeamCargoSymbol && cargoItem.units > 0
+    );
+    if (item) {
+      const jettison = await jettisonCargo(shipSymbol, item.symbol, item.units);
+      if (jettison.error) {
+        tickHaulLogger.warn("Failed to jettison non-team cargo", {
+          shipSymbol,
+          taskType: "HAUL",
+          tradeSymbol: item.symbol,
+          units: item.units,
+          message: jettison.error,
+        });
+      } else {
+        tickHaulLogger.info("Jettisoned non-team cargo", {
+          shipSymbol,
+          taskType: "HAUL",
+          tradeSymbol: item.symbol,
+          units: item.units,
+        });
+      }
+      return "continue";
+    }
+  }
+
+  if (meta.teamBaseContractWaypoint) {
+    const deliverable = pickDeliverableCargo({
+      inventory: ship.cargo.inventory,
+      demandBySymbol: contractDemandBySymbol,
+    });
+
+    if (deliverable) {
+      const routeStep = await executeTaskRouteStep({
+        ship,
+        client,
+        ctx,
+        taskId: task.id,
+        meta,
+        destinationWaypoint: meta.teamBaseContractWaypoint,
+        taskLabel: "HAUL_DELIVER_CONTRACT",
+      });
+
+      if (routeStep !== "arrived") {
+        return routeStep;
+      }
+
+      clearTaskRouteStateIfPresent(task.id, meta);
+
+      if (ship.nav.status !== "DOCKED") {
+        const posture = await ensureShipStatusAtWaypoint({
+          ship,
+          client,
+          targetWaypoint: meta.teamBaseContractWaypoint,
+          desiredStatus: "DOCKED",
+          taskLabel: "HAUL_DELIVER_CONTRACT",
+        });
+        return posture === "arrived" ? "continue" : posture;
+      }
+
+      const { error } = await client.POST("/my/contracts/{contractId}/deliver", {
+        params: { path: { contractId: deliverable.contractId } },
+        body: {
+          shipSymbol,
+          tradeSymbol: deliverable.tradeSymbol,
+          units: deliverable.units,
+        },
+      });
+      if (error) {
+        tickHaulLogger.error("Team contract delivery failed", {
+          shipSymbol,
+          taskType: "HAUL",
+          contractId: deliverable.contractId,
+          tradeSymbol: deliverable.tradeSymbol,
+          units: deliverable.units,
+          message: formatApiError(error),
+        });
+        return "failed";
+      }
+
+      ctx.onContractStateChanged?.();
+      updateTag("my-contracts");
+      updateTag("my-ships");
+      return "continue";
+    }
+  }
+
   const nonFuelCargoUnits = ship.cargo.inventory
     .filter((item) => item.symbol !== "FUEL")
     .reduce((sum, item) => sum + item.units, 0);
@@ -641,19 +445,66 @@ async function tickHaul(
   const waitingMiners = getMinersAtWaypoint(meta.miningWaypoint, {
     waitingOnly: true,
   });
+  const waitingSiphoners = getSiphonersAtWaypoint(meta.miningWaypoint, {
+    waitingOnly: true,
+  });
 
+  const teamSellableSymbols = teamPolicy
+    ? new Set([...teamPolicy.refineSellSymbols, ...teamPolicy.sellRawSymbols])
+    : null;
   const sellItem = ship.cargo.inventory.find(
-    (item) => item.symbol !== "FUEL" && item.units > 0
+    (item) =>
+      item.symbol !== "FUEL" &&
+      item.units > 0 &&
+      (!teamSellableSymbols || teamSellableSymbols.has(item.symbol))
   );
+
+  const teamRefineSymbols = teamPolicy
+    ? new Set(teamPolicy.refineThenSellSymbols)
+    : undefined;
   const decision = decideHaulStep({
     ship,
     meta,
-    waitingMinersCount: waitingMiners.length,
+    waitingProducersCount: waitingMiners.length + waitingSiphoners.length,
     nonFuelCargoUnits,
     singleRunCollectedCargo,
     hasSellableCargo: Boolean(sellItem),
-    refineProduce: hasOreRefinery(ship) ? pickRefineProduce(ship) : null,
+    refineProduce: hasOreRefinery(ship) || hasFuelRefinery(ship)
+      ? pickRefineProduceForSymbols(ship, teamRefineSymbols, {
+          allowOre: hasOreRefinery(ship),
+          allowFuel: hasFuelRefinery(ship),
+        })
+      : null,
   });
+
+  const routeDestination =
+    decision.kind === "TRAVEL"
+      ? decision.targetWaypoint
+      : decision.kind === "WAIT_IN_TRANSIT"
+      ? meta.routeState?.destinationWaypoint ?? null
+      : ship.nav.waypointSymbol === meta.sellMarket
+      ? meta.sellMarket
+      : ship.nav.waypointSymbol === meta.miningWaypoint
+      ? meta.miningWaypoint
+      : null;
+
+  if (routeDestination) {
+    const routeStep = await executeTaskRouteStep({
+      ship,
+      client,
+      ctx,
+      taskId: task.id,
+      meta,
+      destinationWaypoint: routeDestination,
+      taskLabel: "HAUL",
+    });
+
+    if (routeStep !== "arrived") {
+      return routeStep;
+    }
+  } else if (decision.kind !== "WAIT_IN_TRANSIT") {
+    clearTaskRouteStateIfPresent(task.id, meta);
+  }
 
   switch (decision.kind) {
     case "WAIT_IN_TRANSIT":
@@ -661,14 +512,7 @@ async function tickHaul(
       return "continue";
 
     case "TRAVEL": {
-      const travel = await advanceTravelToWaypoint({
-        ship,
-        client,
-        ctx,
-        targetWaypoint: decision.targetWaypoint,
-        taskLabel: "HAUL",
-      });
-      return travel === "arrived" ? "continue" : travel;
+      return "continue";
     }
 
     case "ENSURE_POSTURE": {
@@ -736,6 +580,69 @@ async function tickHaul(
           const minerMeta = JSON.parse(minerTask.metadata) as MineTaskMeta;
           updateFleetTaskMetadata(minerTask.id, {
             ...minerMeta,
+            waitingForHauler: false,
+          });
+        }
+
+        updateTag("my-ships");
+        return "continue";
+      }
+
+      for (const siphoner of waitingSiphoners) {
+        const { data: siphonData, error: siphonErr } = await client.GET(
+          "/my/ships/{shipSymbol}",
+          {
+            params: { path: { shipSymbol: siphoner.shipSymbol } },
+          }
+        );
+        if (siphonErr || !siphonData) continue;
+
+        const siphonShip = siphonData.data;
+        if (siphonShip.nav.waypointSymbol !== meta.miningWaypoint) continue;
+        if (siphonShip.nav.status !== ship.nav.status) continue;
+
+        const transferable = siphonShip.cargo.inventory.find(
+          (item) => item.symbol !== "FUEL" && item.units > 0
+        );
+        if (!transferable) continue;
+
+        const freeSpace = Math.max(0, ship.cargo.capacity - ship.cargo.units);
+        if (freeSpace <= 0) break;
+
+        const units = Math.min(transferable.units, freeSpace);
+        const { error: transferErr } = await client.POST(
+          "/my/ships/{shipSymbol}/transfer",
+          {
+            params: { path: { shipSymbol: siphoner.shipSymbol } },
+            body: {
+              tradeSymbol: transferable.symbol,
+              units,
+              shipSymbol,
+            },
+          }
+        );
+        if (transferErr) {
+          tickHaulLogger.warn("Transfer from siphoner failed", {
+            shipSymbol,
+            taskType: "HAUL",
+            sourceShipSymbol: siphoner.shipSymbol,
+            message: formatApiError(transferErr),
+          });
+          continue;
+        }
+
+        if (singleRunMode && !meta.singleRunCollectedCargo) {
+          updateFleetTaskMetadata(task.id, {
+            ...meta,
+            singleRunCollectedCargo: true,
+          });
+        }
+
+        const siphonerTask = getFleetTask(siphoner.siphonTaskId);
+        if (siphonerTask) {
+          const siphonMeta = JSON.parse(siphonerTask.metadata) as SiphonTaskMeta;
+          updateFleetTaskMetadata(siphonerTask.id, {
+            ...siphonMeta,
             waitingForHauler: false,
           });
         }
@@ -839,6 +746,155 @@ async function tickSiphon(
   const meta = JSON.parse(task.metadata) as SiphonTaskMeta;
   const client = createApiClient(ctx.token);
   const { symbol: shipSymbol } = ship;
+  const cargoTradeSymbols = ship.cargo.inventory
+    .filter((item) => item.symbol !== "FUEL" && item.units > 0)
+    .map((item) => item.symbol);
+
+  let contractDemandBySymbol = new Map<string, OutstandingContractDemand[]>();
+  if (meta.teamBaseContractWaypoint && cargoTradeSymbols.length > 0) {
+    const demand = await getOutstandingContractDemandByDestinationWaypoint({
+      client,
+      destinationWaypoint: meta.teamBaseContractWaypoint,
+    });
+    if (demand.error) {
+      tickShipLogger.warn("Failed to fetch contracts for team SIPHON policy", {
+        shipSymbol,
+        taskType: "SIPHON",
+        message: demand.error,
+      });
+      return "continue";
+    }
+    contractDemandBySymbol = demand.demandBySymbol;
+  }
+
+  const teamPolicy =
+    meta.teamBaseMarket && cargoTradeSymbols.length > 0
+      ? classifyMinerTeamCargo({
+          tradeSymbols: cargoTradeSymbols,
+          baseMarketWaypoint: meta.teamBaseMarket,
+          localDeliverableTermsBySymbol:
+            toTeamPolicyContractTermMap(contractDemandBySymbol),
+          resetDate: ctx.resetDate,
+        })
+      : null;
+
+  const jettisonTeamCargoSymbol = teamPolicy?.jettisonSymbols.find((symbol) =>
+    ship.cargo.inventory.some((item) => item.symbol === symbol && item.units > 0)
+  );
+  if (jettisonTeamCargoSymbol) {
+    const item = ship.cargo.inventory.find(
+      (cargoItem) =>
+        cargoItem.symbol === jettisonTeamCargoSymbol && cargoItem.units > 0
+    );
+    if (item) {
+      const jettison = await jettisonCargo(shipSymbol, item.symbol, item.units);
+      if (jettison.error) {
+        tickShipLogger.warn("Failed to jettison non-team cargo", {
+          shipSymbol,
+          taskType: "SIPHON",
+          tradeSymbol: item.symbol,
+          units: item.units,
+          message: jettison.error,
+        });
+      } else {
+        tickShipLogger.info("Jettisoned non-team cargo", {
+          shipSymbol,
+          taskType: "SIPHON",
+          tradeSymbol: item.symbol,
+          units: item.units,
+        });
+      }
+      return "continue";
+    }
+  }
+
+  if (meta.teamBaseContractWaypoint) {
+    const deliverable = pickDeliverableCargo({
+      inventory: ship.cargo.inventory,
+      demandBySymbol: contractDemandBySymbol,
+    });
+
+    if (deliverable) {
+      const routeStep = await executeTaskRouteStep({
+        ship,
+        client,
+        ctx,
+        taskId: task.id,
+        meta,
+        destinationWaypoint: meta.teamBaseContractWaypoint,
+        taskLabel: "SIPHON_DELIVER_CONTRACT",
+      });
+
+      if (routeStep !== "arrived") {
+        return routeStep;
+      }
+
+      clearTaskRouteStateIfPresent(task.id, meta);
+
+      if (ship.nav.status !== "DOCKED") {
+        const posture = await ensureShipStatusAtWaypoint({
+          ship,
+          client,
+          targetWaypoint: meta.teamBaseContractWaypoint,
+          desiredStatus: "DOCKED",
+          taskLabel: "SIPHON_DELIVER_CONTRACT",
+        });
+        return posture === "arrived" ? "continue" : posture;
+      }
+
+      const { error } = await client.POST("/my/contracts/{contractId}/deliver", {
+        params: { path: { contractId: deliverable.contractId } },
+        body: {
+          shipSymbol,
+          tradeSymbol: deliverable.tradeSymbol,
+          units: deliverable.units,
+        },
+      });
+      if (error) {
+        tickShipLogger.error("Team contract delivery failed", {
+          shipSymbol,
+          taskType: "SIPHON",
+          contractId: deliverable.contractId,
+          tradeSymbol: deliverable.tradeSymbol,
+          units: deliverable.units,
+          message: formatApiError(error),
+        });
+        return "failed";
+      }
+
+      ctx.onContractStateChanged?.();
+      updateTag("my-contracts");
+      updateTag("my-ships");
+      return "continue";
+    }
+  }
+
+  const nonFuelCargoUnits = ship.cargo.inventory
+    .filter((item) => item.symbol !== "FUEL")
+    .reduce((sum, item) => sum + item.units, 0);
+  const waitingSiphoners = getSiphonersAtWaypoint(meta.targetWaypoint, {
+    waitingOnly: true,
+  });
+
+  const canHoldForHauler =
+    Boolean(meta.haulerSymbol) &&
+    ((meta.haulerSymbol !== "PENDING_HAULER" && waitingSiphoners.length > 0) ||
+      nonFuelCargoUnits >= ship.cargo.capacity);
+  if (canHoldForHauler && !meta.waitingForHauler) {
+    updateFleetTaskMetadata(task.id, {
+      ...meta,
+      waitingForHauler: true,
+    });
+    return "continue";
+  }
+
+  if (meta.waitingForHauler) {
+    if (meta.haulerSymbol === "PENDING_HAULER" && nonFuelCargoUnits < ship.cargo.capacity) {
+      return "complete";
+    }
+    return "continue";
+  }
+
   const currentWaypoint = getCurrentWaypoint(ship, ctx);
   const decision = decideSiphonStep({
     ship,
@@ -919,91 +975,6 @@ async function tickSiphon(
   }
 }
 
-async function tickSurvey(
-  ship: Ship,
-  task: FleetTask,
-  ctx: TickContext
-): Promise<TickResult> {
-  const meta = JSON.parse(task.metadata) as SurveyTaskMeta;
-  const client = createApiClient(ctx.token);
-  const { symbol: shipSymbol } = ship;
-  const currentWaypoint = getCurrentWaypoint(ship, ctx);
-  const decision = decideSurveyStep({
-    ship,
-    meta,
-    cooldownRemaining: getCooldownRemaining(ship),
-    hasSurveyorMount: hasSurveyor(ship),
-    canSurveyAtWaypoint: currentWaypoint ? canSurvey(ship, currentWaypoint) : null,
-  });
-
-  switch (decision.kind) {
-    case "WAIT_IN_TRANSIT":
-      return "continue";
-
-    case "TRAVEL": {
-      const travel = await advanceTravelToWaypoint({
-        ship,
-        client,
-        ctx,
-        targetWaypoint: decision.targetWaypoint,
-        taskLabel: "SURVEY",
-      });
-      return travel === "arrived" ? "continue" : travel;
-    }
-
-    case "ENSURE_POSTURE": {
-      const posture = await ensureShipStatusAtWaypoint({
-        ship,
-        client,
-        targetWaypoint: decision.targetWaypoint,
-        desiredStatus: decision.desiredStatus,
-        taskLabel: "SURVEY",
-      });
-      return posture === "arrived" ? "continue" : posture;
-    }
-
-    case "WAIT_COOLDOWN":
-      return "continue";
-
-    case "FAIL_NO_SURVEYOR":
-      tickShipLogger.error("No surveyor mount - cannot SURVEY", {
-        shipSymbol,
-        taskType: "SURVEY",
-      });
-      return "failed";
-
-    case "FAIL_CANNOT_SURVEY":
-      tickShipLogger.error("Cannot survey at waypoint", {
-        shipSymbol,
-        taskType: "SURVEY",
-        waypointSymbol: ship.nav.waypointSymbol,
-      });
-      return "failed";
-
-    case "SURVEY": {
-      const response = await createSurvey(shipSymbol);
-      if (response.error) {
-        tickShipLogger.error("Survey error", {
-          shipSymbol,
-          taskType: "SURVEY",
-          message: response.error,
-        });
-        return "failed";
-      }
-
-      const cooldownSecs = response.cooldown?.remainingSeconds ?? 0;
-      if (cooldownSecs > 0) {
-        updateNextTickAt(shipSymbol, Date.now() + cooldownSecs * 1000);
-      }
-
-      return "complete";
-    }
-
-    default:
-      return "continue";
-  }
-}
-
 async function tickSell(
   ship: Ship,
   task: FleetTask,
@@ -1013,12 +984,126 @@ async function tickSell(
   const client = createApiClient(ctx.token);
   const { symbol: shipSymbol } = ship;
 
+  const cargoTradeSymbols = ship.cargo.inventory
+    .filter((item) => item.symbol !== "FUEL" && item.units > 0)
+    .map((item) => item.symbol);
+
+  let contractDemandBySymbol = new Map<string, OutstandingContractDemand[]>();
+  if (meta.teamBaseContractWaypoint && cargoTradeSymbols.length > 0) {
+    const demand = await getOutstandingContractDemandByDestinationWaypoint({
+      client,
+      destinationWaypoint: meta.teamBaseContractWaypoint,
+    });
+    if (demand.error) {
+      tickShipLogger.warn("Failed to fetch contracts for team SELL policy", {
+        shipSymbol,
+        taskType: "SELL",
+        message: demand.error,
+      });
+      return "continue";
+    }
+    contractDemandBySymbol = demand.demandBySymbol;
+  }
+
+  const teamPolicy =
+    meta.teamBaseMarket && cargoTradeSymbols.length > 0
+      ? classifyMinerTeamCargo({
+          tradeSymbols: cargoTradeSymbols,
+          baseMarketWaypoint: meta.teamBaseMarket,
+          localDeliverableTermsBySymbol:
+            toTeamPolicyContractTermMap(contractDemandBySymbol),
+          resetDate: ctx.resetDate,
+        })
+      : null;
+
+  const jettisonTeamCargoSymbol = teamPolicy?.jettisonSymbols.find((symbol) =>
+    ship.cargo.inventory.some((item) => item.symbol === symbol && item.units > 0)
+  );
+  if (jettisonTeamCargoSymbol) {
+    const item = ship.cargo.inventory.find(
+      (cargoItem) =>
+        cargoItem.symbol === jettisonTeamCargoSymbol && cargoItem.units > 0
+    );
+    if (item) {
+      const jettison = await jettisonCargo(shipSymbol, item.symbol, item.units);
+      if (jettison.error) {
+        tickShipLogger.warn("Failed to jettison non-team cargo", {
+          shipSymbol,
+          taskType: "SELL",
+          tradeSymbol: item.symbol,
+          units: item.units,
+          message: jettison.error,
+        });
+      } else {
+        tickShipLogger.info("Jettisoned non-team cargo", {
+          shipSymbol,
+          taskType: "SELL",
+          tradeSymbol: item.symbol,
+          units: item.units,
+        });
+      }
+      return "continue";
+    }
+  }
+
+  let tradeSymbols = meta.tradeSymbols;
+  let teamRefineSymbols: Set<string> | undefined;
+  if (teamPolicy) {
+    const allowedSellSymbols = new Set([
+      ...teamPolicy.refineSellSymbols,
+      ...teamPolicy.sellRawSymbols,
+    ]);
+    const nextTradeSymbols = meta.tradeSymbols ?? [...allowedSellSymbols];
+    tradeSymbols = nextTradeSymbols.filter((symbol) => allowedSellSymbols.has(symbol));
+    teamRefineSymbols = new Set(teamPolicy.refineThenSellSymbols);
+
+    if (
+      tradeSymbols.length === 0 &&
+      teamPolicy.deliverLocalSymbols.length > 0 &&
+      teamPolicy.jettisonSymbols.length === 0
+    ) {
+      return "complete";
+    }
+  }
+
   const decision = decideSellStep({
     ship,
     targetMarket: meta.targetMarket,
-    tradeSymbols: meta.tradeSymbols,
-    refineProduce: hasOreRefinery(ship) ? pickRefineProduce(ship) : null,
+    tradeSymbols,
+    refineProduce: hasOreRefinery(ship) || hasFuelRefinery(ship)
+      ? pickRefineProduceForSymbols(ship, teamRefineSymbols, {
+          allowOre: hasOreRefinery(ship),
+          allowFuel: hasFuelRefinery(ship),
+        })
+      : null,
   });
+
+  const routeDestination =
+    decision.kind === "TRAVEL"
+      ? decision.targetWaypoint
+      : decision.kind === "WAIT_IN_TRANSIT"
+      ? meta.routeState?.destinationWaypoint ?? meta.targetMarket
+      : ship.nav.waypointSymbol === meta.targetMarket
+      ? meta.targetMarket
+      : null;
+
+  if (routeDestination) {
+    const routeStep = await executeTaskRouteStep({
+      ship,
+      client,
+      ctx,
+      taskId: task.id,
+      meta,
+      destinationWaypoint: routeDestination,
+      taskLabel: "SELL",
+    });
+
+    if (routeStep !== "arrived") {
+      return routeStep;
+    }
+  } else if (decision.kind !== "WAIT_IN_TRANSIT") {
+    clearTaskRouteStateIfPresent(task.id, meta);
+  }
 
   switch (decision.kind) {
     case "WAIT_IN_TRANSIT":
@@ -1026,14 +1111,7 @@ async function tickSell(
       return "continue";
 
     case "TRAVEL": {
-      const travel = await advanceTravelToWaypoint({
-        ship,
-        client,
-        ctx,
-        targetWaypoint: decision.targetWaypoint,
-        taskLabel: "SELL",
-      });
-      return travel === "arrived" ? "continue" : travel;
+      return "continue";
     }
 
     case "ENSURE_POSTURE": {
@@ -1146,48 +1224,6 @@ async function tickSell(
   }
 }
 
-async function tickJettison(
-  ship: Ship,
-  task: FleetTask,
-  _ctx: TickContext
-): Promise<TickResult> {
-  const meta = JSON.parse(task.metadata) as JettisonTaskMeta;
-  const targetSet =
-    meta.tradeSymbols && meta.tradeSymbols.length > 0
-      ? new Set(meta.tradeSymbols)
-      : null;
-  const keepSet = new Set(meta.keepSymbols ?? []);
-
-  const nextItem = ship.cargo.inventory.find((item) => {
-    if (item.symbol === "FUEL") return false;
-    if (keepSet.has(item.symbol)) return false;
-    if (targetSet && !targetSet.has(item.symbol)) return false;
-    return item.units > 0;
-  });
-
-  if (!nextItem) return "complete";
-
-  const result = await jettisonCargo(ship.symbol, nextItem.symbol, nextItem.units);
-  if (result.error) {
-    tickJettisonLogger.error("Jettison error", {
-      shipSymbol: ship.symbol,
-      taskType: "JETTISON",
-      tradeSymbol: nextItem.symbol,
-      units: nextItem.units,
-      message: result.error,
-    });
-    return "failed";
-  }
-
-  tickJettisonLogger.info("Jettisoned cargo", {
-    shipSymbol: ship.symbol,
-    taskType: "JETTISON",
-    tradeSymbol: nextItem.symbol,
-    units: nextItem.units,
-  });
-  return "continue";
-}
-
 async function tickDeliverContract(
   ship: Ship,
   task: FleetTask,
@@ -1199,19 +1235,39 @@ async function tickDeliverContract(
 
   const decision = decideDeliverContractStep({ ship, meta });
 
+  const routeDestination =
+    decision.kind === "TRAVEL"
+      ? decision.targetWaypoint
+      : decision.kind === "WAIT_IN_TRANSIT"
+      ? meta.routeState?.destinationWaypoint ?? meta.destinationWaypoint
+      : ship.nav.waypointSymbol === meta.destinationWaypoint
+      ? meta.destinationWaypoint
+      : null;
+
+  if (routeDestination) {
+    const routeStep = await executeTaskRouteStep({
+      ship,
+      client,
+      ctx,
+      taskId: task.id,
+      meta,
+      destinationWaypoint: routeDestination,
+      taskLabel: "DELIVER_CONTRACT",
+    });
+
+    if (routeStep !== "arrived") {
+      return routeStep;
+    }
+  } else if (decision.kind !== "WAIT_IN_TRANSIT") {
+    clearTaskRouteStateIfPresent(task.id, meta);
+  }
+
   switch (decision.kind) {
     case "WAIT_IN_TRANSIT":
       return "continue";
 
     case "TRAVEL": {
-      const travel = await advanceTravelToWaypoint({
-        ship,
-        client,
-        ctx,
-        targetWaypoint: decision.targetWaypoint,
-        taskLabel: "DELIVER_CONTRACT",
-      });
-      return travel === "arrived" ? "continue" : travel;
+      return "continue";
     }
 
     case "ENSURE_POSTURE": {
@@ -1355,53 +1411,41 @@ async function tickRefuel(
     }
 
     case "REFUEL": {
+      const { error: cargoRefuelErr } = await client.POST(
+        "/my/ships/{shipSymbol}/refuel",
+        {
+          params: { path: { shipSymbol } },
+          body: { fromCargo: true },
+        }
+      );
+
+      if (!cargoRefuelErr) {
+        if (ship.nav.flightMode !== "CRUISE") {
+          await client.PATCH("/my/ships/{shipSymbol}/nav", {
+            params: { path: { shipSymbol } },
+            body: { flightMode: "CRUISE" },
+          });
+        }
+        updateTag("my-ships");
+        return "complete";
+      }
+
+      const cargoErr = extractApiErrorMeta(cargoRefuelErr);
+
       const { error } = await client.POST("/my/ships/{shipSymbol}/refuel", {
         params: { path: { shipSymbol } },
       });
       if (error) {
         const err = extractApiErrorMeta(error);
-        const hasFuelCargo = ship.cargo.inventory.some(
-          (item) => item.symbol === "FUEL" && item.units > 0
-        );
-
-        if (hasFuelCargo) {
-          const { error: cargoRefuelErr } = await client.POST(
-            "/my/ships/{shipSymbol}/refuel",
-            {
-              params: { path: { shipSymbol } },
-              body: { fromCargo: true },
-            }
-          );
-
-          if (!cargoRefuelErr) {
-            if (ship.nav.flightMode !== "CRUISE") {
-              await client.PATCH("/my/ships/{shipSymbol}/nav", {
-                params: { path: { shipSymbol } },
-                body: { flightMode: "CRUISE" },
-              });
-            }
-            updateTag("my-ships");
-            return "complete";
-          }
-
-          const fallbackErr = extractApiErrorMeta(cargoRefuelErr);
-          tickShipLogger.error("Refuel error (market + cargo fallback)", {
-            shipSymbol,
-            taskType: "REFUEL",
-            message: `${err.message}; ${fallbackErr.message}`,
-          });
-          return failedTick(
-            `REFUEL failed (market + cargo fallback): ${err.message}; ${fallbackErr.message}`,
-            fallbackErr.code ?? err.code
-          );
-        }
-
         tickShipLogger.error("Refuel error", {
           shipSymbol,
           taskType: "REFUEL",
-          message: err.message,
+          message: `${cargoErr.message}; ${err.message}`,
         });
-        return failedTick(`REFUEL failed: ${err.message}`, err.code);
+        return failedTick(
+          `REFUEL failed: ${cargoErr.message}; ${err.message}`,
+          err.code ?? cargoErr.code
+        );
       }
 
       if (ship.nav.flightMode !== "CRUISE") {
@@ -1413,64 +1457,6 @@ async function tickRefuel(
 
       updateTag("my-ships");
       updateTag("my-agent");
-      return "complete";
-    }
-
-    default:
-      return "continue";
-  }
-}
-
-async function tickRepair(
-  ship: Ship,
-  task: FleetTask,
-  ctx: TickContext
-): Promise<TickResult> {
-  const meta = JSON.parse(task.metadata) as RepairTaskMeta;
-  const client = createApiClient(ctx.token);
-  const { symbol: shipSymbol } = ship;
-
-  const decision = decideRepairStep({ ship, meta });
-
-  switch (decision.kind) {
-    case "WAIT_IN_TRANSIT":
-      return "continue";
-
-    case "TRAVEL": {
-      const travel = await advanceTravelToWaypoint({
-        ship,
-        client,
-        ctx,
-        targetWaypoint: decision.targetWaypoint,
-        taskLabel: "REPAIR",
-      });
-      return travel === "arrived" ? "continue" : travel;
-    }
-
-    case "ENSURE_POSTURE": {
-      const posture = await ensureShipStatusAtWaypoint({
-        ship,
-        client,
-        targetWaypoint: decision.targetWaypoint,
-        desiredStatus: decision.desiredStatus,
-        taskLabel: "REPAIR",
-      });
-      return posture === "arrived" ? "continue" : posture;
-    }
-
-    case "REPAIR": {
-      const { error } = await client.POST("/my/ships/{shipSymbol}/repair", {
-        params: { path: { shipSymbol } },
-      });
-      if (error) {
-        tickShipLogger.error("Repair error", {
-          shipSymbol,
-          taskType: "REPAIR",
-          message: formatApiError(error),
-        });
-        return "failed";
-      }
-      updateTag("my-ships");
       return "complete";
     }
 
@@ -1535,6 +1521,47 @@ async function tickAcquirePricingData(
     shipNavStatus: ship.nav.status,
   });
 
+  const normalizedMeta: AcquirePricingDataTaskMeta = {
+    route,
+    routeIndex,
+    singlePass:
+      "singlePass" in rawMeta && typeof rawMeta.singlePass === "boolean"
+        ? rawMeta.singlePass
+        : undefined,
+    routeState: "routeState" in rawMeta ? rawMeta.routeState : undefined,
+  };
+
+  const normalizedIndex =
+    route.length > 0 ? ((routeIndex % route.length) + route.length) % route.length : 0;
+  const activeRouteWaypoint = route[normalizedIndex]?.waypointSymbol;
+
+  const routeDestination =
+    decision.kind === "TRAVEL"
+      ? decision.targetWaypoint
+      : decision.kind === "WAIT_IN_TRANSIT"
+      ? normalizedMeta.routeState?.destinationWaypoint ?? activeRouteWaypoint ?? null
+      : decision.kind === "ENSURE_POSTURE" || decision.kind === "ACQUIRE_PRICING_DATA"
+      ? decision.targetWaypoint
+      : null;
+
+  if (routeDestination) {
+    const routeStep = await executeTaskRouteStep({
+      ship,
+      client,
+      ctx,
+      taskId: task.id,
+      meta: normalizedMeta,
+      destinationWaypoint: routeDestination,
+      taskLabel: "ACQUIRE_PRICING_DATA",
+    });
+
+    if (routeStep !== "arrived") {
+      return routeStep;
+    }
+  } else if (decision.kind !== "WAIT_IN_TRANSIT") {
+    clearTaskRouteStateIfPresent(task.id, normalizedMeta);
+  }
+
   switch (decision.kind) {
     case "WAIT_IN_TRANSIT":
       updateNextTickAt(ship.symbol, calcNextTickAt(ship));
@@ -1546,14 +1573,7 @@ async function tickAcquirePricingData(
     }
 
     case "TRAVEL": {
-      const travel = await advanceTravelToWaypoint({
-        ship,
-        client,
-        ctx,
-        targetWaypoint: decision.targetWaypoint,
-        taskLabel: "ACQUIRE_PRICING_DATA",
-      });
-      return travel === "arrived" ? "continue" : travel;
+      return "continue";
     }
 
     case "ENSURE_POSTURE": {
@@ -1568,8 +1588,6 @@ async function tickAcquirePricingData(
     }
 
     case "ACQUIRE_PRICING_DATA": {
-      const normalizedIndex =
-        route.length > 0 ? ((routeIndex % route.length) + route.length) % route.length : 0;
       const target =
         route[normalizedIndex] ??
         route.find((item) => item.waypointSymbol === decision.targetWaypoint);
@@ -1579,11 +1597,19 @@ async function tickAcquirePricingData(
       }
 
       if (target?.hasShipyard) {
-        await getShipyard(ctx.token, ship.nav.systemSymbol, decision.targetWaypoint);
+        await getLiveShipyard(
+          ctx.token,
+          ship.nav.systemSymbol,
+          decision.targetWaypoint,
+        );
+      }
+
+      if (shouldCompleteAcquirePricingDataSinglePass(normalizedMeta, decision.nextRouteIndex)) {
+        return "complete";
       }
 
       updateFleetTaskMetadata(task.id, {
-        route,
+        ...normalizedMeta,
         routeIndex: decision.nextRouteIndex,
       });
       updateTag("my-ships");
@@ -1601,66 +1627,6 @@ async function tickAcquirePricingData(
  * Travel to a shipyard and purchase a specific ship type.
  * Completes once the purchase succeeds; fails on API error.
  */
-async function tickPurchase(
-  ship: Ship,
-  task: FleetTask,
-  ctx: TickContext
-): Promise<TickResult> {
-  const meta = JSON.parse(task.metadata) as PurchaseTaskMeta;
-  const { targetShipyard, shipType } = meta;
-  const client = createApiClient(ctx.token);
-
-  const decision = decidePurchaseStep({ ship, meta });
-
-  switch (decision.kind) {
-    case "WAIT_IN_TRANSIT":
-      return "continue";
-
-    case "TRAVEL": {
-      const travel = await advanceTravelToWaypoint({
-        ship,
-        client,
-        ctx,
-        targetWaypoint: decision.targetWaypoint,
-        taskLabel: "PURCHASE",
-      });
-      return travel === "arrived" ? "continue" : travel;
-    }
-
-    case "ENSURE_POSTURE": {
-      const posture = await ensureShipStatusAtWaypoint({
-        ship,
-        client,
-        targetWaypoint: decision.targetWaypoint,
-        desiredStatus: decision.desiredStatus,
-        taskLabel: "PURCHASE",
-      });
-      return posture === "arrived" ? "continue" : posture;
-    }
-
-    case "PURCHASE": {
-      const result = await purchaseShip(
-        shipType as components["schemas"]["ShipType"],
-        targetShipyard
-      );
-      if (result.error) {
-        return failedTick(`PURCHASE ${shipType} failed: ${result.error}`);
-      }
-
-      tickPurchaseLogger.info("Purchased ship", {
-        shipSymbol: ship.symbol,
-        taskType: "PURCHASE",
-        shipType,
-        targetWaypoint: targetShipyard,
-      });
-      return "complete";
-    }
-
-    default:
-      return "continue";
-  }
-}
-
 // ─── Main export ───────────────────────────────────────────────────────────────
 
 /**
@@ -1688,7 +1654,7 @@ export async function tickShip(
       case "SIPHON":
         return await tickSiphon(ship, task, ctx);
       case "SURVEY":
-        return await tickSurvey(ship, task, ctx);
+        return await tickSurvey({ ship, task, ctx, getCurrentWaypoint });
       case "SELL":
         return await tickSell(ship, task, ctx);
       case "JETTISON":
@@ -1698,12 +1664,12 @@ export async function tickShip(
       case "REFUEL":
         return await tickRefuel(ship, task, ctx);
       case "REPAIR":
-        return await tickRepair(ship, task, ctx);
+        return await tickRepair({ ship, task, ctx });
       case "ACQUIRE_PRICING_DATA":
       case "SCAN_MARKET":
         return await tickAcquirePricingData(ship, task, ctx);
       case "PURCHASE":
-        return await tickPurchase(ship, task, ctx);
+        return await tickPurchase({ ship, task, ctx });
       default: {
         const exhaustiveCheck: never = task.type;
         tickShipLogger.error("Unknown task type", {

@@ -45,6 +45,7 @@ function pickReachableMode(params: {
   fromSymbol: string;
   toSymbol: string;
   availableFuel: number;
+  allowZeroFuelDrift: boolean;
   preferredFlightMode: FlightMode;
 }): FlightMode | null {
   const {
@@ -52,6 +53,7 @@ function pickReachableMode(params: {
     fromSymbol,
     toSymbol,
     availableFuel,
+    allowZeroFuelDrift,
     preferredFlightMode,
   } = params;
 
@@ -61,13 +63,20 @@ function pickReachableMode(params: {
     toSymbol,
     preferredFlightMode
   );
-  if (preferredFuel !== null && preferredFuel <= availableFuel) {
+  if (
+    preferredFuel !== null &&
+    (preferredFuel <= availableFuel ||
+      (allowZeroFuelDrift && preferredFlightMode === "DRIFT" && availableFuel === 0))
+  ) {
     return preferredFlightMode;
   }
 
   if (preferredFlightMode !== "DRIFT") {
     const driftFuel = estimateFuel(waypointBySymbol, fromSymbol, toSymbol, "DRIFT");
-    if (driftFuel !== null && driftFuel <= availableFuel) {
+    if (
+      driftFuel !== null &&
+      (driftFuel <= availableFuel || (allowZeroFuelDrift && availableFuel === 0))
+    ) {
       return "DRIFT";
     }
   }
@@ -97,6 +106,7 @@ export function planSameSystemRoute(params: PlanRouteParams): PlanSameSystemRout
     waypoints,
     fuelSourceWaypointSymbols,
   } = params;
+  const allowZeroFuelDrift = shipFuelCapacity === 0;
 
   const waypointBySymbol = new Map(waypoints.map((waypoint) => [waypoint.symbol, waypoint]));
   if (!waypointBySymbol.has(shipWaypointSymbol)) {
@@ -118,6 +128,7 @@ export function planSameSystemRoute(params: PlanRouteParams): PlanSameSystemRout
     fromSymbol: shipWaypointSymbol,
     toSymbol: destinationWaypoint,
     availableFuel: shipFuelCurrent,
+    allowZeroFuelDrift,
     preferredFlightMode: shipFlightMode,
   });
   if (directMode) {
@@ -143,6 +154,7 @@ export function planSameSystemRoute(params: PlanRouteParams): PlanSameSystemRout
       fromSymbol: shipWaypointSymbol,
       toSymbol: destinationWaypoint,
       availableFuel: shipFuelCapacity,
+      allowZeroFuelDrift,
       preferredFlightMode: shipFlightMode,
     });
 
@@ -181,6 +193,7 @@ export function planSameSystemRoute(params: PlanRouteParams): PlanSameSystemRout
       fromSymbol: shipWaypointSymbol,
       toSymbol: fuelSourceSymbol,
       availableFuel: shipFuelCurrent,
+      allowZeroFuelDrift,
       preferredFlightMode: shipFlightMode,
     });
     if (!approachMode) continue;
@@ -190,6 +203,7 @@ export function planSameSystemRoute(params: PlanRouteParams): PlanSameSystemRout
       fromSymbol: fuelSourceSymbol,
       toSymbol: destinationWaypoint,
       availableFuel: shipFuelCapacity,
+      allowZeroFuelDrift,
       preferredFlightMode: shipFlightMode,
     });
     if (!onwardMode) continue;

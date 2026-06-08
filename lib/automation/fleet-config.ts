@@ -60,6 +60,24 @@ export const CONDITION_LOW_THRESHOLD = 0.5;
  */
 export const CREDIT_RESERVE = 50_000;
 
+/**
+ * During BOOTSTRAP we allow more aggressive spending to accelerate fleet growth,
+ * but keep a small operating floor for fuel and emergency recovery.
+ */
+export const BOOTSTRAP_CREDIT_FLOOR = 10_000;
+
+/**
+ * Target dedicated producer ships per team before starting another new team.
+ * Applies to both MINER and SIPHON teams (MINER members or SIPHONER members).
+ */
+export const PRODUCERS_PER_TEAM_TARGET = 2;
+
+/**
+ * @deprecated Use PRODUCERS_PER_TEAM_TARGET. Kept as an alias to minimize
+ * churn in in-flight code and logs while team terminology is standardized.
+ */
+export const MINERS_PER_TEAM_TARGET = PRODUCERS_PER_TEAM_TARGET;
+
 // ─── Scout pricing intel ─────────────────────────────────────────────────────
 
 /**

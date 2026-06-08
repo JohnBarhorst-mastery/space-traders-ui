@@ -153,6 +153,7 @@ function RecentEvents({ events }: { events: CreditEvent[] }) {
             <th className="text-left px-3 py-2">Ship</th>
             <th className="text-left px-3 py-2">Type</th>
             <th className="text-left px-3 py-2">Trade Good</th>
+            <th className="text-left px-3 py-2">Location</th>
             <th className="text-right px-3 py-2">Units</th>
             <th className="text-right px-3 py-2">Delta</th>
             <th className="text-right px-3 py-2">Credits After</th>
@@ -165,6 +166,7 @@ function RecentEvents({ events }: { events: CreditEvent[] }) {
               <td className="px-3 py-2 font-mono text-xs text-zinc-200">{ev.shipSymbol}</td>
               <td className="px-3 py-2 font-mono text-xs text-zinc-300">{eventLabel(ev.eventType)}</td>
               <td className="px-3 py-2 font-mono text-xs text-zinc-300">{ev.tradeSymbol ?? "-"}</td>
+              <td className="px-3 py-2 font-mono text-xs text-zinc-300">{ev.waypointSymbol ?? "-"}</td>
               <td className="px-3 py-2 font-mono text-xs text-zinc-300 text-right">
                 {ev.units?.toLocaleString("en-US") ?? "-"}
               </td>

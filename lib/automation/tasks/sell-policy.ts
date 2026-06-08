@@ -28,6 +28,7 @@ export type SellDecision =
         | "PLATINUM"
         | "URANITE"
         | "MERITIUM"
+        | "FUEL"
       >;
     }
   | {
@@ -53,6 +54,7 @@ export function decideSellStep(params: {
     | "PLATINUM"
     | "URANITE"
     | "MERITIUM"
+    | "FUEL"
   > | null;
 }): SellDecision {
   const { ship, targetMarket, tradeSymbols, refineProduce } = params;

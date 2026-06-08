@@ -128,6 +128,7 @@ function dijkstraInSystem(
   const waypointMap = new Map<string, Waypoint>(
     waypoints.map((wp) => [wp.symbol, wp])
   );
+  const allowZeroFuelDrift = fuelCapacity === 0;
 
   const fuelSource = new Map<string, boolean>(
     waypoints.map((wp) => [wp.symbol, isFuelSource(wp, resetDate)])
@@ -185,14 +186,23 @@ function dijkstraInSystem(
 
       // Preferred mode
       const preferredFuel = calcFuelCost(dist2d, flightMode);
-      if (fuelLevel >= preferredFuel) {
+      if (
+        fuelLevel >= preferredFuel ||
+        (allowZeroFuelDrift && flightMode === "DRIFT" && fuelLevel === 0)
+      ) {
         modesWithCost.push([flightMode, preferredFuel]);
       }
 
       // DRIFT fallback — always 1 fuel, only if not already the preferred mode
-      if (flightMode !== "DRIFT" && fuelLevel >= 1) {
+      if (
+        flightMode !== "DRIFT" &&
+        (fuelLevel >= 1 || (allowZeroFuelDrift && fuelLevel === 0))
+      ) {
         modesWithCost.push(["DRIFT", 1]);
-      } else if (flightMode === "DRIFT" && fuelLevel >= 1) {
+      } else if (
+        flightMode === "DRIFT" &&
+        (fuelLevel >= 1 || (allowZeroFuelDrift && fuelLevel === 0))
+      ) {
         // Already included above if preferred
         if (modesWithCost.length === 0) {
           modesWithCost.push(["DRIFT", 1]);
@@ -200,11 +210,13 @@ function dijkstraInSystem(
       }
 
       for (const [mode, fuelNeeded] of modesWithCost) {
+        const consumedFuel =
+          allowZeroFuelDrift && mode === "DRIFT" && fuelLevel === 0 ? 0 : fuelNeeded;
         const travelSecs = calcTravelTime(dist2d, mode, engineSpeed);
         const newCost = currentCost + travelSecs;
         const newFuel = fuelSource.get(toWp.symbol)
           ? fuelCapacity
-          : fuelLevel - fuelNeeded;
+          : fuelLevel - consumedFuel;
 
         const newState: DijkState = {
           waypointSymbol: toWp.symbol,
@@ -218,7 +230,7 @@ function dijkstraInSystem(
             waypointSymbol: toWp.symbol,
             legType: "navigate",
             flightMode: mode,
-            fuelCost: fuelNeeded,
+            fuelCost: consumedFuel,
             travelSecs,
           };
           heap.push([

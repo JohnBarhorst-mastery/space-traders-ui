@@ -151,6 +151,36 @@ function createDb(): BetterSQLite3Database<typeof schema> {
       failure_backoff_until INTEGER
     );
 
+    CREATE TABLE IF NOT EXISTS fleet_teams (
+      id                      INTEGER PRIMARY KEY AUTOINCREMENT,
+      name                    TEXT    NOT NULL,
+      type                    TEXT    NOT NULL,
+      status                  TEXT    NOT NULL DEFAULT 'SETUP',
+      system_symbol           TEXT    NOT NULL,
+      base_market_waypoint    TEXT    NOT NULL,
+      base_contract_waypoint  TEXT,
+      primary_mining_waypoint TEXT    NOT NULL,
+      created_at              INTEGER NOT NULL,
+      updated_at              INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_fleet_teams_name
+      ON fleet_teams (name);
+    CREATE INDEX IF NOT EXISTS idx_fleet_teams_system
+      ON fleet_teams (system_symbol, type);
+
+    CREATE TABLE IF NOT EXISTS fleet_team_members (
+      id          INTEGER PRIMARY KEY AUTOINCREMENT,
+      team_id     INTEGER NOT NULL,
+      ship_symbol TEXT    NOT NULL,
+      member_role TEXT    NOT NULL,
+      created_at  INTEGER NOT NULL,
+      updated_at  INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_fleet_team_members_ship
+      ON fleet_team_members (ship_symbol);
+    CREATE INDEX IF NOT EXISTS idx_fleet_team_members_team
+      ON fleet_team_members (team_id, member_role);
+
     CREATE TABLE IF NOT EXISTS credit_events (
       id              INTEGER PRIMARY KEY AUTOINCREMENT,
       reset_date      TEXT    NOT NULL,

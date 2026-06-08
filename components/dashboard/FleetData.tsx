@@ -3,6 +3,7 @@ import FleetAutomationPanel from "@/components/dashboard/FleetAutomationPanel";
 import FleetLivePanel from "@/components/dashboard/FleetLivePanel";
 import type { DaemonState, ShipRole, FleetTask } from "@/lib/automation/types";
 import type { components } from "@/lib/api/types";
+import { ensureShipRoleDefaults } from "@/lib/db/fleet";
 
 // ─── Automation status fetch ──────────────────────────────────────────────────
 
@@ -13,7 +14,36 @@ interface AutomationStatus {
     automationEnabled: boolean;
     role: ShipRole;
     currentTask: FleetTask | null;
+    teamId?: number | null;
+    teamName?: string | null;
+    teamType?: string | null;
+    teamStatus?: string | null;
+    teamMemberRole?: string | null;
+    teamBaseMarketWaypoint?: string | null;
+    teamBaseContractWaypoint?: string | null;
+    teamPrimaryMiningWaypoint?: string | null;
+    teamIsFull?: boolean | null;
   }>;
+  teamSummaries?: Array<{
+    teamId: number;
+    teamName: string;
+    teamType: string;
+    teamStatus: string;
+    systemSymbol: string;
+    teamBaseMarketWaypoint: string;
+    teamPrimaryMiningWaypoint: string;
+    producersPerTeamTarget: number;
+    producerCount: number;
+    haulerCount: number;
+    missingProducers: number;
+    missingHauler: boolean;
+    isFull: boolean;
+  }>;
+  teamCapacity?: {
+    totalTeams: number;
+    fullTeams: number;
+    fillingTeams: number;
+  };
 }
 
 interface FleetLiveStatus {
@@ -23,6 +53,14 @@ interface FleetLiveStatus {
     automationEnabled: boolean;
     automationRole: ShipRole;
     currentTask: FleetTask | null;
+    teamId?: number | null;
+    teamName?: string | null;
+    teamType?: string | null;
+    teamStatus?: string | null;
+    teamMemberRole?: string | null;
+    teamBaseMarketWaypoint?: string | null;
+    teamBaseContractWaypoint?: string | null;
+    teamPrimaryMiningWaypoint?: string | null;
     idleTicks?: number;
     idleReasonCode?: string | null;
     idleSince?: number | null;
@@ -95,6 +133,8 @@ export default async function FleetData() {
     fetchAutomationStatus(),
     fetchLiveFleetStatus(),
   ]);
+
+  ensureShipRoleDefaults(ships.map((ship) => ship.symbol));
 
   const inTransit = ships.filter((s) => s.nav.status === "IN_TRANSIT").length;
   const docked    = ships.filter((s) => s.nav.status === "DOCKED").length;

@@ -4,12 +4,20 @@ import { getDaemonState } from "@/lib/automation/daemon-state";
 import { createApiClient } from "@/lib/api/client";
 import { formatApiError } from "@/lib/api/error";
 import { getServerResetDate } from "@/lib/api/queries/server-status";
-import { getFleetTasksForShip, getShipRoleRow } from "@/lib/db/fleet";
+import {
+  ensureShipRoleDefaults,
+  getFleetTasksForShip,
+  getShipRoleRow,
+} from "@/lib/db/fleet";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 import type { FleetTask, ShipRole } from "@/lib/automation/types";
 import type { components } from "@/lib/api/types";
 import { hasMiningLaser } from "@/lib/ship-capabilities";
 import { ensureAutomationLoopRunning, isAutomationLoopRunning } from "@/lib/automation/automation-loop";
+import {
+  getFleetTeamMembersByShips,
+  getFleetTeamsByIds,
+} from "@/lib/db/fleet-teams";
 
 type Ship = components["schemas"]["Ship"];
 
@@ -131,8 +139,15 @@ export async function GET() {
     }
 
     const ships = await fetchAllShips(token);
+    ensureShipRoleDefaults(ships.map((ship) => ship.symbol));
     const daemon = getDaemonState();
     const { resetDate } = await getServerResetDate();
+
+    const memberships = getFleetTeamMembersByShips(ships.map((ship) => ship.symbol));
+    const teamIds = [...new Set(memberships.map((m) => m.teamId))];
+    const teams = getFleetTeamsByIds(teamIds);
+    const teamById = new Map(teams.map((team) => [team.id, team]));
+    const memberByShip = new Map(memberships.map((member) => [member.shipSymbol, member]));
 
     const systems = new Set(ships.map((ship) => ship.nav.systemSymbol));
     const hasWaypointCacheBySystem = new Map<string, boolean>();
@@ -169,6 +184,9 @@ export async function GET() {
       const hasWaypointCache =
         hasWaypointCacheBySystem.get(ship.nav.systemSymbol) ?? false;
 
+      const membership = memberByShip.get(ship.symbol);
+      const team = membership ? teamById.get(membership.teamId) : null;
+
       const computedIdleReason = getIdleReason({
         ship,
         automationEnabled,
@@ -185,6 +203,14 @@ export async function GET() {
         automationEnabled,
         automationRole: (roleRow?.role ?? "IDLE") as ShipRole,
         currentTask,
+        teamId: team?.id ?? null,
+        teamName: team?.name ?? null,
+        teamType: team?.type ?? null,
+        teamStatus: team?.status ?? null,
+        teamMemberRole: membership?.memberRole ?? null,
+        teamBaseMarketWaypoint: team?.baseMarketWaypoint ?? null,
+        teamBaseContractWaypoint: team?.baseContractWaypoint ?? null,
+        teamPrimaryMiningWaypoint: team?.primaryMiningWaypoint ?? null,
         idleTicks,
         idleReasonCode,
         idleSince,

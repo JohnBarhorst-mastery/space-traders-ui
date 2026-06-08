@@ -13,6 +13,7 @@ import {
   hasGasProcessor,
   hasSurveyor,
   hasOreRefinery,
+  hasFuelRefinery,
   getCooldownRemaining,
 } from "@/lib/ship-capabilities";
 import type { components } from "@/lib/api/types";
@@ -86,6 +87,7 @@ const miningLaser = { symbol: "MOUNT_MINING_LASER_I", name: "", description: "",
 const gasSiphon = { symbol: "MOUNT_GAS_SIPHON_I", name: "", description: "", strength: 10, requirements: { crew: 0, power: 0 } };
 const gasProcessor = { symbol: "MODULE_GAS_PROCESSOR_I", name: "", description: "", capacity: 10, requirements: { crew: 0, power: 0, slots: 1 } };
 const oreRefinery = { symbol: "MODULE_ORE_REFINERY_I", name: "", description: "", capacity: 10, requirements: { crew: 0, power: 0, slots: 1 } };
+const fuelRefinery = { symbol: "MODULE_FUEL_REFINERY_I", name: "", description: "", capacity: 10, requirements: { crew: 0, power: 0, slots: 1 } };
 const surveyor = { symbol: "MOUNT_SURVEYOR_I", name: "", description: "", strength: 10, requirements: { crew: 0, power: 0 } };
 const marketplaceWaypoint = makeWaypoint({ type: "PLANET", traits: [{ symbol: "MARKETPLACE" }] });
 const asteroidWaypoint = makeWaypoint({ type: "ASTEROID" });
@@ -285,6 +287,18 @@ describe("hasOreRefinery", () => {
   });
   it("false when only gas processor module present", () => {
     expect(hasOreRefinery(makeShip({ modules: [gasProcessor] }))).toBe(false);
+  });
+});
+
+describe("hasFuelRefinery", () => {
+  it("true when ship has fuel refinery module", () => {
+    expect(hasFuelRefinery(makeShip({ modules: [fuelRefinery] }))).toBe(true);
+  });
+  it("false when no fuel refinery module", () => {
+    expect(hasFuelRefinery(makeShip({ modules: [] }))).toBe(false);
+  });
+  it("false when only ore refinery module present", () => {
+    expect(hasFuelRefinery(makeShip({ modules: [oreRefinery] }))).toBe(false);
   });
 });
 

@@ -4,6 +4,8 @@ import { createApiClient } from "@/lib/api/client";
 import { formatApiError } from "@/lib/api/error";
 import type { components } from "@/lib/api/types";
 import { safeRevalidateTag } from "@/lib/cache/safe-revalidate-tag";
+import { getServerResetDate } from "@/lib/api/queries/server-status";
+import { recordCreditEvent } from "@/lib/db/fleet";
 
 type ShipType = components["schemas"]["ShipType"];
 
@@ -34,10 +36,23 @@ export async function purchaseShip(
 ): Promise<ActionResult> {
   try {
     const client = createApiClient(getToken());
-    const { error } = await client.POST("/my/ships", {
+    const { data, error } = await client.POST("/my/ships", {
       body: { shipType, waypointSymbol },
     });
     if (error) return { error: formatApiError(error) };
+
+    const { resetDate } = await getServerResetDate();
+    recordCreditEvent({
+      resetDate: resetDate.toISOString(),
+      shipSymbol: data.data.ship.symbol,
+      eventType: "PURCHASE",
+      tradeSymbol: data.data.transaction.shipType,
+      units: 1,
+      creditDelta: -data.data.transaction.price,
+      creditsAfter: data.data.agent.credits,
+      waypointSymbol: data.data.transaction.waypointSymbol,
+    });
+
     updateTag("my-ships");
     updateTag("my-agent");
     updateTag(`shipyard-${waypointSymbol}`);

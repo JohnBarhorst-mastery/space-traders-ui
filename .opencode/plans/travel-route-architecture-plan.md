@@ -2,8 +2,8 @@
 
 ## Status
 
-- Planned
-- Not started
+- In progress
+- Core destination-task migration complete (Phases 1-4)
 
 ## Objective
 
@@ -93,6 +93,25 @@ Leave `MINE`, `SURVEY`, and `SIPHON` unchanged unless travel duplication remains
 1. Remove `runInPlaceTravelRefuel` and implicit refuel behavior from generic travel execution.
 2. Keep posture transitions only through `ENSURE_POSTURE` decisions.
 3. Keep planning only in planner module.
+
+## Implementation Progress
+
+- Added shared route state types in `lib/automation/types.ts` and threaded optional
+  `routeState` through destination-task metadata shapes.
+- Added pure planner and route-policy modules:
+  - `lib/automation/navigation/route-planner.ts`
+  - `lib/automation/navigation/route-policy.ts`
+- Migrated destination task travel execution in
+  `lib/automation/ship-state-machine.ts` to task-level route execution with
+  persisted metadata and explicit route actions:
+  - `ACQUIRE_PRICING_DATA`
+  - `SELL`
+  - `DELIVER_CONTRACT`
+  - `REPAIR`
+  - `PURCHASE`
+  - `HAUL`
+- Left existing mixed helper path in place only for unchanged non-destination
+  tasks (`MINE`, `SIPHON`, `SURVEY`) so migration remains incremental.
 
 ## Testing Plan
 

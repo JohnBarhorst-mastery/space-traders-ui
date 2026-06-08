@@ -22,18 +22,16 @@ type Shipyard = components["schemas"]["Shipyard"];
  *     - transactions[] — recent purchase history
  *     - modificationsFee — flat fee per mount/module slot modification
  *
- * Cached for a few minutes. Bust via updateTag(`shipyard-${waypointSymbol}`)
- * after purchases.
+ * Live shipyard fetch that is safe to call from background automation.
+ *
+ * This function intentionally does NOT use Next.js `cacheTag`/`cacheLife` APIs,
+ * because automation runs outside React "use cache" work units.
  */
-export async function getShipyard(
+export async function getLiveShipyard(
   token: string,
   systemSymbol: string,
   waypointSymbol: string
 ): Promise<Shipyard> {
-  "use cache";
-  cacheTag(`shipyard-${waypointSymbol}`);
-  cacheLife("minutes");
-
   const client = createApiClient(token);
 
   const { data, error } = await client.GET(
@@ -56,4 +54,20 @@ export async function getShipyard(
   }
 
   return data.data;
+}
+
+/**
+ * Cached shipyard fetch for RSC/UI paths.
+ * Bust via updateTag(`shipyard-${waypointSymbol}`) after shipyard mutations.
+ */
+export async function getShipyard(
+  token: string,
+  systemSymbol: string,
+  waypointSymbol: string
+): Promise<Shipyard> {
+  "use cache";
+  cacheTag(`shipyard-${waypointSymbol}`);
+  cacheLife("minutes");
+
+  return getLiveShipyard(token, systemSymbol, waypointSymbol);
 }

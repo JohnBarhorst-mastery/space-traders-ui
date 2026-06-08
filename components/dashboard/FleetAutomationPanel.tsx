@@ -18,6 +18,15 @@ interface AutomationShipEntry {
   automationEnabled: boolean;
   role: ShipRole;
   currentTask: FleetTask | null;
+  teamId?: number | null;
+  teamName?: string | null;
+  teamType?: string | null;
+  teamStatus?: string | null;
+  teamMemberRole?: string | null;
+  teamBaseMarketWaypoint?: string | null;
+  teamBaseContractWaypoint?: string | null;
+  teamPrimaryMiningWaypoint?: string | null;
+  teamIsFull?: boolean | null;
   idleTicks?: number;
   idleReasonCode?: string | null;
   lastFailureMessage?: string | null;
@@ -28,6 +37,26 @@ interface AutomationShipEntry {
 interface AutomationStatus {
   daemon: DaemonState;
   ships: AutomationShipEntry[];
+  teamSummaries?: Array<{
+    teamId: number;
+    teamName: string;
+    teamType: string;
+    teamStatus: string;
+    systemSymbol: string;
+    teamBaseMarketWaypoint: string;
+    teamPrimaryMiningWaypoint: string;
+    producersPerTeamTarget: number;
+    producerCount: number;
+    haulerCount: number;
+    missingProducers: number;
+    missingHauler: boolean;
+    isFull: boolean;
+  }>;
+  teamCapacity?: {
+    totalTeams: number;
+    fullTeams: number;
+    fillingTeams: number;
+  };
 }
 
 interface Props {
@@ -52,6 +81,8 @@ function describeTask(task: FleetTask): string {
         return "Jettisoning unsellable cargo";
       case "HAUL":
         return `Hauling ${meta.miningWaypoint} -> ${meta.sellMarket}`;
+      case "SIPHON":
+        return `Siphoning ${meta.depositSymbol ?? "any"} at ${meta.targetWaypoint}`;
       case "ACQUIRE_PRICING_DATA":
       case "SCAN_MARKET":
         return "Acquiring pricing data";
@@ -146,6 +177,7 @@ function DaemonBanner({
 const ROLE_STYLES: Record<ShipRole, string> = {
   COMMAND:  "text-amber-300  bg-amber-300/10  border border-amber-300/20",
   MINER:    "text-blue-400   bg-blue-400/10   border border-blue-400/20",
+  SIPHONER: "text-indigo-400 bg-indigo-400/10 border border-indigo-400/20",
   HAULER:   "text-purple-400 bg-purple-400/10 border border-purple-400/20",
   SURVEYOR: "text-cyan-400   bg-cyan-400/10   border border-cyan-400/20",
   SCOUT:    "text-teal-400   bg-teal-400/10   border border-teal-400/20",
@@ -167,6 +199,11 @@ function ShipAutomationRow({
   const role = entry?.role ?? "IDLE";
   const task = entry?.currentTask ?? null;
   const shortName = shipSymbol.split("-").slice(1).join("-");
+  const teamName = entry?.teamName ?? null;
+  const teamStatus = entry?.teamStatus ?? null;
+  const teamMemberRole = entry?.teamMemberRole ?? null;
+  const teamBase = entry?.teamBaseMarketWaypoint ?? null;
+  const teamIsFull = entry?.teamIsFull ?? null;
 
   return (
     <div className="flex items-center gap-3 px-4 py-3 rounded-lg bg-zinc-900 border border-zinc-700/50">
@@ -182,9 +219,36 @@ function ShipAutomationRow({
         {role}
       </span>
 
+      {teamName && (
+        <span className="font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full text-emerald-300 bg-emerald-300/10 border border-emerald-300/20 shrink-0">
+          {teamName}
+        </span>
+      )}
+
+      {teamStatus && (
+        <span className="font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full text-cyan-300 bg-cyan-300/10 border border-cyan-300/20 shrink-0">
+          {teamStatus}
+        </span>
+      )}
+
+      {teamName && teamIsFull !== null && (
+        <span
+          className={`font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full shrink-0 ${
+            teamIsFull
+              ? "text-emerald-300 bg-emerald-300/10 border border-emerald-300/20"
+              : "text-amber-300 bg-amber-300/10 border border-amber-300/20"
+          }`}
+        >
+          {teamIsFull ? "TEAM FULL" : "TEAM FILLING"}
+        </span>
+      )}
+
       {/* Current task */}
       <span className="font-mono text-xs text-zinc-400 flex-1 truncate">
         {task ? describeTask(task) : "—"}
+        {teamName && teamBase
+          ? ` | ${teamMemberRole ?? "MEMBER"} @ ${teamBase}`
+          : ""}
       </span>
 
       {/* Task status badge */}
@@ -227,6 +291,8 @@ export default function FleetAutomationPanel({
   const automatedCount = allShipSymbols.filter(
     (sym) => statusMap.get(sym)?.automationEnabled
   ).length;
+  const teamCapacity = status.teamCapacity;
+  const teamSummaries = status.teamSummaries ?? [];
 
   // ── Polling ───────────────────────────────────────────────────────────────
   const mountedRef = useRef(true);
@@ -345,6 +411,66 @@ export default function FleetAutomationPanel({
         onResume={handleResume}
         pending={daemonPending}
       />
+
+      {teamCapacity && (
+        <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 px-4 py-3 flex flex-wrap items-center gap-3">
+          <span className="font-mono text-[11px] tracking-widest uppercase text-green-400">
+            Team Capacity
+          </span>
+          <span className="font-mono text-xs px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-300 border border-zinc-700/50">
+            Total {teamCapacity.totalTeams}
+          </span>
+          <span className="font-mono text-xs px-2 py-0.5 rounded-full bg-emerald-300/10 text-emerald-300 border border-emerald-300/20">
+            Full {teamCapacity.fullTeams}
+          </span>
+          <span className="font-mono text-xs px-2 py-0.5 rounded-full bg-amber-300/10 text-amber-300 border border-amber-300/20">
+            Filling {teamCapacity.fillingTeams}
+          </span>
+        </div>
+      )}
+
+      {teamSummaries.length > 0 && (
+        <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 px-4 py-3">
+          <div className="flex flex-col gap-2">
+            {teamSummaries.map((team) => {
+              const producerPlural = team.teamType === "SIPHON" ? "siphoners" : "miners";
+              const producerSingular = team.teamType === "SIPHON" ? "siphoner" : "miner";
+
+              return (
+                <div
+                  key={team.teamId}
+                  className="flex flex-wrap items-center gap-2 font-mono text-[11px]"
+                >
+                  <span className="text-zinc-200">{team.teamName}</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full border tracking-widest uppercase ${
+                      team.isFull
+                        ? "text-emerald-300 bg-emerald-300/10 border-emerald-300/20"
+                        : "text-amber-300 bg-amber-300/10 border-amber-300/20"
+                    }`}
+                  >
+                    {team.isFull ? "FULL" : "FILLING"}
+                  </span>
+                  <span className="text-zinc-400">
+                    {producerPlural} {team.producerCount}/{team.producersPerTeamTarget}
+                  </span>
+                  <span className="text-zinc-400">haulers {team.haulerCount}/1</span>
+                  {!team.isFull && (
+                    <span className="text-amber-300/80">
+                      missing:{" "}
+                      {team.missingProducers > 0
+                        ? `${team.missingProducers} ${producerSingular}`
+                        : ""}
+                      {team.missingProducers > 0 && team.missingHauler ? ", " : ""}
+                      {team.missingHauler ? "1 hauler" : ""}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {/* ── Recent errors (collapsed after first item) ─────────────────── */}
       {status.daemon.recentErrors.length > 0 && (

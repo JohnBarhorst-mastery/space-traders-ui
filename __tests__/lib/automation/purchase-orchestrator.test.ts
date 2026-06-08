@@ -1,0 +1,117 @@
+import { describe, expect, it } from "vitest";
+
+import { __test_only } from "@/lib/automation/fleet-orchestrator/purchase";
+import type { components } from "@/lib/api/types";
+
+type Waypoint = components["schemas"]["Waypoint"];
+
+function makeWaypoint(params: {
+  symbol: string;
+  traits: Array<"MARKETPLACE" | "SHIPYARD">;
+}): Waypoint {
+  return {
+    symbol: params.symbol,
+    type: "ORBITAL_STATION",
+    systemSymbol: "X1-TEST",
+    x: 0,
+    y: 0,
+    orbitals: [],
+    traits: params.traits.map((symbol) => ({
+      symbol,
+      name: symbol,
+      description: symbol,
+    })),
+    isUnderConstruction: false,
+  };
+}
+
+describe("purchase orchestrator helpers", () => {
+  it("assigns command intel whenever shipyard intel is missing", () => {
+    expect(__test_only.shouldAssignCommandShipyardIntel(new Set())).toBe(false);
+    expect(__test_only.shouldAssignCommandShipyardIntel(new Set(["X1-TEST-A"]))).toBe(
+      true
+    );
+  });
+
+  it("builds deterministic command intel route for missing shipyards", () => {
+    const waypoints = [
+      makeWaypoint({ symbol: "X1-TEST-C", traits: ["SHIPYARD"] }),
+      makeWaypoint({ symbol: "X1-TEST-A", traits: ["SHIPYARD", "MARKETPLACE"] }),
+      makeWaypoint({ symbol: "X1-TEST-B", traits: ["SHIPYARD"] }),
+    ];
+
+    const route = __test_only.buildMissingShipyardIntelRoute(
+      waypoints,
+      new Set(["X1-TEST-B", "X1-TEST-A"])
+    );
+
+    expect(route).toEqual([
+      { waypointSymbol: "X1-TEST-A", hasMarket: true, hasShipyard: true },
+      { waypointSymbol: "X1-TEST-B", hasMarket: false, hasShipyard: true },
+    ]);
+  });
+
+  it("balances expansion target between miner and siphon progress", () => {
+    const miner = __test_only.summarizeTeamExpansionStatus({
+      teamType: "MINER",
+      maxTeams: 3,
+      fillStatuses: [
+        {
+          teamId: 1,
+          producerCount: 2,
+          haulerCount: 1,
+          missingProducers: 0,
+          missingHauler: false,
+          isFull: true,
+        },
+      ],
+    });
+
+    const siphon = __test_only.summarizeTeamExpansionStatus({
+      teamType: "SIPHON",
+      maxTeams: 3,
+      fillStatuses: [
+        {
+          teamId: 2,
+          producerCount: 1,
+          haulerCount: 1,
+          missingProducers: 1,
+          missingHauler: false,
+          isFull: false,
+        },
+      ],
+    });
+
+    expect(
+      __test_only.chooseNextExpansionTeamType({ miner, siphon })
+    ).toBe("SIPHON");
+  });
+
+  it("prioritizes hauler purchases while unfilled teams are missing haulers", () => {
+    const status = __test_only.summarizeTeamExpansionStatus({
+      teamType: "MINER",
+      maxTeams: 2,
+      fillStatuses: [
+        {
+          teamId: 1,
+          producerCount: 2,
+          haulerCount: 0,
+          missingProducers: 0,
+          missingHauler: true,
+          isFull: false,
+        },
+      ],
+    });
+
+    expect(
+      __test_only.buildPreferredShipTypesForExpansion({
+        status,
+        fallbackShipType: "SHIP_MINING_DRONE",
+      })
+    ).toEqual(["SHIP_LIGHT_HAULER", "SHIP_MINING_DRONE"]);
+  });
+
+  it("falls back to final purchase priority when fleet outgrows list", () => {
+    expect(__test_only.resolveFallbackShipType(999)).toBe("SHIP_SIPHON_DRONE");
+  });
+});

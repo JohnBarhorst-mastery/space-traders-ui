@@ -35,6 +35,7 @@ export type HaulDecision =
         | "PLATINUM"
         | "URANITE"
         | "MERITIUM"
+        | "FUEL"
       >;
     }
   | {
@@ -50,7 +51,7 @@ export type HaulDecision =
 export function decideHaulStep(params: {
   ship: Ship;
   meta: HaulTaskMeta;
-  waitingMinersCount: number;
+  waitingProducersCount: number;
   nonFuelCargoUnits: number;
   singleRunCollectedCargo: boolean;
   hasSellableCargo: boolean;
@@ -64,12 +65,13 @@ export function decideHaulStep(params: {
     | "PLATINUM"
     | "URANITE"
     | "MERITIUM"
+    | "FUEL"
   > | null;
 }): HaulDecision {
   const {
     ship,
     meta,
-    waitingMinersCount,
+    waitingProducersCount,
     nonFuelCargoUnits,
     singleRunCollectedCargo,
     hasSellableCargo,
@@ -86,7 +88,7 @@ export function decideHaulStep(params: {
     ship.cargo.capacity > 0 ? ship.cargo.units / ship.cargo.capacity : 0;
 
   const shouldSell =
-    cargoFraction >= 0.8 || (waitingMinersCount === 0 && ship.cargo.units > 0);
+    cargoFraction >= 0.8 || (waitingProducersCount === 0 && ship.cargo.units > 0);
 
   if (!shouldSell) {
     if (ship.nav.waypointSymbol !== meta.miningWaypoint) {
@@ -104,11 +106,11 @@ export function decideHaulStep(params: {
       };
     }
 
-    if (singleRunMode && waitingMinersCount === 0 && nonFuelCargoUnits === 0) {
+    if (singleRunMode && waitingProducersCount === 0 && nonFuelCargoUnits === 0) {
       return { kind: "COMPLETE" };
     }
 
-    if (waitingMinersCount > 0) {
+    if (waitingProducersCount > 0) {
       return { kind: "PICKUP_FROM_MINERS" };
     }
 

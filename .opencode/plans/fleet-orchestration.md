@@ -18,6 +18,11 @@ This document reflects the current automation architecture implemented in:
 - API client is centralized and rate-limit aware.
 - Contract state is cached in-memory with event-driven invalidation + TTL refresh.
 
+Team intent references:
+
+- MINER team contract: `/.opencode/plans/miner-team-system-plan.md`
+- SIPHON team contract: `/.opencode/plans/siphon-team-system-plan.md`
+
 ## Hierarchy (Role -> Task -> Action)
 
 - Role layer (strategic):
@@ -97,6 +102,12 @@ Target organization for future work:
 - Dedicated haulers include:
   - explicit role `HAULER`, and
   - threshold-qualified non-miner ships from fleet config.
+- BOOTSTRAP purchasing is phase-aware and uses a reduced credit floor
+  (`BOOTSTRAP_CREDIT_FLOOR`) to prioritize early fleet growth.
+- Team creation is fill-first:
+  - existing MINER teams are filled to target composition before new teams are
+    created,
+  - then new teams follow market saturation and profit-biased placement.
 
 ## Failure Telemetry and Backoff
 

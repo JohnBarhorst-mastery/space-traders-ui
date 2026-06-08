@@ -17,10 +17,46 @@ import type { components } from "@/lib/api/types";
 export type ShipRole =
   | "COMMAND"
   | "MINER"
+  | "SIPHONER"
   | "HAULER"
   | "SURVEYOR"
   | "IDLE"
   | "SCOUT";
+
+// ─── Fleet teams ──────────────────────────────────────────────────────────────
+
+export type FleetTeamType = "MINER" | "SIPHON";
+
+export type FleetTeamStatus = "SETUP" | "ACTIVE";
+
+export type FleetTeamMemberRole =
+  | "COMMAND"
+  | "MINER"
+  | "SIPHONER"
+  | "HAULER"
+  | "SCOUT";
+
+export interface FleetTeam {
+  id: number;
+  name: string;
+  type: FleetTeamType;
+  status: FleetTeamStatus;
+  systemSymbol: string;
+  baseMarketWaypoint: string;
+  baseContractWaypoint: string | null;
+  primaryMiningWaypoint: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface FleetTeamMember {
+  id: number;
+  teamId: number;
+  shipSymbol: string;
+  memberRole: FleetTeamMemberRole;
+  createdAt: number;
+  updatedAt: number;
+}
 
 // ─── Fleet task system ────────────────────────────────────────────────────────
 
@@ -112,6 +148,18 @@ export interface SiphonTaskMeta {
    * Undefined → siphon whatever comes out.
    */
   depositSymbol?: string;
+  /** Owning fleet team row id. */
+  teamId?: number;
+  /** Market waypoint where this team unloads/sells. */
+  teamBaseMarket?: string;
+  /** Optional local contract-delivery waypoint for this team. */
+  teamBaseContractWaypoint?: string;
+  /** Assigned hauler ship symbol for handoff mode. */
+  haulerSymbol?: string;
+  /** True when siphoner is full enough and waiting for hauler pickup. */
+  waitingForHauler?: boolean;
+  /** Optional persisted route plan for siphon support legs (e.g. contract delivery). */
+  routeState?: TaskRouteState;
 }
 
 export interface SurveyTaskMeta {
@@ -127,6 +175,12 @@ export interface SurveyTaskMeta {
 export interface MineTaskMeta {
   /** Waypoint symbol where extraction will take place. Same system only. */
   targetWaypoint: string;
+  /** Owning fleet team row id. */
+  teamId?: number;
+  /** Market waypoint where this team unloads/sells. */
+  teamBaseMarket?: string;
+  /** Optional local contract-delivery waypoint for this team. */
+  teamBaseContractWaypoint?: string;
   /**
    * Specific trade symbol to accumulate (e.g. "IRON_ORE").
    * Undefined → extract whatever comes out (highest-value strategy).
@@ -150,6 +204,12 @@ export interface HaulTaskMeta {
   miningWaypoint: string;
   /** Market waypoint where hauler sells collected cargo. */
   sellMarket: string;
+  /** Owning fleet team row id. */
+  teamId?: number;
+  /** Team base market waypoint (same as sellMarket for miner teams). */
+  teamBaseMarket?: string;
+  /** Optional local contract-delivery waypoint for this team. */
+  teamBaseContractWaypoint?: string;
   /**
    * When true, this is a finite haul cycle used for COMMAND fallback.
    * The task completes after pickup + unload so the orchestrator can re-evaluate
@@ -165,6 +225,12 @@ export interface HaulTaskMeta {
 export interface SellTaskMeta {
   /** Market waypoint to sell at. Same system only. */
   targetMarket: string;
+  /** Owning fleet team row id. */
+  teamId?: number;
+  /** Team base market waypoint for team-anchored sell tasks. */
+  teamBaseMarket?: string;
+  /** Optional local contract-delivery waypoint for this team. */
+  teamBaseContractWaypoint?: string;
   /**
    * Specific goods to sell. Undefined → sell everything currently in hold
    * (except FUEL, which is kept for travel).
@@ -221,6 +287,11 @@ export interface AcquirePricingDataTaskMeta {
   route: PricingDataRouteTarget[];
   /** Index into route — next waypoint to visit. */
   routeIndex: number;
+  /**
+   * When true, run a finite route pass and complete after one full loop.
+   * Used by COMMAND fallback intel collection to force quick re-evaluation.
+   */
+  singlePass?: boolean;
   /** Optional persisted route plan to the current pricing waypoint. */
   routeState?: TaskRouteState;
 }
@@ -231,6 +302,8 @@ export interface AcquirePricingDataTaskMeta {
 export interface LegacyScanMarketTaskMeta {
   waypointRotation: string[];
   rotationIndex: number;
+  /** Optional persisted route plan to the current legacy rotation waypoint. */
+  routeState?: TaskRouteState;
 }
 
 export interface PurchaseTaskMeta {

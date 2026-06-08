@@ -11,6 +11,7 @@ import type {
   ShipRole,
   ShipRoleRow,
   MineTaskMeta,
+  SiphonTaskMeta,
 } from "@/lib/automation/types";
 import {
   TASK_FAILURE_BACKOFF_BASE_MS,
@@ -248,7 +249,7 @@ export function upsertShipRole(
           ? updates.automationEnabled
             ? 1
             : 0
-          : (existing?.automationEnabled ?? 0),
+          : (existing?.automationEnabled ?? 1),
       updatedAt: now,
       idleTicks: updates.idleTicks ?? 0,
       idleReason: updates.idleReason ?? null,
@@ -276,6 +277,21 @@ export function getAutomatedShips(): string[] {
     .where(eq(shipRoles.automationEnabled, 1))
     .all();
   return rows.map((r) => r.shipSymbol);
+}
+
+/**
+ * Ensure every provided ship has a ship_roles row.
+ * Missing rows are inserted with automation enabled by default.
+ */
+export function ensureShipRoleDefaults(shipSymbols: string[]): void {
+  const uniqueSymbols = [...new Set(shipSymbols.filter(Boolean))];
+
+  for (const shipSymbol of uniqueSymbols) {
+    const row = getShipRoleRow(shipSymbol);
+    if (row) continue;
+
+    upsertShipRole(shipSymbol, { automationEnabled: true });
+  }
 }
 
 /** Enable automation for a ship (upserts the row). */
@@ -531,5 +547,65 @@ export function getMinersAtWaypoint(
       lastFailureAt: row.lastFailureAt ?? null,
       failureBackoffUntil: row.failureBackoffUntil ?? null,
       mineTaskId: row.mineTaskId,
+    }));
+}
+
+/**
+ * Return siphoner ship roles whose current SIPHON task is at the given waypoint.
+ * Optionally restrict to siphoners currently waiting for hauler pickup.
+ */
+export function getSiphonersAtWaypoint(
+  waypointSymbol: string,
+  opts?: { waitingOnly?: boolean }
+): Array<ShipRoleRow & { siphonTaskId: number }> {
+  const rows = db
+    .select({
+      shipSymbol: shipRoles.shipSymbol,
+      role: shipRoles.role,
+      currentTaskId: shipRoles.currentTaskId,
+      automationEnabled: shipRoles.automationEnabled,
+      updatedAt: shipRoles.updatedAt,
+      nextTickAt: shipRoles.nextTickAt,
+      idleTicks: shipRoles.idleTicks,
+      idleReason: shipRoles.idleReason,
+      idleSince: shipRoles.idleSince,
+      lastFailureKey: shipRoles.lastFailureKey,
+      lastFailureMessage: shipRoles.lastFailureMessage,
+      failureCount: shipRoles.failureCount,
+      lastFailureAt: shipRoles.lastFailureAt,
+      failureBackoffUntil: shipRoles.failureBackoffUntil,
+      siphonTaskId: fleetTasks.id,
+      metadata: fleetTasks.metadata,
+    })
+    .from(shipRoles)
+    .innerJoin(fleetTasks, eq(shipRoles.currentTaskId, fleetTasks.id))
+    .where(and(eq(shipRoles.role, "SIPHONER"), eq(fleetTasks.type, "SIPHON")))
+    .all();
+
+  const waitingOnly = opts?.waitingOnly ?? false;
+
+  return rows
+    .filter((row) => {
+      const meta = JSON.parse(row.metadata) as SiphonTaskMeta;
+      if (meta.targetWaypoint !== waypointSymbol) return false;
+      if (waitingOnly && !meta.waitingForHauler) return false;
+      return true;
+    })
+    .map((row) => ({
+      shipSymbol: row.shipSymbol,
+      role: row.role as ShipRole,
+      currentTaskId: row.currentTaskId ?? null,
+      automationEnabled: row.automationEnabled === 1,
+      updatedAt: row.updatedAt,
+      nextTickAt: row.nextTickAt,
+      idleTicks: row.idleTicks ?? 0,
+      idleReason: row.idleReason ?? null,
+      idleSince: row.idleSince ?? null,
+      lastFailureKey: row.lastFailureKey ?? null,
+      lastFailureMessage: row.lastFailureMessage ?? null,
+      failureCount: row.failureCount ?? 0,
+      lastFailureAt: row.lastFailureAt ?? null,
+      failureBackoffUntil: row.failureBackoffUntil ?? null,
+      siphonTaskId: row.siphonTaskId,
     }));
 }

@@ -4,6 +4,8 @@ import { updateTag } from "next/cache";
 import { createApiClient } from "@/lib/api/client";
 import { formatApiError } from "@/lib/api/error";
 import type { components } from "@/lib/api/types";
+import { getServerResetDate } from "@/lib/api/queries/server-status";
+import { recordCreditEvent } from "@/lib/db/fleet";
 
 type TradeSymbol = components["schemas"]["TradeSymbol"];
 
@@ -34,6 +36,18 @@ export async function purchaseCargo(
   );
 
   if (error) return { error: formatApiError(error) };
+
+  const { resetDate } = await getServerResetDate();
+  recordCreditEvent({
+    resetDate: resetDate.toISOString(),
+    shipSymbol,
+    eventType: "PURCHASE",
+    tradeSymbol,
+    units,
+    creditDelta: -data.data.transaction.totalPrice,
+    creditsAfter: data.data.agent.credits,
+    waypointSymbol: data.data.transaction.waypointSymbol,
+  });
 
   updateTag("my-ships");
   updateTag("my-agent"); // credits change

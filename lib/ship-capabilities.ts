@@ -225,6 +225,14 @@ export function hasOreRefinery(ship: Ship): boolean {
   return hasModule(ship, "MODULE_ORE_REFINERY");
 }
 
+/**
+ * Ship has a fuel refinery module installed (MODULE_FUEL_REFINERY_*).
+ * Used to gate refine-before-sell logic for hydrocarbon cargo.
+ */
+export function hasFuelRefinery(ship: Ship): boolean {
+  return hasModule(ship, "MODULE_FUEL_REFINERY");
+}
+
 // ─── Cooldown ─────────────────────────────────────────────────────────────────
 
 /**

@@ -8,6 +8,28 @@ OAS spec at project root: `space-traders-oas.json` (OpenAPI 3.0.1, 78 schemas, 6
 
 ## Completed
 
+### 10. Ship state machine refactor kickoff (incremental)
+- Started incremental migration from monolith file to directory module structure
+- Moved `lib/automation/ship-state-machine.ts` -> `lib/automation/ship-state-machine/index.ts`
+- Added local shared type module: `lib/automation/ship-state-machine/types.ts`
+- Extracted first shared helper modules:
+  - `lib/automation/ship-state-machine/shared/api-errors.ts`
+  - `lib/automation/ship-state-machine/shared/route-state.ts`
+  - `lib/automation/ship-state-machine/shared/timing.ts`
+  - `lib/automation/ship-state-machine/shared/refining.ts`
+  - `lib/automation/ship-state-machine/shared/contracts.ts`
+- Extracted shared navigation + waypoint/tag helpers:
+  - `lib/automation/ship-state-machine/shared/navigation.ts`
+  - `lib/automation/ship-state-machine/shared/waypoints.ts`
+  - `lib/automation/ship-state-machine/shared/update-tag.ts`
+- Extracted low-risk task handlers to `tasks/` modules:
+  - `lib/automation/ship-state-machine/tasks/jettison.ts`
+  - `lib/automation/ship-state-machine/tasks/survey.ts`
+  - `lib/automation/ship-state-machine/tasks/repair.ts`
+  - `lib/automation/ship-state-machine/tasks/purchase.ts`
+- Preserved public import path compatibility (`@/lib/automation/ship-state-machine`) to avoid orchestrator call-site changes
+- Added detailed phase plan and progress log in `.opencode/plans/ship-state-machine-refactor-plan.md`
+
 ### 1. Type generation
 - Installed `openapi-typescript` as devDependency
 - Added `"codegen": "openapi-typescript space-traders-oas.json -o lib/api/types.ts"` script
@@ -25,6 +47,19 @@ OAS spec at project root: `space-traders-oas.json` (OpenAPI 3.0.1, 78 schemas, 6
 - `components/dashboard/AgentData.tsx` — async Server Component; parallel fetch agent + account
 - Real stat cards: callsign, credits, HQ, ships, faction badge, account details
 - `components/dashboard/AgentPanelSkeleton.tsx` — skeleton fallback
+
+### 3a. Shipyard cache-boundary fix (automation crash)
+- Root cause: automation tick (`tickAcquirePricingData`) called `getShipyard`, which used
+  `cacheTag`/`cacheLife` and intermittently executed outside a React `"use cache"` work unit,
+  throwing `cacheTag() can only be called inside a "use cache" function.`
+- `lib/api/queries/shipyard.ts` split into:
+  - `getLiveShipyard(...)` (uncached, background-safe; still persists SQLite snapshot)
+  - `getShipyard(...)` (`"use cache"` wrapper for RSC/UI reads)
+- `lib/automation/ship-state-machine.ts` now calls `getLiveShipyard(...)` in
+  `tickAcquirePricingData` so automation never touches Next cache APIs.
+- `AGENTS.md` updated with **Next Cache Boundaries (Automation)** guidance.
+- `.opencode/ARCHITECTURE.md` updated with the `getXxx/getLiveXxx` split pattern and explicit
+  prohibition on using `cacheTag`/`cacheLife` in automation/background paths.
 
 ### 4. Contracts tab — full implementation
 - `lib/api/queries/contracts.ts` — `getMyContracts` with `'use cache'`, `cacheTag('my-contracts')`
@@ -879,7 +914,221 @@ All functions use `try/catch` with `return { error: String(err) }` (DB ops, not 
 
 **Validation:**
 - `npm run build` ✅
+
+### 46. COMMAND purchase strategy: alternating MINER/SIPHON team expansion
+
+**Goal:** Make COMMAND ship purchases team-aware in single-system play by
+balancing MINER and SIPHON progression (fill existing teams first, then expand
+market saturation), instead of relying only on static fleet-size indexing.
+
+**Modified files:**
+- `lib/automation/fleet-orchestrator/purchase.ts`
+  - Added team expansion status modeling for `MINER` and `SIPHON` using:
+    - in-system team counts,
+    - team fill statuses (`evaluateTeamFillStatuses`),
+    - per-type saturation caps from ranked base candidates.
+  - Added helper selectors:
+    - `summarizeTeamExpansionStatus(...)`
+    - `chooseNextExpansionTeamType(...)`
+    - `buildPreferredShipTypesForExpansion(...)`
+    - `resolveFallbackShipType(...)`
+  - Purchase selection now:
+    1. computes actionable expansion demand for MINER vs SIPHON,
+    2. picks the less-complete actionable type,
+    3. prefers producer/hauler hulls to fill that type,
+    4. falls back to configured `PURCHASE_PRIORITY` when needed.
+  - Shipyard listing matching now selects first available hull from the preferred
+    sequence instead of hard-failing on one static target type.
+  - Purchase logs now include `expansionTarget` and `preferredShipTypes`.
+
+- `__tests__/lib/automation/purchase-orchestrator.test.ts`
+  - Added helper-level coverage for:
+    - MINER/SIPHON balancing decision,
+    - missing-hauler preference ordering,
+    - fallback ship-type resolution beyond priority list length.
+
+**Validation:**
+- `npx vitest run __tests__/lib/automation/purchase-orchestrator.test.ts` ✅ (5/5)
+- `npx tsc --noEmit` ✅
+
+### 44. COMMAND shipyard-intel fallback for system-only fleet expansion
+
+**Goal:** Ensure COMMAND prioritizes shipyard intel collection when fleet expansion needs ships but shipyard snapshots are missing, instead of defaulting into HAUL fallback.
+
+**Modified files:**
+- `lib/automation/fleet-orchestrator/purchase.ts`
+  - Added shipyard snapshot awareness via `getLatestShipyardSnapshotsForWaypoints(...)`.
+  - Added COMMAND intel gating helper logic:
+    - `buildMissingShipyardIntelRoute(...)`
+    - `isMissingShipyardIntelCoveredByScout(...)`
+    - `shouldAssignCommandShipyardIntel(...)`
+  - New behavior: when `PURCHASE_PRIORITY` indicates we still need ships and local shipyard snapshots are missing, COMMAND gets a high-priority `ACQUIRE_PRICING_DATA` task with `singlePass: true` (system-only route) unless a scout/probe already covers those shipyards.
+  - Purchase flow now fetches shipyard details with `getLiveShipyard(...)` (background-safe + persists snapshots).
+  - Exported `__test_only` helpers for focused orchestration tests.
+
+- `lib/automation/types.ts`
+  - Extended `AcquirePricingDataTaskMeta` with optional `singlePass?: boolean` for finite route runs.
+
+- `lib/automation/tasks/scan-market-policy.ts`
+  - Added `shouldCompleteAcquirePricingDataSinglePass(...)` helper.
+
+- `lib/automation/ship-state-machine.ts`
+  - Preserves and carries `singlePass` through normalized pricing metadata.
+  - Completes `ACQUIRE_PRICING_DATA` task after one full loop when `singlePass` is enabled.
+
+**New tests:**
+- `__tests__/lib/automation/purchase-orchestrator.test.ts`
+  - Covers command-intel assignment predicate and deterministic missing-shipyard route build.
+- `__tests__/lib/automation/acquire-pricing-single-pass.test.ts`
+  - Covers single-pass completion behavior through policy helper.
+
+### 45. COMMAND hard-priority preemption over HAUL for missing shipyard intel
+
+**Goal:** Make fleet expansion truly highest priority by forcing COMMAND to gather missing shipyard intel (and then purchase) even when probes/scouts have long routes and COMMAND is currently hauling.
+
+**Modified files:**
+- `lib/automation/fleet-orchestrator/purchase.ts`
+  - Removed scout/probe coverage gate from command-intel assignment.
+  - `shouldAssignCommandShipyardIntel(...)` now triggers whenever any local shipyard snapshot is missing.
+  - Added `preemptCommandHaulTask(...)` helper and now preempts active COMMAND `HAUL` tasks by failing them before assigning:
+    - `ACQUIRE_PRICING_DATA` (`singlePass: true`) for missing shipyard intel.
+    - `PURCHASE` when affordable and eligible.
+  - Preserves guard that COMMAND does **not** preempt non-HAUL tasks (e.g. REFUEL/REPAIR/PURCHASE itself).
+
+- `__tests__/lib/automation/purchase-orchestrator.test.ts`
+  - Updated predicate test to assert missing-intel-only behavior (independent of scout coverage).
+
+**Validation:**
+- `npm test -- __tests__/lib/automation/purchase-orchestrator.test.ts __tests__/lib/automation/acquire-pricing-single-pass.test.ts` ✅ (5/5)
+- `npm run build` ✅
+
+
+### SIPHON team haul pickup parity (waiting producer count)
+
+**Goal:** Ensure HAUL pickup-phase behavior for SIPHON teams treats waiting
+SIPHONERs as first-class producers in sell/pickup decisions.
+
+**Modified files:**
+- `lib/automation/tasks/haul-policy.ts`
+  - Renamed policy input from `waitingMinersCount` to
+    `waitingProducersCount` to reflect role-agnostic producer intent.
+  - Updated pickup/sell decision checks to use producer count semantics.
+- `lib/automation/ship-state-machine.ts`
+  - `tickHaul(...)` now computes waiting producer count as
+    `waitingMiners + waitingSiphoners` before calling `decideHaulStep(...)`.
+  - Reuses the same pre-fetched `waitingSiphoners` list during
+    `PICKUP_FROM_MINERS` execution to avoid duplicate reads.
+- `__tests__/lib/automation/haul-policy.test.ts`
+  - Updated decision input names to match the producer-count contract.
+- `.opencode/plans/siphon-team-system-plan.md`
+  - Documented that HAUL pickup readiness is based on all waiting producers
+    (MINER + SIPHONER).
+
+**Validation:**
+- `npx vitest run __tests__/lib/automation/haul-policy.test.ts __tests__/lib/automation/siphon-policy.test.ts` ✅ (18/18)
+- `npx tsc --noEmit` ✅
+
+### 44. Zero-capacity scout DRIFT routing fix
+
+**Goal:** Unblock `ACQUIRE_PRICING_DATA` travel for scout/probe ships with
+`fuel.capacity === 0` while preserving normal refuel/cruise behavior for ships
+that can carry fuel.
+
+**Modified files:**
+- `lib/automation/navigation/route-planner.ts`
+  - Added `allowZeroFuelDrift` route-planning flag (`shipFuelCapacity === 0`).
+  - Updated direct-leg and refuel-stop mode selection to allow DRIFT at
+    `availableFuel === 0` only when `allowZeroFuelDrift` is true.
+- `lib/routing.ts`
+  - Updated same-system Dijkstra mode expansion to allow DRIFT edges from
+    zero-fuel states only for capacity-0 ships.
+  - Ensured the simulated edge fuel consumption is `0` for that special-case
+    DRIFT leg so route summaries remain accurate.
+- `__tests__/lib/automation/route-planner.test.ts`
+  - Added coverage proving a capacity-0 ship at 0 fuel gets a direct DRIFT
+    route.
+  - Tightened blocked-route test to assert normal-capacity ships at 0 fuel
+    still block when no reachable refuel stop exists.
+
+**Validation:**
+- `npm test -- __tests__/lib/automation/route-planner.test.ts` ✅ (6/6)
+- `npm test -- __tests__/lib/automation/route-planner.test.ts __tests__/lib/nav-estimates.test.ts` ✅ (19/19)
+
+### 45. Default all ships to automation ON
+
+**Goal:** Make automation opt-out instead of opt-in so new ships and existing
+ships without a `ship_roles` row are automatically managed.
+
+**Modified files:**
+- `lib/db/fleet.ts`
+  - Changed `upsertShipRole(...)` insert fallback so missing
+    `automationEnabled` defaults to enabled (`1`) instead of disabled (`0`).
+  - Added `ensureShipRoleDefaults(shipSymbols)` helper that backfills missing
+    `ship_roles` rows with `automationEnabled: true`.
+- `lib/automation/fleet-orchestrator.ts`
+  - Added `ensureShipRoleDefaults(...)` at start of `tick(...)` so ships fetched
+    by the loop are immediately enrolled in automation by default.
+- `app/api/fleet/live/route.ts`
+  - Added `ensureShipRoleDefaults(...)` after live ship fetch so dashboard/live
+    reads also self-heal missing role rows and reflect AUTO ON defaults.
+- `components/dashboard/FleetData.tsx`
+  - Added `ensureShipRoleDefaults(...)` during server-rendered dashboard data
+    load to keep UI defaults aligned when opening the fleet page.
+
+**Validation:**
+- `npm run build` ✅
 - `npm run lint` ⚠️ shows pre-existing unrelated repo lint issues (no new nav-related build blockers)
+
+### 46. Fleet orchestrator directory refactor (balanced split)
+
+**Goal:** Break up `lib/automation/fleet-orchestrator.ts` into a dedicated
+directory with focused modules while preserving external imports and runtime behavior.
+
+**New files:**
+- `lib/automation/fleet-orchestrator.ts`
+  - Compatibility shim that re-exports from the new directory entrypoint.
+- `lib/automation/fleet-orchestrator/types.ts`
+  - Shared local orchestrator types (`Ship`, `Waypoint`, contract/team context types, `GamePhase`).
+- `lib/automation/fleet-orchestrator/pricing-route.ts`
+  - Extracted pricing route helpers: `buildPricingDataTargets`, `partitionPricingRoute`.
+- `lib/automation/fleet-orchestrator/helpers.ts`
+  - Extracted utility/key helpers: task failure parsing, sell/purchase failure keys, waypoint-system parse.
+- `lib/automation/fleet-orchestrator/state.ts`
+  - Extracted module-level singleton state for eval tick counter + contract snapshot cache.
+- `lib/automation/fleet-orchestrator/team-sync.ts`
+  - Extracted MINER/SIPHON team synchronization flows.
+- `lib/automation/fleet-orchestrator/phase.ts`
+  - Extracted phase detection logic.
+- `lib/automation/fleet-orchestrator/contracts.ts`
+  - Extracted contract snapshot/term/evaluation flows.
+- `lib/automation/fleet-orchestrator/tick-ships.ts`
+  - Extracted ship task tick progression and failure bookkeeping.
+- `lib/automation/fleet-orchestrator/maintenance.ts`
+  - Extracted maintenance preemption flow.
+- `lib/automation/fleet-orchestrator/waypoint-cache.ts`
+  - Extracted waypoint prewarm flow.
+- `lib/automation/fleet-orchestrator/scout-assignment.ts`
+  - Extracted scout pricing-route assignment + scout fallback assignment.
+- `lib/automation/fleet-orchestrator/purchase.ts`
+  - Extracted purchase assignment flow.
+- `lib/automation/fleet-orchestrator/task-assigners.ts`
+  - Extracted task creation/assignment helpers (deliver, mine, siphon, survey, sell, jettison, hold-for-hauler).
+
+**Modified files:**
+- `lib/automation/fleet-orchestrator/index.ts`
+  - Previous monolith moved into directory entrypoint and rewired to delegate to new modules.
+  - Preserved public API (`FleetOrchestrator`, `__test_only`).
+  - Reduced direct responsibilities to orchestration coordination + remaining high-coupling assignment flow.
+
+**Compatibility notes:**
+- Existing imports remain valid:
+  - `@/lib/automation/fleet-orchestrator` (automation loop)
+  - `@/lib/automation/fleet-orchestrator` `__test_only` (pricing route test)
+
+**Validation:**
+- `npx tsc --noEmit` ✅
+- `npx eslint "lib/automation/fleet-orchestrator/index.ts" "lib/automation/fleet-orchestrator/*.ts"` ✅
+- `npm test -- __tests__/lib/automation/pricing-route.test.ts` ✅ (3/3)
 
 ### 25. Markets/Shipyards hubs backed by discovered waypoints + SQLite snapshots
 
@@ -1319,6 +1568,65 @@ All functions use `try/catch` with `return { error: String(err) }` (DB ops, not 
 **Execution status:**
 - Planning only; no implementation work started from this plan.
 
+### 38. Route execution migrated to task-level route state (orc/role/task alignment)
+
+**Goal:** Implement the planned route architecture so destination tasks own deterministic route progression (including refuel stops) under the role->task->action model, with one explicit route action per tick.
+
+**New files:**
+- `lib/automation/navigation/route-planner.ts`
+  - Added pure same-system route planner with explicit leg modeling.
+  - Emits persisted route state with `NAVIGATE` and `REFUEL_STOP` legs.
+  - Selects reachable direct leg (including `DRIFT` fallback) or best refuel-stop route.
+- `lib/automation/navigation/route-policy.ts`
+  - Added pure route progression policy producing explicit route decisions:
+    - `WAIT_IN_TRANSIT`
+    - `PLAN_ROUTE`
+    - `ENSURE_POSTURE`
+    - `SET_FLIGHT_MODE`
+    - `NAVIGATE`
+    - `REFUEL`
+    - `ARRIVED`
+    - `FAIL_BLOCKED`
+- `__tests__/lib/automation/route-planner.test.ts`
+  - Added direct-leg, drift, refuel-stop, in-place refuel-stop, and blocked-route coverage.
+- `__tests__/lib/automation/route-policy.test.ts`
+  - Added ETA wait, plan-route, posture, flight-mode, navigate, refuel-stop, and arrival progression coverage.
+
+**Modified files:**
+- `lib/automation/types.ts`
+  - Added shared route model types:
+    - `TaskRouteLegType`
+    - `TaskRouteLeg`
+    - `TaskRouteState`
+  - Added optional `routeState` metadata to destination tasks:
+    - `AcquirePricingDataTaskMeta`
+    - `SellTaskMeta`
+    - `DeliverContractMeta`
+    - `RepairTaskMeta`
+    - `PurchaseTaskMeta`
+    - `HaulTaskMeta`
+    - `LegacyScanMarketTaskMeta`
+- `lib/automation/ship-state-machine.ts`
+  - Removed mixed-leg planning/refuel side effects from generic `advanceTravelToWaypoint(...)`; it now performs movement-only navigation.
+  - Added shared route executor integration that:
+    - plans and persists route state in task metadata
+    - executes one explicit route action per tick
+    - updates `nextTickAt` on transit waits using ETA
+  - Migrated destination task handlers to route-state execution path:
+    - `tickAcquirePricingData`
+    - `tickSell`
+    - `tickDeliverContract`
+    - `tickRepair`
+    - `tickPurchase`
+    - `tickHaul`
+  - Keeps unchanged non-destination task flow (`MINE`, `SIPHON`, `SURVEY`) on existing travel helper as incremental fallback.
+- `.opencode/plans/travel-route-architecture-plan.md`
+  - Updated status and progress notes to reflect migration completion for core destination tasks.
+
+**Validation:**
+- `npm test -- __tests__/lib/automation/route-policy.test.ts __tests__/lib/automation/route-planner.test.ts __tests__/lib/automation/scan-market-policy.test.ts __tests__/lib/automation/sell-policy.test.ts __tests__/lib/automation/deliver-contract-policy.test.ts __tests__/lib/automation/repair-policy.test.ts __tests__/lib/automation/purchase-policy.test.ts __tests__/lib/automation/haul-policy.test.ts` ✅ (8 files, 52 tests)
+- `npm run build` ✅
+
 ### 35. Automation structured logger + agent logging guidance
 
 **Goal:** Centralize automation logging behind a reusable helper so log formatting and transport can evolve without touching every task/orchestrator call site.
@@ -1387,3 +1695,245 @@ All functions use `try/catch` with `return { error: String(err) }` (DB ops, not 
   - Type casts use `as unknown as FleetTask` to bridge Drizzle's `string` column inference to the narrower union types in `lib/automation/types.ts`
 
 **Build:** `✓ tsc --noEmit` — zero type errors.
+
+### 36. Revenue ledger expansion — purchase events + location column
+
+**Goal:** Include purchase spend in Revenue so bottom-line reflects both inflows and outflows, and show transaction waypoint directly in Recent Events.
+
+**Modified files:**
+- `components/dashboard/RevenueData.tsx`
+  - Added `Location` column to the Recent Events table.
+  - Renders `waypointSymbol` (fallback `-`) per event row.
+- `lib/actions/market.ts`
+  - Added credit ledger recording for cargo purchases (`eventType: "PURCHASE"`).
+  - Persists negative `creditDelta`, `creditsAfter`, and market `waypointSymbol` using `recordCreditEvent`.
+  - Uses current reset date from `getServerResetDate()` for ledger partitioning.
+- `lib/actions/shipyard.ts`
+  - Added credit ledger recording for ship purchases (`eventType: "PURCHASE"`).
+  - Persists negative `creditDelta`, `creditsAfter`, and shipyard `waypointSymbol` from purchase transaction.
+  - Stores purchased ship type in `tradeSymbol` and `units: 1` for consistency in the Revenue table.
+
+**Notes:**
+- Existing `credit_events` schema already includes `waypoint_symbol`, so no migration was needed.
+- Revenue page now reflects ship purchases and cargo purchases as expenses in net credits.
+
+**Validation:**
+- Pending run in this pass (recommended: `npm test` and `npm run build`).
+
+### 37. MINER teams docs + initial team system implementation
+
+**Goal:** Add first-class MINER team architecture and implement foundational
+team orchestration with setup/active lifecycle, market saturation strategy, and
+cargo anti-clog behavior.
+
+**Modified docs:**
+- `.opencode/TEAMS/teams-overview.md`
+  - Expanded global TEAM model and lifecycle guidance.
+  - Added same-system-only constraint.
+  - Added initialization-vs-steady-state framing.
+  - Added expansion policy: one team per market first, then profit-max extras.
+- `.opencode/TEAMS/MINING/OVERVIEW.md`
+  - Rewrote MINER team spec with concrete rules:
+    - setup phase allows drift,
+    - active phase forbids hauler drift for loop legs,
+    - TEAM_BASE priority (market first, faction/contract secondary),
+    - anti-clog cargo policy (`deliver local -> refine -> sell -> jettison`).
+
+**New files:**
+- `lib/db/fleet-teams.ts`
+  - Added fleet-team CRUD helpers:
+    - team create/read/update,
+    - membership upsert/read,
+    - ship->team resolution.
+- `lib/automation/tasks/miner-team-policy.ts`
+  - Added pure team policy helpers:
+    - team base candidate ranking with profit bias,
+    - hauler CRUISE loop viability check,
+    - cargo classification for local delivery/refine/sell/jettison,
+    - incremental team-name generator (`MINER_TEAM_n`).
+- `__tests__/lib/automation/miner-team-policy.test.ts`
+  - Added policy coverage for:
+    - team name generation,
+    - cargo anti-clog classification,
+    - market ranking + local contract bonus,
+    - hauler CRUISE loop viability.
+
+**Core implementation changes:**
+- `lib/automation/types.ts`
+  - Added team model types (`FleetTeam`, `FleetTeamMember`, team status/type/member-role).
+  - Extended task metadata (`MineTaskMeta`, `HaulTaskMeta`, `SellTaskMeta`) with team routing context.
+- `lib/db/schema.ts`
+  - Added `fleet_teams` table.
+  - Added `fleet_team_members` table.
+- `lib/db/client.ts`
+  - Added `CREATE TABLE IF NOT EXISTS` DDL + indexes for both team tables.
+- `lib/automation/fleet-orchestrator.ts`
+  - Added `syncMinerTeams(...)` pass before phase ticking.
+  - Team seeding now follows:
+    1. market saturation first (one team per market),
+    2. post-saturation additional teams on top profit bases.
+  - Added setup/active status transitions based on member + hauler CRUISE loop viability.
+  - Added team membership assignment for miners/haulers.
+  - Integrated local-contract-only filtering per ship/team.
+  - Updated cargo handling to avoid non-local contract cargo clogging by falling back to sell/jettison.
+  - Threaded team context into mine/haul/sell task creation metadata.
+- `app/api/automation/status/route.ts`
+  - Added team context fields in response payload (team id/name/type/status/member-role/base waypoints).
+- `app/api/fleet/live/route.ts`
+  - Added team context fields in live fleet payload.
+- `components/dashboard/FleetAutomationPanel.tsx`
+  - Added team badges/context rendering per ship row.
+- `components/dashboard/FleetLivePanel.tsx`
+  - Added team badges/context rendering in live cards.
+- `components/dashboard/FleetData.tsx`
+  - Extended local status typings for new team fields.
+
+**Validation:**
+- `npm test -- __tests__/lib/automation/miner-team-policy.test.ts` ✅ (4/4)
+- `npm run build` ✅
+
+### 38. MINER team plan checkpoint
+
+**Goal:** Capture a single source-of-truth plan file for current state and next
+implementation steps.
+
+**New file:**
+- `.opencode/plans/miner-team-system-plan.md`
+  - Documents locked business/automation rules agreed for MINER teams.
+  - Captures implementation snapshot of what is already built.
+  - Lists prioritized next steps for execution hardening and tests.
+  - Defines V1 done criteria.
+
+**Validation:**
+- Documentation-only update.
+
+### 39. MINER team runtime policy hardening (HAUL/SELL)
+
+**Goal:** Start next MINER-team phase by enforcing team cargo policy during live
+task ticks, not only during orchestration assignment.
+
+**Modified files:**
+- `lib/automation/ship-state-machine.ts`
+  - Added team-policy-aware cargo handling in `tickHaul(...)`:
+    - Fetches outstanding local contract demand for `teamBaseContractWaypoint`.
+    - Prioritizes local contract delivery before market selling when applicable.
+    - Immediately jettisons cargo classified by team policy as non-local/non-sellable.
+    - Restricts refine/sell behavior to symbols allowed by team cargo policy.
+  - Added team-policy-aware cargo handling in `tickSell(...)`:
+    - Re-classifies current hold via `classifyMinerTeamCargo(...)` each tick.
+    - Restricts `tradeSymbols` and refining to team-approved symbols.
+    - Jettisons team-policy disallowed cargo instead of attempting to sell it.
+  - Added shared helpers for runtime policy application:
+    - `pickRefineProduceForSymbols(...)`
+    - `getOutstandingContractDemandByDestinationWaypoint(...)`
+    - `pickDeliverableCargo(...)`
+
+**Validation:**
+- `npm test -- __tests__/lib/automation/mine-policy.test.ts __tests__/lib/automation/haul-policy.test.ts __tests__/lib/automation/sell-policy.test.ts __tests__/lib/automation/miner-team-policy.test.ts` ✅ (33/33)
+- `npm run build` ✅
+
+### 40. MINER team policy extraction + lifecycle planning tests
+
+**Goal:** Continue next phase by centralizing team creation/status decisions in
+policy helpers and adding explicit tests for saturation/transition behavior.
+
+**Modified files:**
+- `lib/automation/tasks/miner-team-policy.ts`
+  - Added `planMinerTeamCreations(...)` to encode:
+    - phase 1: one-team-per-market saturation,
+    - phase 2: post-saturation profit-based extras.
+  - Added `evaluateMinerTeamStatus(...)` to encode team status criteria:
+    - SETUP unless miners are in position (or in transit) and
+    - at least one HAULER has CRUISE-viable loop legs.
+  - Exported supporting types for creation reasons/plans.
+- `lib/automation/fleet-orchestrator.ts`
+  - Replaced inline team-creation loops with `planMinerTeamCreations(...)`.
+  - Replaced inline ACTIVE/SETUP status calculation with `evaluateMinerTeamStatus(...)`.
+  - Kept orchestration behavior unchanged while reducing duplicated logic paths.
+- `__tests__/lib/automation/miner-team-policy.test.ts`
+  - Added coverage for:
+    - saturation-first then post-saturation creation planning,
+    - ACTIVE vs SETUP evaluation based on miner placement + hauler loop viability.
+- `.opencode/plans/miner-team-system-plan.md`
+  - Updated next-step status and recorded completed phase items.
+
+**Validation:**
+- `npm test -- __tests__/lib/automation/miner-team-policy.test.ts` ✅ (6/6)
+- `npm run build` ✅
+
+### 41. MINER runtime parity hardening (`tickMine`)
+
+**Goal:** Complete runtime cargo-policy parity by applying MINER team anti-clog
+rules directly inside `tickMine(...)`.
+
+**Modified files:**
+- `lib/automation/ship-state-machine.ts`
+  - Added team-policy cargo classification pass in `tickMine(...)` when
+    `teamBaseMarket` metadata is present.
+  - Pulls local contract demand for `teamBaseContractWaypoint` (when set) and
+    classifies current cargo via `classifyMinerTeamCargo(...)`.
+  - If cargo is policy-classified as `UNUSABLE` (`jettisonSymbols`), miner now
+    jettisons that cargo before resuming normal mining decisions.
+- `.opencode/plans/miner-team-system-plan.md`
+  - Marked `tickMine` hardening item complete under team-aware runtime execution.
+
+**Validation:**
+- `npm test -- __tests__/lib/automation/mine-policy.test.ts __tests__/lib/automation/haul-policy.test.ts __tests__/lib/automation/sell-policy.test.ts __tests__/lib/automation/miner-team-policy.test.ts` ✅ (35/35)
+- `npm run build` ✅
+
+### 42. COMMAND bootstrap spending + MINER team fill-first planning
+
+**Goal:** Update COMMAND role rules so BOOTSTRAP spends aggressively with a
+small operating floor, and team expansion fills existing teams before starting
+new ones.
+
+**Modified files:**
+- `lib/automation/fleet-config.ts`
+  - Added `BOOTSTRAP_CREDIT_FLOOR = 10_000`.
+  - Added `MINERS_PER_TEAM_TARGET = 2` for fill-first team expansion planning.
+- `lib/automation/fleet-orchestrator.ts`
+  - `tryPurchaseNextShip(...)` now takes current phase and applies phase-aware
+    affordability:
+    - BOOTSTRAP uses `BOOTSTRAP_CREDIT_FLOOR`.
+    - GROWTH keeps `CREDIT_RESERVE` behavior.
+  - `syncMinerTeams(...)` now uses fill-first creation planning inputs
+    (existing teams + members + miner target).
+- `lib/automation/tasks/miner-team-policy.ts`
+  - Added `evaluateTeamFillStatuses(...)` for team composition completeness.
+  - Updated `planMinerTeamCreations(...)` to avoid creating new teams while
+    existing teams are not full.
+- `.opencode/TEAMS/COMMAND/OVERVIEW.md`
+  - Expanded COMMAND role, phase credit policy, priority stack, and team-full
+    definitions.
+- `.opencode/TEAMS/teams-overview.md`
+  - Added fill-first expansion guidance and BOOTSTRAP credit-floor rule.
+- `.opencode/plans/fleet-orchestration.md`
+  - Documented phase-aware purchase floor and fill-first team expansion model.
+
+**Validation:**
+- `npm test -- __tests__/lib/automation/miner-team-policy.test.ts` ✅ (8/8)
+- `npm run build` ✅
+
+### 43. Team fill visibility in automation status + dashboard
+
+**Goal:** Expose team fullness diagnostics so COMMAND/fleet decisions are visible
+in UI and status payloads.
+
+**Modified files:**
+- `app/api/automation/status/route.ts`
+  - Added `teamSummaries` payload with per-team fill diagnostics:
+    - miner/hauler counts,
+    - missing miners/hauler,
+    - `isFull`.
+  - Added aggregate `teamCapacity` payload:
+    - total/full/filling team counts.
+  - Added per-ship `teamIsFull` flag for row-level badge rendering.
+- `components/dashboard/FleetAutomationPanel.tsx`
+  - Added team capacity summary badges (total/full/filling).
+  - Added per-team detail rows showing composition and missing role counts.
+  - Added per-ship team fullness badge (`TEAM FULL` / `TEAM FILLING`).
+- `components/dashboard/FleetData.tsx`
+  - Extended local status typings for new team summary/capacity/fullness fields.
+
+**Validation:**
+- `npm run build` ✅

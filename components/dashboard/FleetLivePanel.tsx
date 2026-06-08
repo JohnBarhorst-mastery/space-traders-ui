@@ -13,6 +13,14 @@ interface LiveShipEntry {
   automationEnabled: boolean;
   automationRole: ShipRole;
   currentTask: FleetTask | null;
+  teamId?: number | null;
+  teamName?: string | null;
+  teamType?: string | null;
+  teamStatus?: string | null;
+  teamMemberRole?: string | null;
+  teamBaseMarketWaypoint?: string | null;
+  teamBaseContractWaypoint?: string | null;
+  teamPrimaryMiningWaypoint?: string | null;
   idleTicks?: number;
   idleReasonCode?: string | null;
   idleSince?: number | null;
@@ -40,6 +48,7 @@ const NAV_STATUS_STYLES: Record<ShipNavStatus, string> = {
 const ROLE_STYLES: Record<ShipRole, string> = {
   COMMAND: "text-amber-300 bg-amber-300/10 border border-amber-300/20",
   MINER: "text-blue-400 bg-blue-400/10 border border-blue-400/20",
+  SIPHONER: "text-indigo-400 bg-indigo-400/10 border border-indigo-400/20",
   HAULER: "text-purple-400 bg-purple-400/10 border border-purple-400/20",
   SURVEYOR: "text-cyan-400 bg-cyan-400/10 border border-cyan-400/20",
   SCOUT: "text-teal-400 bg-teal-400/10 border border-teal-400/20",
@@ -114,6 +123,10 @@ function ShipRow({ entry }: { entry: LiveShipEntry }) {
     automationEnabled,
     automationRole,
     currentTask,
+    teamName,
+    teamStatus,
+    teamMemberRole,
+    teamBaseMarketWaypoint,
     automationIdleReason,
     idleTicks,
     failureCount,
@@ -149,6 +162,16 @@ function ShipRow({ entry }: { entry: LiveShipEntry }) {
           >
             {automationRole}
           </span>
+          {teamName && (
+            <span className="font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full text-emerald-300 bg-emerald-300/10 border border-emerald-300/20">
+              {teamName}
+            </span>
+          )}
+          {teamStatus && (
+            <span className="font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full text-cyan-300 bg-cyan-300/10 border border-cyan-300/20">
+              {teamStatus}
+            </span>
+          )}
           <span className="font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full text-zinc-300 bg-zinc-800 border border-zinc-700/60">
             {ship.registration.role}
           </span>
@@ -168,6 +191,13 @@ function ShipRow({ entry }: { entry: LiveShipEntry }) {
           <span className="font-mono text-xs text-zinc-300 truncate">
             {currentTask ? describeTask(currentTask) : "Task: none"}
           </span>
+          {teamName && (
+            <span className="block font-mono text-[11px] text-emerald-300/80 whitespace-normal break-words leading-snug">
+              Team: {teamName}
+              {teamMemberRole ? ` (${teamMemberRole})` : ""}
+              {teamBaseMarketWaypoint ? ` | Base: ${teamBaseMarketWaypoint}` : ""}
+            </span>
+          )}
           {!currentTask && automationIdleReason && (
             <span className="block font-mono text-[11px] text-amber-300/80 whitespace-normal break-words leading-snug">
               Reason: {automationIdleReason}
