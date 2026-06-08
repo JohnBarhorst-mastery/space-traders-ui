@@ -41,7 +41,8 @@ Before starting additional new MINER teams, fill existing teams first.
 
 A MINER team is considered **full** when:
 
-- it has at least 2 MINER members,
+- it has at least 5 producer members (`MINER` for MINER teams, `SIPHONER` for
+  SIPHON teams),
 - it has at least 1 HAULER member,
 - and it can run as an ACTIVE team under CRUISE loop viability rules.
 

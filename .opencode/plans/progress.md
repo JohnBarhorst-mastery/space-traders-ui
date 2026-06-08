@@ -8,6 +8,111 @@ OAS spec at project root: `space-traders-oas.json` (OpenAPI 3.0.1, 78 schemas, 6
 
 ## Completed
 
+### 39. Market/Shipyard last-known pricing + refreshed timestamps
+- Added pricing-specific snapshot readers in `lib/db/market.ts` and `lib/db/shipyard.ts` to return the latest **post-reset snapshot with price data** (markets with `tradeGoods`, shipyards with `ships`).
+- Updated detail pages to show persisted last-known prices when live payloads are sparse:
+  - `components/markets/MarketView.tsx` now falls back to latest known pricing rows and labels them as last known.
+  - `components/shipyards/ShipyardView.tsx` now adds a read-only "Last Known Listing Prices" table when live ship listings are unavailable.
+- Added explicit "Last refreshed at" timestamps on both market and shipyard detail headers, sourced from persisted snapshot times.
+- Updated overview pages to use pricing-aware snapshot selectors so cards reflect last-known pricing intel (`Known prices` stats) rather than sparse non-priced scans.
+- Updated discovered waypoint cards to display a concrete "Last refreshed at" datetime plus relative age.
+
+### 38. HAUL universal producer collection before delivery/sell
+- Updated HAUL behavior to treat producer pickup as a universal rule across both MINER and SIPHONER sources.
+- `tickHaul(...)` now keeps collecting in the pickup phase until the hauler cargo is full or all waiting producer cargo at the waypoint is exhausted in that tick.
+- Adjusted producer handoff behavior so `waitingForHauler` is only cleared when a producer has been fully drained by transfers.
+- Added a pre-delivery guard so HAUL does not run team-contract delivery/jettison-first behavior while there is still free capacity and waiting producers to collect from.
+- Updated haul decision policy to leave pickup phase only when cargo is full or no waiting producers remain.
+- Added/updated haul policy tests for the new decision thresholds and “keep collecting while not full” behavior.
+- Validation:
+  - `npm test -- __tests__/lib/automation/haul-policy.test.ts` ✅
+
+### 37. Ship state machine refactor — extract MINE task module
+- Completed extraction of the last large inlined task handler by moving `tickMine(...)` out of `lib/automation/ship-state-machine/index.ts`.
+- Added `lib/automation/ship-state-machine/tasks/mine.ts` with the full MINE execution flow:
+  - team cargo policy + contract-demand fetch,
+  - team cargo jettison handling,
+  - survey selection + mine decision policy evaluation,
+  - travel/posture execution,
+  - waiting-for-hauler metadata updates,
+  - extract-with-survey, create-survey, and extract action execution.
+- Updated `lib/automation/ship-state-machine/index.ts` to delegate MINE handling to the new module and pass `getCurrentWaypoint` dependency.
+- Updated `.opencode/plans/ship-state-machine-refactor-plan.md` with extraction and validation entries.
+- Validation:
+  - `npx eslint lib/automation/ship-state-machine/index.ts lib/automation/ship-state-machine/tasks/mine.ts` ✅
+  - `npx tsc --noEmit` ✅
+  - `npm test -- __tests__/lib/automation/mine-policy.test.ts __tests__/lib/automation/route-policy.test.ts __tests__/lib/automation/route-planner.test.ts` ✅
+
+### 36. Ship state machine refactor — extract HAUL task module
+- Continued the refactor by moving `tickHaul(...)` out of `lib/automation/ship-state-machine/index.ts`.
+- Added `lib/automation/ship-state-machine/tasks/haul.ts` with the full HAUL execution flow:
+  - team cargo policy + contract-demand fetch,
+  - team cargo jettison handling,
+  - contract delivery detour and delivery API execution,
+  - single-run cargo persistence behavior,
+  - producer pickup flow from waiting miners/siphoners,
+  - refine/sell execution and sell error fallback handling.
+- Updated `lib/automation/ship-state-machine/index.ts` to delegate HAUL handling to the new module while preserving `tickShip(...)` external behavior.
+- Updated `.opencode/plans/ship-state-machine-refactor-plan.md` with extraction and validation entries.
+- Validation:
+  - `npx eslint lib/automation/ship-state-machine/index.ts lib/automation/ship-state-machine/tasks/haul.ts` ✅
+  - `npx tsc --noEmit` ✅
+  - `npm test -- __tests__/lib/automation/haul-policy.test.ts __tests__/lib/automation/route-policy.test.ts __tests__/lib/automation/route-planner.test.ts` ✅
+
+### 35. Ship state machine refactor — extract SIPHON task module
+- Continued the refactor by moving `tickSiphon(...)` out of `lib/automation/ship-state-machine/index.ts`.
+- Added `lib/automation/ship-state-machine/tasks/siphon.ts` with the full SIPHON execution flow:
+  - team cargo policy + contract-demand fetch,
+  - team cargo jettison handling,
+  - contract delivery detour and delivery API execution,
+  - hauler coordination (`waitingForHauler`) transitions,
+  - siphon policy decisions and siphon cooldown scheduling.
+- Updated `lib/automation/ship-state-machine/index.ts` to delegate SIPHON handling to the new module and pass `getCurrentWaypoint` dependency for capability checks.
+- Updated `.opencode/plans/ship-state-machine-refactor-plan.md` with extraction and validation entries.
+- Validation:
+  - `npx eslint lib/automation/ship-state-machine/index.ts lib/automation/ship-state-machine/tasks/siphon.ts` ✅
+  - `npx tsc --noEmit` ✅
+  - `npm test -- __tests__/lib/automation/siphon-policy.test.ts __tests__/lib/automation/route-policy.test.ts __tests__/lib/automation/route-planner.test.ts` ✅
+
+### 34. Ship state machine refactor — extract SELL task module
+- Continued the refactor by moving `tickSell(...)` out of `lib/automation/ship-state-machine/index.ts`.
+- Added `lib/automation/ship-state-machine/tasks/sell.ts` with the full SELL execution flow:
+  - team cargo policy + contract-demand fetch,
+  - jettison guard for non-team cargo,
+  - refine/sell routing decisions,
+  - sell retry/jettison fallback error handling,
+  - credit event recording and market snapshot persistence.
+- Updated `lib/automation/ship-state-machine/index.ts` to delegate SELL handling to the extracted module without changing external `tickShip(...)` behavior.
+- Updated `.opencode/plans/ship-state-machine-refactor-plan.md` with extraction and validation entries.
+- Validation:
+  - `npx eslint lib/automation/ship-state-machine/index.ts lib/automation/ship-state-machine/tasks/sell.ts` ✅
+  - `npx tsc --noEmit` ✅
+  - `npm test -- __tests__/lib/automation/sell-policy.test.ts __tests__/lib/automation/route-policy.test.ts __tests__/lib/automation/route-planner.test.ts` ✅
+
+### 33. Ship state machine refactor — extract ACQUIRE_PRICING_DATA task module
+- Continued the state-machine directory split by moving the pricing-intel tick handler out of `lib/automation/ship-state-machine/index.ts`.
+- Added `lib/automation/ship-state-machine/tasks/acquire-pricing-data.ts` with the full `tickAcquirePricingData(...)` execution flow, including:
+  - legacy `SCAN_MARKET` metadata normalization,
+  - route decision + route-state execution wiring,
+  - market/shipyard snapshot acquisition,
+  - single-pass completion and route-index persistence.
+- Updated `lib/automation/ship-state-machine/index.ts` to delegate `ACQUIRE_PRICING_DATA` and legacy `SCAN_MARKET` task handling to the extracted module.
+- Updated `.opencode/plans/ship-state-machine-refactor-plan.md` progress log with this extraction and verification results.
+- Validation:
+  - `npx eslint lib/automation/ship-state-machine/index.ts lib/automation/ship-state-machine/tasks/acquire-pricing-data.ts` ✅
+  - `npx tsc --noEmit` ✅
+  - `npm test -- __tests__/lib/automation/scan-market-policy.test.ts __tests__/lib/automation/pricing-route.test.ts` ✅
+
+### 32. COMMAND purchase guardrails — save known ship prices + HAUL fallback
+- Added last-known ship price persistence in `lib/db/shipyard.ts` by writing rich shipyard listing prices to `app_meta` keys (`ship_price_last_known:{SHIP_TYPE}`) whenever snapshots are saved.
+- Added `getLastKnownShipPrice(shipType)` helper for orchestrator purchase gating.
+- Updated `lib/automation/fleet-orchestrator/purchase.ts` purchase flow to:
+  - resolve concrete ship price from live listing first, then last-known price for the current goal ship type,
+  - require strict affordability checks against phase reserve policy,
+  - skip PURCHASE assignment when price is unknown or unaffordable (allowing COMMAND to remain on HAUL fallback),
+  - preempt COMMAND HAUL only when a real PURCHASE task is actually assigned.
+- Added test coverage in `__tests__/lib/automation/purchase-orchestrator.test.ts` for live-price selection, last-known fallback, unknown-price no-op behavior, and affordability thresholds.
+
 ### 10. Ship state machine refactor kickoff (incremental)
 - Started incremental migration from monolith file to directory module structure
 - Moved `lib/automation/ship-state-machine.ts` -> `lib/automation/ship-state-machine/index.ts`
@@ -27,6 +132,9 @@ OAS spec at project root: `space-traders-oas.json` (OpenAPI 3.0.1, 78 schemas, 6
   - `lib/automation/ship-state-machine/tasks/survey.ts`
   - `lib/automation/ship-state-machine/tasks/repair.ts`
   - `lib/automation/ship-state-machine/tasks/purchase.ts`
+- Extracted medium-complexity task handlers to `tasks/` modules:
+  - `lib/automation/ship-state-machine/tasks/deliver-contract.ts`
+  - `lib/automation/ship-state-machine/tasks/refuel.ts`
 - Preserved public import path compatibility (`@/lib/automation/ship-state-machine`) to avoid orchestrator call-site changes
 - Added detailed phase plan and progress log in `.opencode/plans/ship-state-machine-refactor-plan.md`
 
@@ -1937,3 +2045,31 @@ in UI and status payloads.
 
 **Validation:**
 - `npm run build` ✅
+
+### 44. Team composition update: 5 producers + BOOTSTRAP producer parity
+
+**Goal:** Set initial team composition target to 5 producers (MINER or
+SIPHONER) and make BOOTSTRAP phase transition use combined producer count.
+
+**Modified files:**
+- `lib/automation/fleet-config.ts`
+  - Updated `HAULER_TRANSITION_AT` from `2` to `5`.
+  - Updated `PRODUCERS_PER_TEAM_TARGET` from `2` to `5`.
+  - Clarified phase-transition comment to use producer terminology
+    (`MINER` + `SIPHONER`, excluding `COMMAND`).
+- `lib/automation/fleet-orchestrator/phase.ts`
+  - Updated phase detection to count both `MINER` and `SIPHONER` roles toward
+    BOOTSTRAP exit threshold.
+- `__tests__/lib/automation/phase.test.ts`
+  - Added coverage for BOOTSTRAP detection with:
+    - no automated ships,
+    - combined producer count meeting threshold,
+    - combined producer count below threshold.
+- `.opencode/TEAMS/COMMAND/OVERVIEW.md`
+  - Updated team-full definition to require at least 5 producer members
+    (`MINER` or `SIPHONER` by team type).
+- `.opencode/TEAMS/teams-overview.md`
+  - Documented 5-producer team target and BOOTSTRAP producer threshold rule.
+
+**Validation:**
+- `npm test -- __tests__/lib/automation/phase.test.ts __tests__/lib/automation/miner-team-policy.test.ts __tests__/lib/automation/purchase-orchestrator.test.ts` ✅ (24/24)

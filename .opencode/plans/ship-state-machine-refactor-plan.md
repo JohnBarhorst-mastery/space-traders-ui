@@ -54,7 +54,26 @@ Split `lib/automation/ship-state-machine.ts` into a directory-based module with 
   - `lib/automation/ship-state-machine/tasks/survey.ts`
   - `lib/automation/ship-state-machine/tasks/repair.ts`
   - `lib/automation/ship-state-machine/tasks/purchase.ts`
+- Extracted medium-complexity task handlers to dedicated modules:
+  - `lib/automation/ship-state-machine/tasks/deliver-contract.ts`
+  - `lib/automation/ship-state-machine/tasks/refuel.ts`
+- Extracted pricing-intel route handler to dedicated module:
+  - `lib/automation/ship-state-machine/tasks/acquire-pricing-data.ts`
+- Extracted SELL task handler to dedicated module:
+  - `lib/automation/ship-state-machine/tasks/sell.ts`
+- Extracted SIPHON task handler to dedicated module:
+  - `lib/automation/ship-state-machine/tasks/siphon.ts`
+- Extracted HAUL task handler to dedicated module:
+  - `lib/automation/ship-state-machine/tasks/haul.ts`
+- Extracted MINE task handler to dedicated module:
+  - `lib/automation/ship-state-machine/tasks/mine.ts`
 - Updated `index.ts` to delegate to extracted task modules while preserving external `tickShip(...)` API.
 - Verification on touched files:
   - `npx eslint lib/automation/ship-state-machine/index.ts lib/automation/ship-state-machine/types.ts lib/automation/ship-state-machine/shared/*.ts lib/automation/ship-state-machine/tasks/*.ts` (pass)
   - `npx tsc --noEmit` (pass)
+  - `npm test -- __tests__/lib/automation/deliver-contract-policy.test.ts __tests__/lib/automation/refuel-policy.test.ts __tests__/lib/automation/route-policy.test.ts __tests__/lib/automation/route-planner.test.ts` (pass)
+  - `npm test -- __tests__/lib/automation/scan-market-policy.test.ts __tests__/lib/automation/pricing-route.test.ts` (pass)
+  - `npm test -- __tests__/lib/automation/sell-policy.test.ts __tests__/lib/automation/route-policy.test.ts __tests__/lib/automation/route-planner.test.ts` (pass)
+  - `npm test -- __tests__/lib/automation/siphon-policy.test.ts __tests__/lib/automation/route-policy.test.ts __tests__/lib/automation/route-planner.test.ts` (pass)
+  - `npm test -- __tests__/lib/automation/haul-policy.test.ts __tests__/lib/automation/route-policy.test.ts __tests__/lib/automation/route-planner.test.ts` (pass)
+  - `npm test -- __tests__/lib/automation/mine-policy.test.ts __tests__/lib/automation/route-policy.test.ts __tests__/lib/automation/route-planner.test.ts` (pass)

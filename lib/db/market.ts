@@ -61,6 +61,41 @@ export function getLatestMarketSnapshot(
 }
 
 /**
+ * Retrieve the most recent post-reset market snapshot that includes pricing
+ * (`tradeGoods`) for a waypoint.
+ *
+ * Sparse market snapshots (no docked ship, no prices) are skipped.
+ */
+export function getLatestMarketPricingSnapshot(
+  waypointSymbol: string,
+  resetDate: Date
+): MarketSnapshotRow | null {
+  const rows = db
+    .select()
+    .from(marketSnapshots)
+    .where(eq(marketSnapshots.waypointSymbol, waypointSymbol))
+    .orderBy(desc(marketSnapshots.snapshotAt))
+    .all();
+
+  const resetAt = resetDate.getTime();
+
+  for (const row of rows) {
+    if (row.snapshotAt <= resetAt) break;
+
+    const market = JSON.parse(row.data) as Market;
+    if ((market.tradeGoods?.length ?? 0) === 0) continue;
+
+    return {
+      waypointSymbol: row.waypointSymbol,
+      snapshotAt: row.snapshotAt,
+      market,
+    };
+  }
+
+  return null;
+}
+
+/**
  * Return how old (in milliseconds) the most recent market snapshot is for a
  * waypoint, relative to now.
  *
@@ -136,6 +171,45 @@ export function getLatestMarketSnapshotsForWaypoints(
       snapshotAt: row.snapshotAt,
       market: JSON.parse(row.data) as Market,
     });
+  }
+
+  return result;
+}
+
+/**
+ * Return latest post-reset market pricing snapshots (non-empty tradeGoods)
+ * for a set of waypoints.
+ */
+export function getLatestMarketPricingSnapshotsForWaypoints(
+  waypointSymbols: string[],
+  resetDate: Date
+): Map<string, MarketSnapshotRow> {
+  if (waypointSymbols.length === 0) return new Map();
+
+  const rows = db
+    .select()
+    .from(marketSnapshots)
+    .where(inArray(marketSnapshots.waypointSymbol, waypointSymbols))
+    .orderBy(desc(marketSnapshots.snapshotAt))
+    .all();
+
+  const result = new Map<string, MarketSnapshotRow>();
+  const resetAt = resetDate.getTime();
+
+  for (const row of rows) {
+    if (row.snapshotAt <= resetAt) break;
+    if (result.has(row.waypointSymbol)) continue;
+
+    const market = JSON.parse(row.data) as Market;
+    if ((market.tradeGoods?.length ?? 0) === 0) continue;
+
+    result.set(row.waypointSymbol, {
+      waypointSymbol: row.waypointSymbol,
+      snapshotAt: row.snapshotAt,
+      market,
+    });
+
+    if (result.size === waypointSymbols.length) break;
   }
 
   return result;

@@ -87,7 +87,7 @@ describe("decideHaulStep", () => {
     expect(decision).toEqual({ kind: "PICKUP_FROM_MINERS" });
   });
 
-  it("travels to sell market when should sell", () => {
+  it("keeps collecting when not full and producers are still waiting", () => {
     const decision = decideHaulStep({
       ship: makeShip({
         nav: { status: "IN_ORBIT", waypointSymbol: "X1-TEST-MINE" },
@@ -96,6 +96,23 @@ describe("decideHaulStep", () => {
       meta: makeMeta(),
       waitingProducersCount: 2,
       nonFuelCargoUnits: 90,
+      singleRunCollectedCargo: true,
+      hasSellableCargo: true,
+      refineProduce: null,
+    });
+
+    expect(decision).toEqual({ kind: "PICKUP_FROM_MINERS" });
+  });
+
+  it("travels to sell market when cargo is full", () => {
+    const decision = decideHaulStep({
+      ship: makeShip({
+        nav: { status: "IN_ORBIT", waypointSymbol: "X1-TEST-MINE" },
+        cargo: { units: 100, capacity: 100, inventory: [] },
+      }),
+      meta: makeMeta(),
+      waitingProducersCount: 2,
+      nonFuelCargoUnits: 100,
       singleRunCollectedCargo: true,
       hasSellableCargo: true,
       refineProduce: null,

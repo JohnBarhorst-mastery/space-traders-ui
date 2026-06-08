@@ -27,7 +27,7 @@ import {
   isShipTaskInBackoff,
   upsertShipRole,
 } from "@/lib/db/fleet";
-import { getLatestShipyardSnapshotsForWaypoints } from "@/lib/db/shipyard";
+import { getLastKnownShipPrice } from "@/lib/db/shipyard";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 
 import { buildPurchaseFailureKey } from "@/lib/automation/fleet-orchestrator/helpers";
@@ -67,6 +67,11 @@ interface TryPurchaseNextShipParams {
   commandShip: Ship | null;
   phase: GamePhase;
   getRoleForAssignment: (shipSymbol: string, fallbackRole: ShipRole) => ShipRole;
+}
+
+interface PurchasePriceResolution {
+  shipType: string;
+  purchasePrice: number;
 }
 
 function buildMissingShipyardIntelRoute(
@@ -186,6 +191,52 @@ function resolveFallbackShipType(automatedShipCount: number): string {
   );
 }
 
+function resolvePurchaseTargetWithPrice(params: {
+  preferredShipTypes: string[];
+  liveListings?: ReadonlyArray<{ type: string; purchasePrice: number }>;
+  getLastKnownPrice: (shipType: string) => number | null;
+}): PurchasePriceResolution | null {
+  const { preferredShipTypes, liveListings, getLastKnownPrice } = params;
+  if (preferredShipTypes.length === 0) return null;
+
+  if (Array.isArray(liveListings) && liveListings.length > 0) {
+    const listingByShipType = new Map<string, { purchasePrice: number }>(
+      liveListings.map((listing) => [String(listing.type), listing])
+    );
+
+    for (const shipType of preferredShipTypes) {
+      const listing = listingByShipType.get(shipType);
+      if (!listing) continue;
+      return {
+        shipType,
+        purchasePrice: listing.purchasePrice,
+      };
+    }
+
+    return null;
+  }
+
+  const goalShipType = preferredShipTypes[0];
+  const knownPrice = getLastKnownPrice(goalShipType);
+  if (knownPrice == null) return null;
+
+  return {
+    shipType: goalShipType,
+    purchasePrice: knownPrice,
+  };
+}
+
+function canAffordShipPurchase(params: {
+  phase: GamePhase;
+  credits: number;
+  purchasePrice: number;
+}): boolean {
+  const { phase, credits, purchasePrice } = params;
+  return phase === "BOOTSTRAP"
+    ? credits - purchasePrice >= BOOTSTRAP_CREDIT_FLOOR
+    : credits - purchasePrice >= CREDIT_RESERVE;
+}
+
 export async function tryPurchaseNextShip({
   ctx,
   ships,
@@ -273,55 +324,6 @@ export async function tryPurchaseNextShip({
         fallbackShipType,
       })
     : [fallbackShipType];
-  let selectedShipType = preferredShipTypes[0] ?? fallbackShipType;
-
-  const shipyardSnapshots = getLatestShipyardSnapshotsForWaypoints(
-    shipyardWaypoints.map((wp) => wp.symbol),
-    ctx.resetDate
-  );
-  const missingShipyardSymbols = new Set(
-    shipyardWaypoints
-      .filter((wp) => !shipyardSnapshots.has(wp.symbol))
-      .map((wp) => wp.symbol)
-  );
-
-  if (shouldAssignCommandShipyardIntel(missingShipyardSymbols)) {
-    const route = buildMissingShipyardIntelRoute(
-      shipyardWaypoints,
-      missingShipyardSymbols
-    );
-
-    if (route.length > 0) {
-      if (commandHaulTaskId != null) {
-        preemptCommandHaulTask(commandHaulTaskId, commandFrigate.symbol);
-      }
-
-      const intelTask = createFleetTask({
-        type: "ACQUIRE_PRICING_DATA",
-        metadata: {
-          route,
-          routeIndex: 0,
-          singlePass: true,
-        },
-        priority: 9,
-      });
-
-      assignFleetTask(intelTask.id, commandFrigate.symbol);
-      upsertShipRole(commandFrigate.symbol, {
-        role: getRoleForAssignment(commandFrigate.symbol, roleRow?.role ?? "COMMAND"),
-        currentTaskId: intelTask.id,
-      });
-
-      orchestratorLogger.info("Assigned COMMAND shipyard intel task", {
-        shipSymbol: commandFrigate.symbol,
-        taskId: intelTask.id,
-        taskType: "ACQUIRE_PRICING_DATA",
-        targetWaypoints: route.map((target) => target.waypointSymbol),
-        reason: "MISSING_SHIPYARD_INTEL",
-      });
-      return;
-    }
-  }
 
   const shipyard = getNearestShipyard(
     shipyardWaypoints,
@@ -336,11 +338,6 @@ export async function tryPurchaseNextShip({
 
   const credits = agentData.data.credits;
 
-  let affordable =
-    phase === "BOOTSTRAP"
-      ? credits >= BOOTSTRAP_CREDIT_FLOOR * 2
-      : credits >= CREDIT_RESERVE * 2;
-
   let shipyardData: Awaited<ReturnType<typeof getLiveShipyard>> | null = null;
   try {
     shipyardData = await getLiveShipyard(
@@ -352,30 +349,29 @@ export async function tryPurchaseNextShip({
     shipyardData = null;
   }
 
-  if (shipyardData?.ships) {
-    const listingByShipType = new Map<string, (typeof shipyardData.ships)[number]>(
-      shipyardData.ships.map((listing) => [String(listing.type), listing])
-    );
-    const availableShipType = preferredShipTypes.find((shipType) =>
-      listingByShipType.has(shipType)
-    );
-    if (!availableShipType) return;
+  const resolvedPurchase = resolvePurchaseTargetWithPrice({
+    preferredShipTypes,
+    liveListings: shipyardData?.ships?.map((listing) => ({
+      type: String(listing.type),
+      purchasePrice: listing.purchasePrice,
+    })),
+    getLastKnownPrice: getLastKnownShipPrice,
+  });
+  if (!resolvedPurchase) return;
 
-    selectedShipType = availableShipType;
-    const listing = listingByShipType.get(availableShipType);
-    if (!listing) return;
-
-    affordable =
-      phase === "BOOTSTRAP"
-        ? credits - listing.purchasePrice >= BOOTSTRAP_CREDIT_FLOOR
-        : credits - listing.purchasePrice >= CREDIT_RESERVE;
+  if (
+    !canAffordShipPurchase({
+      phase,
+      credits,
+      purchasePrice: resolvedPurchase.purchasePrice,
+    })
+  ) {
+    return;
   }
-
-  if (!affordable) return;
 
   const meta: PurchaseTaskMeta = {
     targetShipyard: shipyard.symbol,
-    shipType: selectedShipType,
+    shipType: resolvedPurchase.shipType,
   };
   const purchaseFailureKey = buildPurchaseFailureKey(
     meta.targetShipyard,
@@ -398,10 +394,11 @@ export async function tryPurchaseNextShip({
     shipSymbol: commandFrigate.symbol,
     taskId: task.id,
     taskType: "PURCHASE",
-    shipType: selectedShipType,
+    shipType: resolvedPurchase.shipType,
     targetWaypoint: shipyard.symbol,
     expansionTarget: nextExpansionType ?? "FALLBACK_PRIORITY",
     preferredShipTypes,
+    purchasePrice: resolvedPurchase.purchasePrice,
   });
 }
 
@@ -412,4 +409,6 @@ export const __test_only = {
   chooseNextExpansionTeamType,
   buildPreferredShipTypesForExpansion,
   resolveFallbackShipType,
+  resolvePurchaseTargetWithPrice,
+  canAffordShipPurchase,
 };

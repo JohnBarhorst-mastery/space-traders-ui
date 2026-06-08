@@ -1,6 +1,8 @@
 import { Suspense } from "react";
 import Link from "next/link";
 import { getMarket, getMyShips } from "@/lib/dal";
+import { getServerResetDate } from "@/lib/api/queries/server-status";
+import { getLatestMarketPricingSnapshot } from "@/lib/db/market";
 import TradePanel from "./TradePanel";
 import ShipRoutingSection from "@/components/shared/ShipRoutingSection";
 import type { components } from "@/lib/api/types";
@@ -98,9 +100,11 @@ export type DockedShip = {
 function PriceTable({
   market,
   dockedShips,
+  enableTrading,
 }: {
   market: Market;
   dockedShips: DockedShip[];
+  enableTrading: boolean;
 }) {
   const goods = market.tradeGoods ?? [];
 
@@ -129,6 +133,7 @@ function PriceTable({
           good={good}
           dockedShips={dockedShips}
           waypointSymbol={market.symbol}
+          enableTrading={enableTrading}
         />
       ))}
     </div>
@@ -139,10 +144,12 @@ function PriceRow({
   good,
   dockedShips,
   waypointSymbol,
+  enableTrading,
 }: {
   good: MarketTradeGood;
   dockedShips: DockedShip[];
   waypointSymbol: string;
+  enableTrading: boolean;
 }) {
   return (
     <div className="border-b border-zinc-800 last:border-0 py-3">
@@ -166,7 +173,7 @@ function PriceRow({
       </div>
 
       {/* Buy/sell controls (only if ships are docked) */}
-      {dockedShips.length > 0 && (
+      {enableTrading && dockedShips.length > 0 && (
         <TradePanel
           good={good}
           dockedShips={dockedShips}
@@ -308,10 +315,16 @@ export default async function MarketView({
 }) {
   const systemSymbol = waypointSymbol.split("-").slice(0, 2).join("-");
 
-  const [market, { data: ships }] = await Promise.all([
+  const [market, { data: ships }, { resetDate }] = await Promise.all([
     getMarket(waypointSymbol),
     getMyShips(),
+    getServerResetDate(),
   ]);
+
+  const latestPricingSnapshot = getLatestMarketPricingSnapshot(
+    waypointSymbol,
+    resetDate
+  );
 
   // Ships that are DOCKED at this exact waypoint — can buy/sell
   const dockedShips: DockedShip[] = ships
@@ -334,6 +347,12 @@ export default async function MarketView({
   );
 
   const hasLivePrices = (market.tradeGoods?.length ?? 0) > 0;
+  const fallbackPricingMarket = hasLivePrices
+    ? null
+    : latestPricingSnapshot?.market ?? null;
+  const pricingMarket = hasLivePrices ? market : fallbackPricingMarket;
+  const hasKnownPrices = (pricingMarket?.tradeGoods?.length ?? 0) > 0;
+  const pricingSnapshotAt = latestPricingSnapshot?.snapshotAt ?? null;
   const hasTransactions = (market.transactions?.length ?? 0) > 0;
 
   return (
@@ -356,6 +375,11 @@ export default async function MarketView({
             </Link>
           </div>
           <div className="flex flex-col items-end gap-1.5">
+            {hasKnownPrices && pricingSnapshotAt !== null && (
+              <span className="font-mono text-xs text-zinc-500 text-right max-w-xs">
+                Last refreshed at {new Date(pricingSnapshotAt).toLocaleString()}
+              </span>
+            )}
             {dockedShips.length > 0 && (
               <span className="font-mono text-xs text-green-400 bg-green-400/10 border border-green-400/20 px-2 py-0.5 rounded">
                 {dockedShips.length === 1
@@ -363,9 +387,14 @@ export default async function MarketView({
                   : `${dockedShips.length} ships docked`}
               </span>
             )}
-            {!hasLivePrices && (
+            {!hasLivePrices && hasKnownPrices && (
               <span className="font-mono text-xs text-zinc-500 text-right max-w-xs">
-                Dock a ship here to see live prices
+                Showing last known pricing data
+              </span>
+            )}
+            {!hasLivePrices && !hasKnownPrices && (
+              <span className="font-mono text-xs text-zinc-500 text-right max-w-xs">
+                Dock a ship here to capture pricing
               </span>
             )}
           </div>
@@ -373,15 +402,21 @@ export default async function MarketView({
       </div>
 
       {/* ── Price table (ship present) ──────────────────────────────── */}
-      {hasLivePrices && (
+      {hasKnownPrices && pricingMarket && (
         <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5 flex flex-col gap-4">
-          <SectionHeading>Trade Goods</SectionHeading>
-          <PriceTable market={market} dockedShips={dockedShips} />
+          <SectionHeading>
+            {hasLivePrices ? "Trade Goods" : "Last Known Trade Goods"}
+          </SectionHeading>
+          <PriceTable
+            market={pricingMarket}
+            dockedShips={dockedShips}
+            enableTrading={hasLivePrices}
+          />
         </div>
       )}
 
       {/* ── Goods lists (no ship / fallback) ────────────────────────── */}
-      {!hasLivePrices && (
+      {!hasKnownPrices && (
         <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5 flex flex-col gap-5">
           <SectionHeading>Known Goods</SectionHeading>
           <GoodsList goods={market.exports} label="Exports" />

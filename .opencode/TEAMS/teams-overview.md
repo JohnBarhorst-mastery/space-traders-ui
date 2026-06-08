@@ -28,11 +28,15 @@ The COMMAND ship remains responsible for fleet growth and team enablement:
 - After saturation, create additional teams by highest profit potential.
 - Fill existing MINER teams to target composition before starting additional
   new teams.
+- Target producer count per team is 5 (MINER or SIPHONER by team type), plus at
+  least one HAULER.
 
 ## Bootstrap Credit Rule
 
 - During BOOTSTRAP, growth spending uses a reduced operating floor (`10_000`)
   rather than the standard long-horizon reserve policy.
+- BOOTSTRAP remains active until there are at least 5 dedicated producer ships
+  (`MINER` and/or `SIPHONER`, excluding COMMAND).
 
 ## Team Name Conventions
 

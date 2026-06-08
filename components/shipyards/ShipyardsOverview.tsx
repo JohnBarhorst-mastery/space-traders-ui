@@ -2,7 +2,7 @@ import Link from "next/link";
 import { connection } from "next/server";
 import { getServerResetDate } from "@/lib/api/queries/server-status";
 import { getCachedWaypointsByTrait } from "@/lib/db/waypoints";
-import { getLatestShipyardSnapshotsForWaypoints } from "@/lib/db/shipyard";
+import { getLatestShipyardPricingSnapshotsForWaypoints } from "@/lib/db/shipyard";
 import DiscoveredWaypointCard from "@/components/shared/DiscoveredWaypointCard";
 import type { KnownData } from "@/components/shared/DiscoveredWaypointCard";
 
@@ -13,7 +13,7 @@ export default async function ShipyardsOverview() {
   const discoveredShipyards = getCachedWaypointsByTrait("SHIPYARD", resetDate);
 
   const shipyardSymbols = discoveredShipyards.map((wp) => wp.symbol);
-  const snapshotsByWaypoint = getLatestShipyardSnapshotsForWaypoints(
+  const snapshotsByWaypoint = getLatestShipyardPricingSnapshotsForWaypoints(
     shipyardSymbols,
     resetDate
   );
@@ -29,7 +29,7 @@ export default async function ShipyardsOverview() {
       if (shipyard) {
         stats.push({ label: "Ship types", value: String(shipyard.shipTypes.length) });
         if (shipyard.ships) {
-          stats.push({ label: "Listings", value: String(shipyard.ships.length) });
+          stats.push({ label: "Known prices", value: String(shipyard.ships.length) });
         }
         if (shipyard.modificationsFee !== undefined) {
           stats.push({

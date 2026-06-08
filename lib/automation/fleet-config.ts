@@ -32,10 +32,10 @@ export const PURCHASE_PRIORITY: string[] = [
 // ─── Phase transitions ────────────────────────────────────────────────────────
 
 /**
- * Number of dedicated miner ships (not command frigate) required before
- * the command frigate transitions from MINER to HAULER role.
+ * Number of dedicated producer ships (MINER or SIPHONER, excluding COMMAND)
+ * required before the orchestrator leaves BOOTSTRAP phase.
  */
-export const HAULER_TRANSITION_AT = 2;
+export const HAULER_TRANSITION_AT = 5;
 
 /**
  * Total fleet size at which the orchestrator transitions from GROWTH to
@@ -70,7 +70,7 @@ export const BOOTSTRAP_CREDIT_FLOOR = 10_000;
  * Target dedicated producer ships per team before starting another new team.
  * Applies to both MINER and SIPHON teams (MINER members or SIPHONER members).
  */
-export const PRODUCERS_PER_TEAM_TARGET = 2;
+export const PRODUCERS_PER_TEAM_TARGET = 5;
 
 /**
  * @deprecated Use PRODUCERS_PER_TEAM_TARGET. Kept as an alias to minimize

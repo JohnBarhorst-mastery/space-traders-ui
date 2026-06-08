@@ -6,12 +6,14 @@ import {
   getRepairCost,
   getScrapValue,
 } from "@/lib/dal";
+import { getServerResetDate } from "@/lib/api/queries/server-status";
+import { getLatestShipyardPricingSnapshot } from "@/lib/db/shipyard";
 import ShipPurchasePanel from "./ShipPurchasePanel";
 import ShipMaintenancePanel from "./ShipMaintenancePanel";
 import ShipRoutingSection from "@/components/shared/ShipRoutingSection";
 import type { components } from "@/lib/api/types";
 
-type Ship = components["schemas"]["Ship"];
+type Shipyard = components["schemas"]["Shipyard"];
 type ShipyardTransaction = components["schemas"]["ShipyardTransaction"];
 
 // ─── Shared helpers ───────────────────────────────────────────────────────────
@@ -91,6 +93,64 @@ function RoutingSkeleton() {
   );
 }
 
+function LastKnownListingsTable({ shipyard }: { shipyard: Shipyard }) {
+  const listings = shipyard.ships ?? [];
+
+  if (listings.length === 0) {
+    return (
+      <p className="font-mono text-xs text-zinc-500">
+        No listing prices captured yet. Visit this shipyard with a ship present
+        to capture pricing.
+      </p>
+    );
+  }
+
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full text-left border-collapse">
+        <thead>
+          <tr className="border-b border-zinc-800">
+            {[
+              "Type",
+              "Price",
+              "Supply",
+              "Activity",
+            ].map((h) => (
+              <th
+                key={h}
+                className="font-mono text-xs tracking-wider text-zinc-600 uppercase pb-2 pr-6 last:pr-0"
+              >
+                {h}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          {listings.map((listing) => (
+            <tr
+              key={`${listing.type}-${listing.purchasePrice}`}
+              className="border-b border-zinc-800/50 last:border-0"
+            >
+              <td className="font-mono text-xs text-zinc-300 py-2 pr-6">
+                {listing.type}
+              </td>
+              <td className="font-mono text-xs text-green-400 py-2 pr-6">
+                {listing.purchasePrice.toLocaleString()} cr
+              </td>
+              <td className="font-mono text-xs text-zinc-500 py-2 pr-6">
+                {listing.supply ?? "-"}
+              </td>
+              <td className="font-mono text-xs text-zinc-500 py-2">
+                {listing.activity ?? "-"}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
 // ─── Main RSC ─────────────────────────────────────────────────────────────────
 
 export default async function ShipyardView({
@@ -101,10 +161,23 @@ export default async function ShipyardView({
   const systemSymbol = waypointSymbol.split("-").slice(0, 2).join("-");
 
   // Parallel data fetch: shipyard data + fleet list
-  const [shipyard, { data: ships }] = await Promise.all([
+  const [shipyard, { data: ships }, { resetDate }] = await Promise.all([
     getShipyard(waypointSymbol),
     getMyShips(),
+    getServerResetDate(),
   ]);
+
+  const latestPricingSnapshot = getLatestShipyardPricingSnapshot(
+    waypointSymbol,
+    resetDate
+  );
+  const fallbackPricingShipyard =
+    (shipyard.ships?.length ?? 0) > 0
+      ? shipyard
+      : latestPricingSnapshot?.shipyard ?? null;
+  const hasLiveListings = (shipyard.ships?.length ?? 0) > 0;
+  const hasKnownListings = (fallbackPricingShipyard?.ships?.length ?? 0) > 0;
+  const pricingSnapshotAt = latestPricingSnapshot?.snapshotAt ?? null;
 
   // Ships that are DOCKED at this exact waypoint (can use shipyard services)
   const dockedHere = ships.filter(
@@ -149,6 +222,16 @@ export default async function ShipyardView({
             {waypointSymbol}
           </h1>
           <span className="font-mono text-xs text-zinc-500">Shipyard</span>
+          {hasKnownListings && pricingSnapshotAt !== null && (
+            <span className="font-mono text-xs text-zinc-500">
+              Last refreshed at {new Date(pricingSnapshotAt).toLocaleString()}
+            </span>
+          )}
+          {!hasLiveListings && hasKnownListings && (
+            <span className="font-mono text-xs text-zinc-500">
+              Showing last known listing prices
+            </span>
+          )}
         </div>
         {isRich && modificationsFee > 0 && (
           <span className="font-mono text-xs text-zinc-500 text-right">
@@ -172,6 +255,14 @@ export default async function ShipyardView({
           waypointSymbol={waypointSymbol}
         />
       </div>
+
+      {!hasLiveListings && hasKnownListings && fallbackPricingShipyard && (
+        <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5 flex flex-col gap-4">
+          <SectionHeading>Last Known Listing Prices</SectionHeading>
+          <div className="h-px bg-zinc-800" />
+          <LastKnownListingsTable shipyard={fallbackPricingShipyard} />
+        </div>
+      )}
 
       {/* ── Your Ships Here ── */}
       {maintenanceData.length > 0 && (

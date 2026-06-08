@@ -114,4 +114,76 @@ describe("purchase orchestrator helpers", () => {
   it("falls back to final purchase priority when fleet outgrows list", () => {
     expect(__test_only.resolveFallbackShipType(999)).toBe("SHIP_SIPHON_DRONE");
   });
+
+  it("uses live listing price for the first available preferred ship", () => {
+    const resolved = __test_only.resolvePurchaseTargetWithPrice({
+      preferredShipTypes: ["SHIP_LIGHT_HAULER", "SHIP_MINING_DRONE"],
+      liveListings: [
+        { type: "SHIP_MINING_DRONE", purchasePrice: 42_000 },
+        { type: "SHIP_SURVEYOR", purchasePrice: 55_000 },
+      ],
+      getLastKnownPrice: () => null,
+    });
+
+    expect(resolved).toEqual({
+      shipType: "SHIP_MINING_DRONE",
+      purchasePrice: 42_000,
+    });
+  });
+
+  it("uses last-known goal ship price when live listings are unavailable", () => {
+    const resolved = __test_only.resolvePurchaseTargetWithPrice({
+      preferredShipTypes: ["SHIP_LIGHT_HAULER", "SHIP_MINING_DRONE"],
+      getLastKnownPrice: (shipType) =>
+        shipType === "SHIP_LIGHT_HAULER" ? 155_000 : null,
+    });
+
+    expect(resolved).toEqual({
+      shipType: "SHIP_LIGHT_HAULER",
+      purchasePrice: 155_000,
+    });
+  });
+
+  it("returns null when no price is known for the goal ship", () => {
+    const resolved = __test_only.resolvePurchaseTargetWithPrice({
+      preferredShipTypes: ["SHIP_LIGHT_HAULER", "SHIP_MINING_DRONE"],
+      getLastKnownPrice: () => null,
+    });
+
+    expect(resolved).toBeNull();
+  });
+
+  it("enforces phase-aware purchase affordability thresholds", () => {
+    expect(
+      __test_only.canAffordShipPurchase({
+        phase: "BOOTSTRAP",
+        credits: 165_000,
+        purchasePrice: 155_000,
+      })
+    ).toBe(true);
+
+    expect(
+      __test_only.canAffordShipPurchase({
+        phase: "BOOTSTRAP",
+        credits: 164_999,
+        purchasePrice: 155_000,
+      })
+    ).toBe(false);
+
+    expect(
+      __test_only.canAffordShipPurchase({
+        phase: "GROWTH",
+        credits: 205_000,
+        purchasePrice: 155_000,
+      })
+    ).toBe(true);
+
+    expect(
+      __test_only.canAffordShipPurchase({
+        phase: "GROWTH",
+        credits: 204_999,
+        purchasePrice: 155_000,
+      })
+    ).toBe(false);
+  });
 });

@@ -14,13 +14,13 @@ export function detectPhase(
   const automatedShips = ships.filter((s) => automatedSymbols.has(s.symbol));
   if (automatedShips.length === 0) return "BOOTSTRAP";
 
-  const dedicatedMiners = automatedShips.filter((s) => {
+  const dedicatedProducers = automatedShips.filter((s) => {
     if (commandShipSymbol && s.symbol === commandShipSymbol) return false;
     const row = getShipRoleRow(s.symbol);
-    return row?.role === "MINER";
+    return row?.role === "MINER" || row?.role === "SIPHONER";
   }).length;
 
-  if (dedicatedMiners < HAULER_TRANSITION_AT) return "BOOTSTRAP";
+  if (dedicatedProducers < HAULER_TRANSITION_AT) return "BOOTSTRAP";
   if (automatedShips.length < MATURE_PHASE_AT) return "GROWTH";
   return "MATURE";
 }

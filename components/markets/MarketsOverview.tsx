@@ -2,7 +2,7 @@ import Link from "next/link";
 import { connection } from "next/server";
 import { getServerResetDate } from "@/lib/api/queries/server-status";
 import { getCachedWaypointsByTrait } from "@/lib/db/waypoints";
-import { getLatestMarketSnapshotsForWaypoints } from "@/lib/db/market";
+import { getLatestMarketPricingSnapshotsForWaypoints } from "@/lib/db/market";
 import DiscoveredWaypointCard from "@/components/shared/DiscoveredWaypointCard";
 import type { KnownData } from "@/components/shared/DiscoveredWaypointCard";
 
@@ -13,7 +13,7 @@ export default async function MarketsOverview() {
   const discoveredMarkets = getCachedWaypointsByTrait("MARKETPLACE", resetDate);
 
   const marketSymbols = discoveredMarkets.map((wp) => wp.symbol);
-  const snapshotsByWaypoint = getLatestMarketSnapshotsForWaypoints(
+  const snapshotsByWaypoint = getLatestMarketPricingSnapshotsForWaypoints(
     marketSymbols,
     resetDate
   );
@@ -30,7 +30,7 @@ export default async function MarketsOverview() {
         stats.push({ label: "Exports", value: String(market.exports.length) });
         stats.push({ label: "Imports", value: String(market.imports.length) });
         if (market.tradeGoods) {
-          stats.push({ label: "Live prices", value: String(market.tradeGoods.length) });
+          stats.push({ label: "Known prices", value: String(market.tradeGoods.length) });
         }
 
         knownData = {

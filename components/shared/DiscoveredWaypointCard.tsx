@@ -250,12 +250,17 @@ export default function DiscoveredWaypointCard({
         </div>
         <div className="flex flex-col items-end gap-0.5">
           <span className="font-mono text-[10px] tracking-wider uppercase text-zinc-600">
-            Last known
+            Last refreshed at
           </span>
           {snapshotAt === null ? (
-            <span className="font-mono text-xs text-zinc-500">Never scanned</span>
+            <span className="font-mono text-xs text-zinc-500">No pricing yet</span>
           ) : (
-            <RelativeTime timestamp={snapshotAt} />
+            <>
+              <span className="font-mono text-xs text-zinc-400">
+                {new Date(snapshotAt).toLocaleString()}
+              </span>
+              <RelativeTime timestamp={snapshotAt} />
+            </>
           )}
         </div>
       </div>

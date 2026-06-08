@@ -1,0 +1,130 @@
+import { createApiClient } from "@/lib/api/client";
+import { formatApiError } from "@/lib/api/error";
+import { createAutomationLogger } from "@/lib/automation/logger";
+import { decideDeliverContractStep } from "@/lib/automation/tasks/deliver-contract-policy";
+import type {
+  DeliverContractMeta,
+  FleetTask,
+  TickContext,
+  TickResult,
+} from "@/lib/automation/types";
+
+import {
+  clearTaskRouteStateIfPresent,
+} from "../shared/route-state";
+import {
+  ensureShipStatusAtWaypoint,
+  executeTaskRouteStep,
+} from "../shared/navigation";
+import { updateTag } from "../shared/update-tag";
+import type { Ship } from "../types";
+
+const tickShipLogger = createAutomationLogger("tickShip");
+
+export async function tickDeliverContract(params: {
+  ship: Ship;
+  task: FleetTask;
+  ctx: TickContext;
+}): Promise<TickResult> {
+  const { ship, task, ctx } = params;
+  const meta = JSON.parse(task.metadata) as DeliverContractMeta;
+  const client = createApiClient(ctx.token);
+  const { symbol: shipSymbol } = ship;
+
+  const decision = decideDeliverContractStep({ ship, meta });
+
+  const routeDestination =
+    decision.kind === "TRAVEL"
+      ? decision.targetWaypoint
+      : decision.kind === "WAIT_IN_TRANSIT"
+      ? meta.routeState?.destinationWaypoint ?? meta.destinationWaypoint
+      : ship.nav.waypointSymbol === meta.destinationWaypoint
+      ? meta.destinationWaypoint
+      : null;
+
+  if (routeDestination) {
+    const routeStep = await executeTaskRouteStep({
+      ship,
+      client,
+      ctx,
+      taskId: task.id,
+      meta,
+      destinationWaypoint: routeDestination,
+      taskLabel: "DELIVER_CONTRACT",
+    });
+
+    if (routeStep !== "arrived") {
+      return routeStep;
+    }
+  } else if (decision.kind !== "WAIT_IN_TRANSIT") {
+    clearTaskRouteStateIfPresent(task.id, meta);
+  }
+
+  switch (decision.kind) {
+    case "WAIT_IN_TRANSIT":
+      return "continue";
+
+    case "TRAVEL": {
+      return "continue";
+    }
+
+    case "ENSURE_POSTURE": {
+      const posture = await ensureShipStatusAtWaypoint({
+        ship,
+        client,
+        targetWaypoint: decision.targetWaypoint,
+        desiredStatus: decision.desiredStatus,
+        taskLabel: "DELIVER_CONTRACT",
+      });
+      return posture === "arrived" ? "continue" : posture;
+    }
+
+    case "FAIL_NO_CARGO":
+      tickShipLogger.error("No cargo to deliver", {
+        shipSymbol,
+        taskType: "DELIVER_CONTRACT",
+        tradeSymbol: meta.tradeSymbol,
+        contractId: meta.contractId,
+      });
+      return "failed";
+
+    case "DELIVER": {
+      const { data, error } = await client.POST(
+        "/my/contracts/{contractId}/deliver",
+        {
+          params: { path: { contractId: meta.contractId } },
+          body: {
+            shipSymbol,
+            tradeSymbol: meta.tradeSymbol,
+            units: decision.units,
+          },
+        }
+      );
+      if (error) {
+        tickShipLogger.error("Deliver contract error", {
+          shipSymbol,
+          taskType: "DELIVER_CONTRACT",
+          contractId: meta.contractId,
+          tradeSymbol: meta.tradeSymbol,
+          message: formatApiError(error),
+        });
+        return "failed";
+      }
+
+      ctx.onContractStateChanged?.();
+
+      updateTag("my-contracts");
+      updateTag("my-ships");
+
+      const contract = data.data.contract;
+      const isFulfilled =
+        contract.terms.deliver?.every((d) => d.unitsFulfilled >= d.unitsRequired) ??
+        false;
+
+      return isFulfilled ? "complete" : "continue";
+    }
+
+    default:
+      return "continue";
+  }
+}

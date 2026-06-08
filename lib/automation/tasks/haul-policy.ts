@@ -84,11 +84,9 @@ export function decideHaulStep(params: {
     return { kind: "WAIT_IN_TRANSIT" };
   }
 
-  const cargoFraction =
-    ship.cargo.capacity > 0 ? ship.cargo.units / ship.cargo.capacity : 0;
-
   const shouldSell =
-    cargoFraction >= 0.8 || (waitingProducersCount === 0 && ship.cargo.units > 0);
+    ship.cargo.units >= ship.cargo.capacity ||
+    (waitingProducersCount === 0 && ship.cargo.units > 0);
 
   if (!shouldSell) {
     if (ship.nav.waypointSymbol !== meta.miningWaypoint) {
