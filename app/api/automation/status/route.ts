@@ -5,11 +5,25 @@ import { getAutomatedShips, getFleetTasksForShip, getShipRoleRow } from "@/lib/d
 import type { ShipRole, FleetTask } from "@/lib/automation/types";
 import { ensureAutomationLoopRunning, isAutomationLoopRunning } from "@/lib/automation/automation-loop";
 import {
+  getFleetTeamMembersByTeamIds,
   getFleetTeamMembersByShips,
   getFleetTeamsByIds,
 } from "@/lib/db/fleet-teams";
 import { PRODUCERS_PER_TEAM_TARGET } from "@/lib/automation/fleet-config";
 import { evaluateTeamFillStatuses } from "@/lib/automation/tasks/miner-team-policy";
+
+function teamMemberRoleToShipRole(memberRole: string | null | undefined): ShipRole | null {
+  switch (memberRole) {
+    case "COMMAND":
+    case "MINER":
+    case "SIPHONER":
+    case "HAULER":
+    case "SCOUT":
+      return memberRole;
+    default:
+      return null;
+  }
+}
 
 export async function GET() {
   try {
@@ -24,20 +38,35 @@ export async function GET() {
 
     const daemon = getDaemonState();
     const automatedShips = getAutomatedShips();
+    const automatedShipSet = new Set(automatedShips);
 
     const memberships = getFleetTeamMembersByShips(automatedShips);
-    const teamIds = [...new Set(memberships.map((m) => m.teamId))];
+    const teamIds = [...new Set(memberships.map((member) => member.teamId))];
     const teams = getFleetTeamsByIds(teamIds);
+    const teamIdsForSummaries = [...new Set(teams.map((team) => team.id))];
+    const teamSummaryMembers = getFleetTeamMembersByTeamIds(teamIdsForSummaries);
     const teamById = new Map(teams.map((team) => [team.id, team]));
-    const memberByShip = new Map(memberships.map((member) => [member.shipSymbol, member]));
+    const memberByShip = new Map(
+      teamSummaryMembers.map((member) => [member.shipSymbol, member])
+    );
     const teamFillStatuses = evaluateTeamFillStatuses({
       teams,
-      members: memberships,
+      members: teamSummaryMembers,
       producersPerTeamTarget: PRODUCERS_PER_TEAM_TARGET,
     });
     const teamFillById = new Map(teamFillStatuses.map((status) => [status.teamId, status]));
+    const teamMembersByTeamId = new Map<number, typeof teamSummaryMembers>();
+    for (const member of teamSummaryMembers) {
+      const list = teamMembersByTeamId.get(member.teamId) ?? [];
+      list.push(member);
+      teamMembersByTeamId.set(member.teamId, list);
+    }
+    const statusShipSymbols = [...new Set([
+      ...automatedShips,
+      ...teamSummaryMembers.map((member) => member.shipSymbol),
+    ])].sort((a, b) => a.localeCompare(b));
 
-    const ships = automatedShips.map((shipSymbol) => {
+    const ships = statusShipSymbols.map((shipSymbol) => {
       const roleRow = getShipRoleRow(shipSymbol);
       const tasks = getFleetTasksForShip(shipSymbol);
       const currentTask: FleetTask | null =
@@ -46,11 +75,17 @@ export async function GET() {
         null;
       const membership = memberByShip.get(shipSymbol);
       const team = membership ? teamById.get(membership.teamId) : null;
+      const persistedRole = roleRow?.role ?? "IDLE";
+      const memberRole = teamMemberRoleToShipRole(membership?.memberRole ?? null);
+      const role =
+        persistedRole !== "IDLE"
+          ? persistedRole
+          : memberRole ?? persistedRole;
 
       return {
         shipSymbol,
         automationEnabled: roleRow?.automationEnabled ?? false,
-        role: (roleRow?.role ?? "IDLE") as ShipRole,
+        role,
         currentTask,
         teamId: team?.id ?? null,
         teamName: team?.name ?? null,
@@ -72,6 +107,17 @@ export async function GET() {
     const teamSummaries = teams
       .map((team) => {
         const fill = teamFillById.get(team.id);
+        const members = teamMembersByTeamId.get(team.id) ?? [];
+        const automatedProducerCount = members.filter(
+          (member) =>
+            (member.memberRole === "MINER" || member.memberRole === "SIPHONER") &&
+            automatedShipSet.has(member.shipSymbol)
+        ).length;
+        const automatedHaulerCount = members.filter(
+          (member) =>
+            member.memberRole === "HAULER" && automatedShipSet.has(member.shipSymbol)
+        ).length;
+
         return {
           teamId: team.id,
           teamName: team.name,
@@ -82,7 +128,9 @@ export async function GET() {
           teamPrimaryMiningWaypoint: team.primaryMiningWaypoint,
           producersPerTeamTarget: PRODUCERS_PER_TEAM_TARGET,
           producerCount: fill?.producerCount ?? 0,
+          automatedProducerCount,
           haulerCount: fill?.haulerCount ?? 0,
+          automatedHaulerCount,
           missingProducers:
             fill?.missingProducers ?? PRODUCERS_PER_TEAM_TARGET,
           missingHauler: fill?.missingHauler ?? true,

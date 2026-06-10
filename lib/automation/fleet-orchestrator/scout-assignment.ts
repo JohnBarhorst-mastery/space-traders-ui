@@ -17,7 +17,6 @@ const orchestratorLogger = createAutomationLogger("orchestrator");
 const ASSIGNABLE_SCOUT_ROLES: ShipRole[] = [
   "MINER",
   "SIPHONER",
-  "HAULER",
   "SURVEYOR",
   "SCOUT",
   "COMMAND",
@@ -95,6 +94,10 @@ export async function assignScoutFallbackTask({
   ship,
   roleHint,
 }: AssignScoutFallbackTaskParams): Promise<boolean> {
+  if (roleHint === "HAULER") {
+    return false;
+  }
+
   const waypoints = getCachedSystemWaypoints(ship.nav.systemSymbol, ctx.resetDate) ?? [];
   const route = buildPricingDataTargets(waypoints);
 

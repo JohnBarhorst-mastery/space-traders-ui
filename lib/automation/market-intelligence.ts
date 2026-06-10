@@ -14,6 +14,15 @@ export interface SellMarketMatch {
   fuelRequired: number;
 }
 
+export interface NetSellMarketMatch {
+  waypointSymbol: string;
+  grossRevenue: number;
+  fuelRequired: number;
+  fuelUnitPrice: number;
+  fuelCostCredits: number;
+  netRevenue: number;
+}
+
 function getShipPosition(ship: Ship): { x: number; y: number } {
   return {
     x: ship.nav.route.destination.x,
@@ -26,6 +35,48 @@ function estimateFuelRequired(ship: Ship, waypoint: Waypoint): number {
   const pos = getShipPosition(ship);
   const dist = calcDistance(pos.x, pos.y, waypoint.x, waypoint.y);
   return calcFuelCost(dist, ship.nav.flightMode);
+}
+
+function estimateFuelBetweenWaypoints(
+  from: Waypoint,
+  to: Waypoint,
+  mode: components["schemas"]["ShipNavFlightMode"]
+): number {
+  if (from.symbol === to.symbol) return 0;
+  const dist = calcDistance(from.x, from.y, to.x, to.y);
+  return calcFuelCost(dist, mode);
+}
+
+function getBestFuelUnitPurchasePrice(
+  waypoints: Waypoint[],
+  resetDate: Date
+): number {
+  let best: number | null = null;
+
+  for (const waypoint of waypoints) {
+    const hasMarketplace = waypoint.traits.some(
+      (t) => t.symbol === "MARKETPLACE"
+    );
+    if (!hasMarketplace) continue;
+
+    const snapshot = getLatestMarketSnapshot(waypoint.symbol, resetDate);
+    if (!snapshot?.tradeGoods) continue;
+
+    const fuelGood = snapshot.tradeGoods.find(
+      (g) =>
+        g.symbol === "FUEL" && (g.type === "EXPORT" || g.type === "EXCHANGE")
+    );
+    if (!fuelGood) continue;
+
+    const purchasePrice = Number(fuelGood.purchasePrice);
+    if (!Number.isFinite(purchasePrice) || purchasePrice <= 0) continue;
+
+    if (best === null || purchasePrice < best) {
+      best = purchasePrice;
+    }
+  }
+
+  return best ?? 0;
 }
 
 function canReachWaypointWithCurrentFuel(ship: Ship, waypoint: Waypoint): boolean {
@@ -81,6 +132,111 @@ export function getBestSellMarket(
         waypointSymbol: waypoint.symbol,
         sellPrice: tradeGood.sellPrice,
       };
+    }
+  }
+
+  return best;
+}
+
+export function getBestNetSellMarketForCargo(params: {
+  ship: Ship;
+  cargo: Array<{
+    symbol: components["schemas"]["TradeSymbol"];
+    units: number;
+  }>;
+  resetDate: Date;
+  returnWaypointSymbol?: string;
+}): NetSellMarketMatch | null {
+  const { ship, cargo, resetDate, returnWaypointSymbol } = params;
+
+  const systemSymbol = ship.nav.systemSymbol;
+  const waypoints = getCachedSystemWaypoints(systemSymbol, resetDate);
+  if (!waypoints) return null;
+
+  const cargoBySymbol = new Map<string, number>();
+  for (const item of cargo) {
+    if (item.symbol === "FUEL") continue;
+    if (!Number.isFinite(item.units) || item.units <= 0) continue;
+    cargoBySymbol.set(item.symbol, (cargoBySymbol.get(item.symbol) ?? 0) + item.units);
+  }
+  if (cargoBySymbol.size === 0) return null;
+
+  const waypointBySymbol = new Map(waypoints.map((waypoint) => [waypoint.symbol, waypoint]));
+  const returnWaypoint = returnWaypointSymbol
+    ? waypointBySymbol.get(returnWaypointSymbol)
+    : undefined;
+  const fuelUnitPrice = getBestFuelUnitPurchasePrice(waypoints, resetDate);
+
+  let best: NetSellMarketMatch | null = null;
+
+  for (const waypoint of waypoints) {
+    const hasMarketplace = waypoint.traits.some(
+      (t) => t.symbol === "MARKETPLACE"
+    );
+    if (!hasMarketplace) continue;
+
+    const snapshot = getLatestMarketSnapshot(waypoint.symbol, resetDate);
+    if (!snapshot?.tradeGoods) continue;
+
+    let grossRevenue = 0;
+    for (const [symbol, units] of cargoBySymbol.entries()) {
+      const tradeGood = snapshot.tradeGoods.find(
+        (g) =>
+          g.symbol === symbol && (g.type === "IMPORT" || g.type === "EXCHANGE")
+      );
+      if (!tradeGood) continue;
+      grossRevenue += units * tradeGood.sellPrice;
+    }
+
+    if (grossRevenue <= 0) continue;
+
+    const outboundFuel = estimateFuelRequired(ship, waypoint);
+    const returnFuel =
+      returnWaypoint && waypoint.symbol !== returnWaypoint.symbol
+        ? estimateFuelBetweenWaypoints(waypoint, returnWaypoint, ship.nav.flightMode)
+        : 0;
+    const fuelRequired = outboundFuel + returnFuel;
+    const fuelCostCredits = fuelRequired * fuelUnitPrice;
+    const netRevenue = grossRevenue - fuelCostCredits;
+
+    const candidate: NetSellMarketMatch = {
+      waypointSymbol: waypoint.symbol,
+      grossRevenue,
+      fuelRequired,
+      fuelUnitPrice,
+      fuelCostCredits,
+      netRevenue,
+    };
+
+    if (!best) {
+      best = candidate;
+      continue;
+    }
+
+    if (candidate.netRevenue > best.netRevenue) {
+      best = candidate;
+      continue;
+    }
+
+    if (candidate.netRevenue === best.netRevenue) {
+      if (candidate.grossRevenue > best.grossRevenue) {
+        best = candidate;
+        continue;
+      }
+
+      if (candidate.grossRevenue === best.grossRevenue) {
+        if (candidate.fuelRequired < best.fuelRequired) {
+          best = candidate;
+          continue;
+        }
+
+        if (
+          candidate.fuelRequired === best.fuelRequired &&
+          candidate.waypointSymbol.localeCompare(best.waypointSymbol) < 0
+        ) {
+          best = candidate;
+        }
+      }
     }
   }
 

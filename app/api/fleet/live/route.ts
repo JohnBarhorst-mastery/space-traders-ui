@@ -119,6 +119,21 @@ function describeIdleReasonCode(code: string | null): string | null {
   }
 }
 
+function teamMemberRoleToShipRole(
+  memberRole: string | null | undefined
+): ShipRole | null {
+  switch (memberRole) {
+    case "COMMAND":
+    case "MINER":
+    case "SIPHONER":
+    case "HAULER":
+    case "SCOUT":
+      return memberRole;
+    default:
+      return null;
+  }
+}
+
 export async function GET() {
   try {
     const canAutoStart =
@@ -186,6 +201,12 @@ export async function GET() {
 
       const membership = memberByShip.get(ship.symbol);
       const team = membership ? teamById.get(membership.teamId) : null;
+      const persistedRole = roleRow?.role ?? "IDLE";
+      const memberRole = teamMemberRoleToShipRole(membership?.memberRole ?? null);
+      const automationRole =
+        persistedRole !== "IDLE"
+          ? persistedRole
+          : memberRole ?? persistedRole;
 
       const computedIdleReason = getIdleReason({
         ship,
@@ -201,7 +222,7 @@ export async function GET() {
       return {
         ship,
         automationEnabled,
-        automationRole: (roleRow?.role ?? "IDLE") as ShipRole,
+        automationRole,
         currentTask,
         teamId: team?.id ?? null,
         teamName: team?.name ?? null,

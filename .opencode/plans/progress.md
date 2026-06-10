@@ -8,6 +8,97 @@ OAS spec at project root: `space-traders-oas.json` (OpenAPI 3.0.1, 78 schemas, 6
 
 ## Completed
 
+### 46. COMMAND hauling handoff to permanent team HAULER
+- Updated `coordinateHaulers(...)` in `lib/automation/fleet-orchestrator/index.ts` so COMMAND hauling is truly last-resort during team build-up.
+- New behavior:
+  - If a producer waypoint's team has a permanent HAULER member in `fleet_team_members`, COMMAND is no longer kept as that waypoint's hauler.
+  - Any active COMMAND `HAUL` task for that waypoint is failed/cleared, allowing immediate reassignment to the team HAULER.
+  - When assigning new haulers:
+    - teams with a permanent HAULER member only select from those team HAULER ships,
+    - teams without a permanent HAULER prefer non-COMMAND candidates first and COMMAND only as fallback.
+- This keeps COMMAND available for expansion/intel work once a team is fully staffed.
+- Validation:
+  - `npx vitest run __tests__/lib/automation/haul-policy.test.ts __tests__/lib/automation/market-intelligence.test.ts __tests__/lib/automation/purchase-orchestrator.test.ts` ✅
+
+### 45. Fleet automation UI role mismatch fix for team-assigned haulers
+- Fixed status/live API role presentation when `ship_roles.role` is stale `IDLE` but the ship is team-assigned with active work.
+- Updated:
+  - `app/api/automation/status/route.ts`
+  - `app/api/fleet/live/route.ts`
+- Both routes now compute displayed role as:
+  - persisted `ship_roles.role` when non-`IDLE`, otherwise
+  - fallback to team membership role (`teamMemberRole`) when available.
+- This prevents HAULER team members with active tasks from showing as `IDLE` in automation/fleet UI role badges.
+- Validation:
+  - `npx vitest run __tests__/lib/automation/haul-policy.test.ts __tests__/lib/automation/market-intelligence.test.ts __tests__/lib/automation/purchase-orchestrator.test.ts` ✅
+  - `npx tsc --noEmit` ⚠️ existing unrelated errors remain in `__tests__/lib/automation/phase.test.ts`.
+
+### 44. Remove ACQUIRE_PRICING_DATA fallback from HAULER paths
+- Updated fallback assignment guard in `lib/automation/fleet-orchestrator/scout-assignment.ts`:
+  - `assignScoutFallbackTask(...)` now returns `false` when `roleHint === "HAULER"`.
+  - Removed `"HAULER"` from `ASSIGNABLE_SCOUT_ROLES`.
+- Updated orchestrator idle handling in `lib/automation/fleet-orchestrator/index.ts`:
+  - Dedicated/role hauler contexts now skip pricing-intel fallback assignment in idle branch.
+  - Idle escalation in `handleIdleShip(...)` now excludes dedicated/role hauler contexts from scout fallback assignment.
+  - Haulers remain in `HAULER_WAITING_PICKUP`/idle behavior until producer work is available.
+- Documented policy in `.opencode` plans:
+  - `/.opencode/plans/miner-team-system-plan.md`
+  - `/.opencode/plans/siphon-team-system-plan.md`
+  - pricing intel fallback is SCOUT/COMMAND only.
+- Validation:
+  - `npx vitest run __tests__/lib/automation/haul-policy.test.ts __tests__/lib/automation/market-intelligence.test.ts __tests__/lib/automation/purchase-orchestrator.test.ts` ✅
+  - `npx tsc --noEmit` ⚠️ existing unrelated errors remain in `__tests__/lib/automation/phase.test.ts`.
+
+### 43. MINER team docs update — HAULER net sell routing behavior
+- Updated `.opencode/plans/miner-team-system-plan.md` to document new HAULER runtime sell behavior for miner teams.
+- Documented locked-rule behavior:
+  - HAUL still prioritizes local contract delivery when deliverable.
+  - Otherwise HAUL picks best in-system market by estimated net credits (sale value minus estimated loop fuel cost).
+  - Falls back to team/base sell market when pricing intel is missing.
+- Documented implementation anchors:
+  - `lib/automation/market-intelligence.ts#getBestNetSellMarketForCargo`
+  - `lib/automation/ship-state-machine/tasks/haul.ts`
+  - `lib/automation/tasks/haul-policy.ts`
+- Added clarification in docs that refining remains capability-gated by installed modules, and current mining drones lack cargo capacity for refine batches.
+
+### 42. Graceful shutdown wiring for automation loop (Ctrl+C)
+- Updated `instrumentation.ts` to register one-time Node signal handlers for `SIGINT` and `SIGTERM` when automation is enabled.
+- Signal handling now calls `requestStop()` from `lib/automation/daemon-state.ts` so the automation loop can exit cleanly.
+- Added a forced-exit fallback timer (10s) to prevent stuck shutdowns if background handles/timers keep the process alive.
+- Added second-signal behavior: pressing Ctrl+C again exits immediately.
+- Added global guards to avoid duplicate handler registration during repeated initialization in the same process.
+- Follow-up fix for Next 16 Edge/runtime validation:
+  - moved all Node-only signal/process APIs out of root `instrumentation.ts` and into `lib/automation/shutdown-hooks.ts` (`server-only`),
+  - `instrumentation.ts` now dynamically imports shutdown hooks only inside Node runtime path.
+- Validation:
+  - `npx eslint instrumentation.ts` ✅
+  - `npx eslint instrumentation.ts lib/automation/shutdown-hooks.ts` ✅
+  - `npm run build` ✅
+
+### 41. Automation team summary fix for full membership counts
+- Fixed `/api/automation/status` to build team fill summaries from all persisted team memberships rather than only automation-enabled ships.
+- Added DB helpers in `lib/db/fleet-teams.ts`:
+  - `getFleetTeams()` for full team enumeration.
+  - `getFleetTeamMembersByTeamIds(teamIds)` for full per-team membership reads.
+- Updated status payload in `app/api/automation/status/route.ts` to:
+  - include team member ships in `ships` payload even when not automation-enabled,
+  - compute `producerCount` / `missingProducers` against full team membership,
+  - expose `automatedProducerCount` and `automatedHaulerCount` so UI can show active automation participation separately.
+- Updated `components/dashboard/FleetAutomationPanel.tsx` team row rendering to show separate automation-participation counts alongside total team composition.
+- Added tests in `__tests__/lib/automation/miner-team-status-summary.test.ts` to lock expected behavior for full team composition counts and separate automated counts.
+- Validation:
+  - `npm test -- __tests__/lib/automation/miner-team-policy.test.ts __tests__/lib/automation/miner-team-status-summary.test.ts` ✅
+  - `npx eslint app/api/automation/status/route.ts components/dashboard/FleetAutomationPanel.tsx lib/db/fleet-teams.ts __tests__/lib/automation/miner-team-status-summary.test.ts` ✅
+
+### 40. COMMAND shipyard-intel loop for bootstrap purchases
+- Updated `lib/automation/fleet-orchestrator/purchase.ts` so COMMAND no longer stalls when target ship prices are unknown at reset.
+- Purchase targeting now resolves from known priced shipyard snapshots **across all shipyards in-system** (instead of a single nearest live shipyard call).
+- When no in-system shipyard has pricing for the current preferred ship type, COMMAND is assigned a persistent `ACQUIRE_PRICING_DATA` shipyard-only route (non-`singlePass`) to keep scanning until the needed hull is discovered.
+- Added command-task preemption support for `HAUL`, `ACQUIRE_PRICING_DATA`, and legacy `SCAN_MARKET` so purchase assignment/intel assignment can take over immediately.
+- Added helper test coverage in `__tests__/lib/automation/purchase-orchestrator.test.ts` for full shipyard route generation, command-intel task detection, known-shipyard target resolution, and unknown-target fallback.
+- Validation:
+  - `npm test -- __tests__/lib/automation/purchase-orchestrator.test.ts __tests__/lib/automation/scan-market-policy.test.ts` ✅
+
 ### 39. Market/Shipyard last-known pricing + refreshed timestamps
 - Added pricing-specific snapshot readers in `lib/db/market.ts` and `lib/db/shipyard.ts` to return the latest **post-reset snapshot with price data** (markets with `tradeGoods`, shipyards with `ships`).
 - Updated detail pages to show persisted last-known prices when live payloads are sparse:
@@ -2073,3 +2164,18 @@ SIPHONER) and make BOOTSTRAP phase transition use combined producer count.
 
 **Validation:**
 - `npm test -- __tests__/lib/automation/phase.test.ts __tests__/lib/automation/miner-team-policy.test.ts __tests__/lib/automation/purchase-orchestrator.test.ts` ✅ (24/24)
+
+### 45. Manual DB reset for fresh-agent start
+
+**Goal:** Wipe local SQLite state so a newly registered agent starts with no
+carried-over automation/cache data.
+
+**Actions taken:**
+- Deleted local SQLite files:
+  - `data/cache.db`
+  - `data/cache.db-shm`
+  - `data/cache.db-wal`
+- Verified `data/` is now empty.
+
+**Validation:**
+- Directory check: `data/` contains `0` entries.

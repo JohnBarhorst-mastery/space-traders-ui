@@ -47,7 +47,9 @@ interface AutomationStatus {
     teamPrimaryMiningWaypoint: string;
     producersPerTeamTarget: number;
     producerCount: number;
+    automatedProducerCount?: number;
     haulerCount: number;
+    automatedHaulerCount?: number;
     missingProducers: number;
     missingHauler: boolean;
     isFull: boolean;
@@ -454,7 +456,13 @@ export default function FleetAutomationPanel({
                   <span className="text-zinc-400">
                     {producerPlural} {team.producerCount}/{team.producersPerTeamTarget}
                   </span>
+                  <span className="text-zinc-500">
+                    automated {team.automatedProducerCount ?? 0}/{team.producerCount}
+                  </span>
                   <span className="text-zinc-400">haulers {team.haulerCount}/1</span>
+                  <span className="text-zinc-500">
+                    automated {(team.automatedHaulerCount ?? 0)}/{team.haulerCount}
+                  </span>
                   {!team.isFull && (
                     <span className="text-amber-300/80">
                       missing:{" "}

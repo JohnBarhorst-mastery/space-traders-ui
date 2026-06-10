@@ -55,6 +55,8 @@ tests, and UI stay aligned with intent as the automation system evolves.
   (MINER + SIPHONER), not miners-only.
 - Maintain loop viability and service assigned producer group first.
 - Refuel from cargo first (`fromCargo: true`) before buying market fuel.
+- Do not use `ACQUIRE_PRICING_DATA` fallback tasks for HAULER role; pricing
+  intel fallback is SCOUT/COMMAND only.
 
 ### ORCHESTRATOR
 

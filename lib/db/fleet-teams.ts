@@ -117,6 +117,15 @@ export function getFleetTeamMembersByShips(
     .all() as unknown as FleetTeamMember[];
 }
 
+export function getFleetTeamMembersByTeamIds(teamIds: number[]): FleetTeamMember[] {
+  if (teamIds.length === 0) return [];
+  return db
+    .select()
+    .from(fleetTeamMembers)
+    .where(inArray(fleetTeamMembers.teamId, teamIds))
+    .all() as unknown as FleetTeamMember[];
+}
+
 export function upsertFleetTeamMember(params: {
   teamId: number;
   shipSymbol: string;

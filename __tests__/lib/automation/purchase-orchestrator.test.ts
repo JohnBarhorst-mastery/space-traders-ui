@@ -51,6 +51,58 @@ describe("purchase orchestrator helpers", () => {
     ]);
   });
 
+  it("builds full deterministic shipyard intel route", () => {
+    const waypoints = [
+      makeWaypoint({ symbol: "X1-TEST-C", traits: ["SHIPYARD"] }),
+      makeWaypoint({ symbol: "X1-TEST-A", traits: ["SHIPYARD", "MARKETPLACE"] }),
+      makeWaypoint({ symbol: "X1-TEST-B", traits: ["SHIPYARD"] }),
+    ];
+
+    const route = __test_only.buildShipyardIntelRoute(waypoints);
+
+    expect(route).toEqual([
+      { waypointSymbol: "X1-TEST-A", hasMarket: true, hasShipyard: true },
+      { waypointSymbol: "X1-TEST-B", hasMarket: false, hasShipyard: true },
+      { waypointSymbol: "X1-TEST-C", hasMarket: false, hasShipyard: true },
+    ]);
+  });
+
+  it("identifies long-running command shipyard intel tasks", () => {
+    expect(
+      __test_only.isCommandShipyardIntelTask({
+        id: 1,
+        type: "ACQUIRE_PRICING_DATA",
+        metadata: JSON.stringify({
+          route: [{ waypointSymbol: "X1-TEST-A", hasMarket: true, hasShipyard: true }],
+          routeIndex: 0,
+        }),
+      } as never)
+    ).toBe(true);
+
+    expect(
+      __test_only.isCommandShipyardIntelTask({
+        id: 2,
+        type: "ACQUIRE_PRICING_DATA",
+        metadata: JSON.stringify({
+          route: [{ waypointSymbol: "X1-TEST-A", hasMarket: true, hasShipyard: false }],
+          routeIndex: 0,
+        }),
+      } as never)
+    ).toBe(false);
+
+    expect(
+      __test_only.isCommandShipyardIntelTask({
+        id: 3,
+        type: "ACQUIRE_PRICING_DATA",
+        metadata: JSON.stringify({
+          route: [{ waypointSymbol: "X1-TEST-A", hasMarket: true, hasShipyard: true }],
+          routeIndex: 0,
+          singlePass: true,
+        }),
+      } as never)
+    ).toBe(false);
+  });
+
   it("balances expansion target between miner and siphon progress", () => {
     const miner = __test_only.summarizeTeamExpansionStatus({
       teamType: "MINER",
@@ -142,6 +194,50 @@ describe("purchase orchestrator helpers", () => {
       shipType: "SHIP_LIGHT_HAULER",
       purchasePrice: 155_000,
     });
+  });
+
+  it("resolves purchase target from known shipyard snapshots", () => {
+    const resolved = __test_only.resolvePurchaseTargetFromKnownShipyards({
+      preferredShipTypes: ["SHIP_LIGHT_HAULER", "SHIP_MINING_DRONE"],
+      shipyardWaypoints: [
+        { ...makeWaypoint({ symbol: "X1-TEST-A", traits: ["SHIPYARD"] }), x: 10, y: 0 },
+        { ...makeWaypoint({ symbol: "X1-TEST-B", traits: ["SHIPYARD"] }), x: 2, y: 0 },
+      ],
+      listingsByWaypoint: new Map([
+        [
+          "X1-TEST-A",
+          [
+            { type: "SHIP_LIGHT_HAULER", purchasePrice: 110_000 },
+            { type: "SHIP_MINING_DRONE", purchasePrice: 45_000 },
+          ],
+        ],
+        ["X1-TEST-B", [{ type: "SHIP_MINING_DRONE", purchasePrice: 44_000 }]],
+      ]),
+      shipX: 0,
+      shipY: 0,
+    });
+
+    expect(resolved).toEqual({
+      shipType: "SHIP_LIGHT_HAULER",
+      purchasePrice: 110_000,
+      targetShipyard: "X1-TEST-A",
+    });
+  });
+
+  it("returns null when preferred ships are unknown across shipyards", () => {
+    const resolved = __test_only.resolvePurchaseTargetFromKnownShipyards({
+      preferredShipTypes: ["SHIP_LIGHT_HAULER"],
+      shipyardWaypoints: [
+        { ...makeWaypoint({ symbol: "X1-TEST-A", traits: ["SHIPYARD"] }), x: 1, y: 1 },
+      ],
+      listingsByWaypoint: new Map([
+        ["X1-TEST-A", [{ type: "SHIP_MINING_DRONE", purchasePrice: 44_000 }]],
+      ]),
+      shipX: 0,
+      shipY: 0,
+    });
+
+    expect(resolved).toBeNull();
   });
 
   it("returns null when no price is known for the goal ship", () => {

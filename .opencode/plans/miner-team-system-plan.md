@@ -25,6 +25,16 @@ preventing cargo clogs.
   2. After market saturation, add extra teams at highest-profit locations.
 - Contract delivery is secondary. If contract goods are not locally
   deliverable for a team, they must flow through refine/sell/jettison policy.
+- HAULER sell routing is dynamic at runtime:
+  - still prioritizes local contract delivery when deliverable,
+  - otherwise picks the best in-system sell market by estimated net credits
+    (gross sale value minus estimated fuel cost for sell leg + return leg),
+  - falls back to team/base sell market when pricing intel is missing.
+- HAULER ships do not receive `ACQUIRE_PRICING_DATA` fallback assignments;
+  pricing intel collection is reserved for SCOUT/COMMAND paths.
+- COMMAND hauling is last-resort only for teams that do not yet have a
+  permanent team HAULER member. Once a team has a HAULER member, COMMAND is
+  released from that team's HAUL loop and the team HAULER is prioritized.
 
 ## Current Implementation Snapshot
 
@@ -50,6 +60,27 @@ Completed in code:
   - `/api/fleet/live`
   - fleet dashboard panels.
 - Tests added for miner-team policy behavior.
+- HAUL runtime now re-evaluates destination market per cycle using net-value
+  scoring (not static `sellMarket` only):
+  - scorer: `lib/automation/market-intelligence.ts#getBestNetSellMarketForCargo`
+  - execution: `lib/automation/ship-state-machine/tasks/haul.ts`
+  - decision wiring: `lib/automation/tasks/haul-policy.ts`
+- Refining behavior remains capability-gated (module-based), not role-gated:
+  - ships only attempt refine when refinery modules are installed,
+  - current mining drones do not have enough cargo capacity for refining batches,
+    so this does not change miner-runtime behavior.
+- HAULER proactive collection (2026-06-09):
+  - HAULER now collects from ALL miners at the mining location, not just those
+    that have signalled `waitingForHauler = true`.
+  - After each collection pass, `lastPickupTransferred` is persisted in task
+    metadata. When a pass finds no transferable cargo, the HAULER immediately
+    heads to the best net-value sell market with whatever it collected.
+  - The `waitingForHauler` flag is retained but is no longer the trigger for
+    pickup; it is still cleared when a miner is fully drained.
+  - Implementation anchors:
+    - `lib/automation/types.ts#HaulTaskMeta` — `lastPickupTransferred` field
+    - `lib/automation/tasks/haul-policy.ts#decideHaulStep` — sell trigger
+    - `lib/automation/ship-state-machine/tasks/haul.ts#tickHaul` — collection
 
 ## SIPHON Parity Progress (2026-06-07)
 
@@ -70,6 +101,10 @@ Validation performed:
 
 - `npx vitest run __tests__/lib/automation/miner-team-policy.test.ts __tests__/lib/automation/haul-policy.test.ts __tests__/lib/automation/sell-policy.test.ts __tests__/lib/automation/refuel-policy.test.ts __tests__/lib/ship-capabilities.test.ts` (pass)
 - `npx tsc --noEmit` (pass)
+- Follow-up HAUL net-routing validation:
+  - `npx vitest run __tests__/lib/automation/haul-policy.test.ts __tests__/lib/automation/market-intelligence.test.ts` (pass)
+  - `npx tsc --noEmit` currently reports unrelated pre-existing type errors in
+    `__tests__/lib/automation/phase.test.ts`.
 
 Additional progress after validation:
 

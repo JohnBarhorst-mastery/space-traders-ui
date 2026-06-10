@@ -2,6 +2,7 @@ import { jettisonCargo } from "@/lib/actions/ships";
 import { createApiClient } from "@/lib/api/client";
 import { formatApiError } from "@/lib/api/error";
 import { createAutomationLogger } from "@/lib/automation/logger";
+import { getBestNetSellMarketForCargo } from "@/lib/automation/market-intelligence";
 import { classifyMinerTeamCargo } from "@/lib/automation/tasks/miner-team-policy";
 import { decideHaulStep } from "@/lib/automation/tasks/haul-policy";
 import type {
@@ -54,15 +55,14 @@ export async function tickHaul(params: {
   const client = createApiClient(ctx.token);
   const { symbol: shipSymbol } = ship;
   const singleRunMode = meta.singleRun === true;
-  const waitingMiners = getMinersAtWaypoint(meta.miningWaypoint, {
-    waitingOnly: true,
-  });
-  const waitingSiphoners = getSiphonersAtWaypoint(meta.miningWaypoint, {
-    waitingOnly: true,
-  });
+  // Query ALL producers at the mining waypoint (not just those that have
+  // signalled waitingForHauler). The hauler proactively collects from every
+  // miner/siphoner at the location rather than waiting for a full-cargo signal.
+  const allMiners = getMinersAtWaypoint(meta.miningWaypoint);
+  const allSiphoners = getSiphonersAtWaypoint(meta.miningWaypoint);
   const shouldCollectBeforeDelivery =
     ship.cargo.units < ship.cargo.capacity &&
-    waitingMiners.length + waitingSiphoners.length > 0;
+    allMiners.length + allSiphoners.length > 0;
 
   const cargoTradeSymbols = ship.cargo.inventory
     .filter((item) => item.symbol !== "FUEL" && item.units > 0)
@@ -212,16 +212,37 @@ export async function tickHaul(params: {
       (!teamSellableSymbols || teamSellableSymbols.has(item.symbol))
   );
 
+  const pricingCargo = ship.cargo.inventory
+    .filter((item) => item.symbol !== "FUEL" && item.units > 0)
+    .filter((item) => !teamSellableSymbols || teamSellableSymbols.has(item.symbol))
+    .map((item) => ({
+      symbol: item.symbol,
+      units: item.units,
+    }));
+
+  const bestNetSellMarket =
+    pricingCargo.length > 0
+      ? getBestNetSellMarketForCargo({
+          ship,
+          cargo: pricingCargo,
+          resetDate: ctx.resetDate,
+          returnWaypointSymbol: meta.miningWaypoint,
+        })
+      : null;
+  const sellMarket = bestNetSellMarket?.waypointSymbol ?? meta.sellMarket;
+
   const teamRefineSymbols = teamPolicy
     ? new Set(teamPolicy.refineThenSellSymbols)
     : undefined;
   const decision = decideHaulStep({
     ship,
     meta,
-    waitingProducersCount: waitingMiners.length + waitingSiphoners.length,
+    sellMarket,
+    waitingProducersCount: allMiners.length + allSiphoners.length,
     nonFuelCargoUnits,
     singleRunCollectedCargo,
     hasSellableCargo: Boolean(sellItem),
+    lastPickupTransferred: meta.lastPickupTransferred,
     refineProduce: hasOreRefinery(ship) || hasFuelRefinery(ship)
       ? pickRefineProduceForSymbols(ship, teamRefineSymbols, {
           allowOre: hasOreRefinery(ship),
@@ -235,8 +256,8 @@ export async function tickHaul(params: {
       ? decision.targetWaypoint
       : decision.kind === "WAIT_IN_TRANSIT"
       ? meta.routeState?.destinationWaypoint ?? null
-      : ship.nav.waypointSymbol === meta.sellMarket
-      ? meta.sellMarket
+      : ship.nav.waypointSymbol === sellMarket
+      ? sellMarket
       : ship.nav.waypointSymbol === meta.miningWaypoint
       ? meta.miningWaypoint
       : null;
@@ -375,7 +396,7 @@ export async function tickHaul(params: {
         clearWaitingForHauler();
       };
 
-      for (const miner of waitingMiners) {
+      for (const miner of allMiners) {
         if (remainingCapacity <= 0) break;
         await collectFromProducer({
           sourceShipSymbol: miner.shipSymbol,
@@ -384,7 +405,7 @@ export async function tickHaul(params: {
         });
       }
 
-      for (const siphoner of waitingSiphoners) {
+      for (const siphoner of allSiphoners) {
         if (remainingCapacity <= 0) break;
         await collectFromProducer({
           sourceShipSymbol: siphoner.shipSymbol,
@@ -397,6 +418,14 @@ export async function tickHaul(params: {
         updateFleetTaskMetadata(task.id, {
           ...meta,
           singleRunCollectedCargo: true,
+          lastPickupTransferred: true,
+        });
+      } else {
+        // Persist whether this pass transferred any cargo so decideHaulStep
+        // knows whether to proceed to sell on the next tick.
+        updateFleetTaskMetadata(task.id, {
+          ...meta,
+          lastPickupTransferred: transferredAny,
         });
       }
 

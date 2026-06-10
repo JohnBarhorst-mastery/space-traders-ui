@@ -220,6 +220,13 @@ export interface HaulTaskMeta {
   singleRunCollectedCargo?: boolean;
   /** Optional persisted route plan for current destination leg. */
   routeState?: TaskRouteState;
+  /**
+   * Whether the last PICKUP_FROM_MINERS tick successfully transferred any cargo.
+   * undefined = no pickup attempt made yet this cycle.
+   * true  = last pass transferred at least one unit (keep collecting).
+   * false = last pass found nothing to collect (proceed to sell if cargo present).
+   */
+  lastPickupTransferred?: boolean;
 }
 
 export interface SellTaskMeta {

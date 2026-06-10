@@ -13,7 +13,6 @@ import {
   rankSiphonTeamBaseCandidates,
 } from "@/lib/automation/tasks/miner-team-policy";
 import { createApiClient } from "@/lib/api/client";
-import { getLiveShipyard } from "@/lib/api/queries/shipyard";
 import {
   getFleetTeamMembers,
   getFleetTeamsBySystem,
@@ -27,7 +26,7 @@ import {
   isShipTaskInBackoff,
   upsertShipRole,
 } from "@/lib/db/fleet";
-import { getLastKnownShipPrice } from "@/lib/db/shipyard";
+import { getLatestShipyardPricingSnapshotsForWaypoints } from "@/lib/db/shipyard";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 
 import { buildPurchaseFailureKey } from "@/lib/automation/fleet-orchestrator/helpers";
@@ -37,6 +36,7 @@ import type {
   Waypoint,
 } from "@/lib/automation/fleet-orchestrator/types";
 import type {
+  AcquirePricingDataTaskMeta,
   PricingDataRouteTarget,
   PurchaseTaskMeta,
 } from "@/lib/automation/types";
@@ -74,6 +74,10 @@ interface PurchasePriceResolution {
   purchasePrice: number;
 }
 
+interface PurchaseTargetResolution extends PurchasePriceResolution {
+  targetShipyard: string;
+}
+
 function buildMissingShipyardIntelRoute(
   waypoints: Waypoint[],
   missingShipyardSymbols: Set<string>
@@ -88,19 +92,55 @@ function buildMissingShipyardIntelRoute(
     }));
 }
 
+function buildShipyardIntelRoute(waypoints: Waypoint[]): PricingDataRouteTarget[] {
+  return buildMissingShipyardIntelRoute(
+    waypoints,
+    new Set(waypoints.map((wp) => wp.symbol))
+  );
+}
+
 function shouldAssignCommandShipyardIntel(
   missingShipyardSymbols: Set<string>
 ): boolean {
   return missingShipyardSymbols.size > 0;
 }
 
-function preemptCommandHaulTask(taskId: number, shipSymbol: string): void {
+function isPreemptableCommandTaskType(taskType: string): boolean {
+  return (
+    taskType === "HAUL" ||
+    taskType === "ACQUIRE_PRICING_DATA" ||
+    taskType === "SCAN_MARKET"
+  );
+}
+
+function preemptCommandTask(params: {
+  taskId: number;
+  shipSymbol: string;
+  taskType: string;
+}): void {
+  const { taskId, shipSymbol, taskType } = params;
   failFleetTask(taskId);
-  orchestratorLogger.info("Preempted COMMAND HAUL task for fleet expansion", {
+  orchestratorLogger.info("Preempted COMMAND task for fleet expansion", {
     shipSymbol,
     taskId,
-    taskType: "HAUL",
+    taskType,
   });
+}
+
+function isShipyardOnlyIntelRoute(route: PricingDataRouteTarget[]): boolean {
+  return route.length > 0 && route.every((target) => target.hasShipyard);
+}
+
+function isCommandShipyardIntelTask(task: ReturnType<typeof getFleetTask> | null): boolean {
+  if (!task || task.type !== "ACQUIRE_PRICING_DATA") return false;
+
+  try {
+    const meta = JSON.parse(task.metadata) as AcquirePricingDataTaskMeta;
+    if (!Array.isArray(meta.route) || meta.singlePass === true) return false;
+    return isShipyardOnlyIntelRoute(meta.route);
+  } catch {
+    return false;
+  }
 }
 
 function summarizeTeamExpansionStatus(params: {
@@ -226,6 +266,109 @@ function resolvePurchaseTargetWithPrice(params: {
   };
 }
 
+function resolvePurchaseTargetFromKnownShipyards(params: {
+  preferredShipTypes: string[];
+  shipyardWaypoints: Waypoint[];
+  listingsByWaypoint: Map<
+    string,
+    ReadonlyArray<{ type: string; purchasePrice: number }>
+  >;
+  shipX: number;
+  shipY: number;
+}): PurchaseTargetResolution | null {
+  const {
+    preferredShipTypes,
+    shipyardWaypoints,
+    listingsByWaypoint,
+    shipX,
+    shipY,
+  } = params;
+
+  for (const shipType of preferredShipTypes) {
+    const candidates = shipyardWaypoints
+      .map((waypoint) => {
+        const listings = listingsByWaypoint.get(waypoint.symbol) ?? [];
+        const listing = listings.find((item) => item.type === shipType);
+        if (!listing) return null;
+
+        const purchasePrice = Number(listing.purchasePrice);
+        if (!Number.isFinite(purchasePrice) || purchasePrice <= 0) return null;
+
+        return {
+          waypoint,
+          purchasePrice,
+        };
+      })
+      .filter((candidate): candidate is { waypoint: Waypoint; purchasePrice: number } =>
+        candidate !== null
+      );
+
+    if (candidates.length === 0) continue;
+
+    const nearest = getNearestShipyard(
+      candidates.map((candidate) => candidate.waypoint),
+      shipX,
+      shipY
+    );
+    if (!nearest) continue;
+
+    const selected = candidates.find(
+      (candidate) => candidate.waypoint.symbol === nearest.symbol
+    );
+    if (!selected) continue;
+
+    return {
+      shipType,
+      purchasePrice: selected.purchasePrice,
+      targetShipyard: nearest.symbol,
+    };
+  }
+
+  return null;
+}
+
+function assignCommandShipyardIntelTask(params: {
+  commandShip: Ship;
+  currentTask: ReturnType<typeof getFleetTask> | null;
+  route: PricingDataRouteTarget[];
+  fallbackRole: ShipRole;
+  getRoleForAssignment: (shipSymbol: string, fallbackRole: ShipRole) => ShipRole;
+}): void {
+  const { commandShip, currentTask, route, fallbackRole, getRoleForAssignment } =
+    params;
+  if (route.length === 0) return;
+  if (isCommandShipyardIntelTask(currentTask)) return;
+
+  if (currentTask && isPreemptableCommandTaskType(currentTask.type)) {
+    preemptCommandTask({
+      taskId: currentTask.id,
+      shipSymbol: commandShip.symbol,
+      taskType: currentTask.type,
+    });
+  }
+
+  const intelMeta: AcquirePricingDataTaskMeta = {
+    route,
+    routeIndex: 0,
+  };
+  const intelTask = createFleetTask({
+    type: "ACQUIRE_PRICING_DATA",
+    metadata: intelMeta,
+  });
+  assignFleetTask(intelTask.id, commandShip.symbol);
+  upsertShipRole(commandShip.symbol, {
+    role: getRoleForAssignment(commandShip.symbol, fallbackRole),
+    currentTaskId: intelTask.id,
+  });
+
+  orchestratorLogger.info("Assigned COMMAND shipyard intel task", {
+    shipSymbol: commandShip.symbol,
+    taskId: intelTask.id,
+    taskType: "ACQUIRE_PRICING_DATA",
+    routeWaypoints: route.length,
+  });
+}
+
 function canAffordShipPurchase(params: {
   phase: GamePhase;
   credits: number;
@@ -258,8 +401,7 @@ export async function tryPurchaseNextShip({
   const roleRow = getShipRoleRow(commandFrigate.symbol);
   const currentTask =
     roleRow?.currentTaskId != null ? getFleetTask(roleRow.currentTaskId) : null;
-  const commandHaulTaskId = currentTask?.type === "HAUL" ? currentTask.id : null;
-  if (currentTask && currentTask.type !== "HAUL") return;
+  if (currentTask && !isPreemptableCommandTaskType(currentTask.type)) return;
 
   const waypoints =
     getCachedSystemWaypoints(commandFrigate.nav.systemSymbol, ctx.resetDate) ?? [];
@@ -268,6 +410,8 @@ export async function tryPurchaseNextShip({
   );
 
   if (shipyardWaypoints.length === 0) return;
+
+  const shipyardIntelRoute = buildShipyardIntelRoute(shipyardWaypoints);
 
   const minerTeams = getFleetTeamsBySystem(commandFrigate.nav.systemSymbol, "MINER");
   const siphonTeams = getFleetTeamsBySystem(commandFrigate.nav.systemSymbol, "SIPHON");
@@ -325,39 +469,55 @@ export async function tryPurchaseNextShip({
       })
     : [fallbackShipType];
 
-  const shipyard = getNearestShipyard(
-    shipyardWaypoints,
-    commandFrigate.nav.route.destination.x,
-    commandFrigate.nav.route.destination.y
-  );
-  if (!shipyard) return;
-
   const client = createApiClient(ctx.token);
   const { data: agentData, error: agentErr } = await client.GET("/my/agent");
   if (agentErr || !agentData) return;
 
   const credits = agentData.data.credits;
 
-  let shipyardData: Awaited<ReturnType<typeof getLiveShipyard>> | null = null;
-  try {
-    shipyardData = await getLiveShipyard(
-      ctx.token,
-      commandFrigate.nav.systemSymbol,
-      shipyard.symbol
-    );
-  } catch {
-    shipyardData = null;
+  const shipyardPricingSnapshots = getLatestShipyardPricingSnapshotsForWaypoints(
+    shipyardWaypoints.map((waypoint) => waypoint.symbol),
+    ctx.resetDate
+  );
+  const listingsByWaypoint = new Map<
+    string,
+    ReadonlyArray<{ type: string; purchasePrice: number }>
+  >();
+  for (const [waypointSymbol, snapshot] of shipyardPricingSnapshots.entries()) {
+    const listings = (snapshot.shipyard.ships ?? [])
+      .map((listing) => ({
+        type: String(listing.type),
+        purchasePrice: Number(listing.purchasePrice),
+      }))
+      .filter(
+        (listing) =>
+          listing.type.length > 0 &&
+          Number.isFinite(listing.purchasePrice) &&
+          listing.purchasePrice > 0
+      );
+
+    if (listings.length > 0) {
+      listingsByWaypoint.set(waypointSymbol, listings);
+    }
   }
 
-  const resolvedPurchase = resolvePurchaseTargetWithPrice({
+  const resolvedPurchase = resolvePurchaseTargetFromKnownShipyards({
     preferredShipTypes,
-    liveListings: shipyardData?.ships?.map((listing) => ({
-      type: String(listing.type),
-      purchasePrice: listing.purchasePrice,
-    })),
-    getLastKnownPrice: getLastKnownShipPrice,
+    shipyardWaypoints,
+    listingsByWaypoint,
+    shipX: commandFrigate.nav.route.destination.x,
+    shipY: commandFrigate.nav.route.destination.y,
   });
-  if (!resolvedPurchase) return;
+  if (!resolvedPurchase) {
+    assignCommandShipyardIntelTask({
+      commandShip: commandFrigate,
+      currentTask,
+      route: shipyardIntelRoute,
+      fallbackRole: roleRow?.role ?? "IDLE",
+      getRoleForAssignment,
+    });
+    return;
+  }
 
   if (
     !canAffordShipPurchase({
@@ -370,7 +530,7 @@ export async function tryPurchaseNextShip({
   }
 
   const meta: PurchaseTaskMeta = {
-    targetShipyard: shipyard.symbol,
+    targetShipyard: resolvedPurchase.targetShipyard,
     shipType: resolvedPurchase.shipType,
   };
   const purchaseFailureKey = buildPurchaseFailureKey(
@@ -379,8 +539,12 @@ export async function tryPurchaseNextShip({
   );
   if (isShipTaskInBackoff(commandFrigate.symbol, purchaseFailureKey)) return;
 
-  if (commandHaulTaskId != null) {
-    preemptCommandHaulTask(commandHaulTaskId, commandFrigate.symbol);
+  if (currentTask && isPreemptableCommandTaskType(currentTask.type)) {
+    preemptCommandTask({
+      taskId: currentTask.id,
+      shipSymbol: commandFrigate.symbol,
+      taskType: currentTask.type,
+    });
   }
 
   const task = createFleetTask({ type: "PURCHASE", metadata: meta, priority: 8 });
@@ -395,7 +559,7 @@ export async function tryPurchaseNextShip({
     taskId: task.id,
     taskType: "PURCHASE",
     shipType: resolvedPurchase.shipType,
-    targetWaypoint: shipyard.symbol,
+    targetWaypoint: resolvedPurchase.targetShipyard,
     expansionTarget: nextExpansionType ?? "FALLBACK_PRIORITY",
     preferredShipTypes,
     purchasePrice: resolvedPurchase.purchasePrice,
@@ -404,11 +568,14 @@ export async function tryPurchaseNextShip({
 
 export const __test_only = {
   buildMissingShipyardIntelRoute,
+  buildShipyardIntelRoute,
   shouldAssignCommandShipyardIntel,
+  isCommandShipyardIntelTask,
   summarizeTeamExpansionStatus,
   chooseNextExpansionTeamType,
   buildPreferredShipTypesForExpansion,
   resolveFallbackShipType,
   resolvePurchaseTargetWithPrice,
+  resolvePurchaseTargetFromKnownShipyards,
   canAffordShipPurchase,
 };

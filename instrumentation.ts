@@ -12,6 +12,7 @@
  * The loop is fire-and-forget: we deliberately do NOT await it so the server
  * finishes initialising normally.
  */
+
 export async function register() {
   if (process.env.NEXT_RUNTIME !== "nodejs") return;
   if (process.env.AUTOMATION_ENABLED !== "true") return;
@@ -20,9 +21,15 @@ export async function register() {
   const { ensureAutomationLoopRunning } = await import(
     "./lib/automation/automation-loop"
   );
-  const { markDaemonStarted } = await import("./lib/automation/daemon-state");
+  const { markDaemonStarted, requestStop } = await import(
+    "./lib/automation/daemon-state"
+  );
+  const { registerAutomationShutdownHooks } = await import(
+    "./lib/automation/shutdown-hooks"
+  );
 
   markDaemonStarted();
+  registerAutomationShutdownHooks(requestStop);
 
   // Fire-and-forget idempotent loop startup.
   ensureAutomationLoopRunning();

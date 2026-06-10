@@ -9,6 +9,7 @@ vi.mock("@/lib/db/market", () => ({
 }));
 
 import {
+  getBestNetSellMarketForCargo,
   getBestReachableSellMarket,
   getKnownSellMarketsForSymbol,
   getNearestReachableFuelSource,
@@ -89,7 +90,7 @@ describe("market intelligence reachability", () => {
         return {
           tradeGoods: [
             { symbol: "IRON_ORE", type: "IMPORT", sellPrice: 10 },
-            { symbol: "FUEL", type: "EXPORT", sellPrice: 1 },
+            { symbol: "FUEL", type: "EXPORT", sellPrice: 1, purchasePrice: 1 },
           ],
         } as never;
       }
@@ -152,5 +153,36 @@ describe("market intelligence reachability", () => {
     );
 
     expect(nearestFuel?.symbol).toBe("X1-TEST-A1");
+  });
+
+  it("picks market by best net revenue with loop fuel cost", () => {
+    const ship = makeShip();
+
+    const best = getBestNetSellMarketForCargo({
+      ship,
+      cargo: [{ symbol: "IRON_ORE", units: 80 }],
+      resetDate,
+      returnWaypointSymbol: "X1-TEST-A1",
+    });
+
+    expect(best?.waypointSymbol).toBe("X1-TEST-A3");
+    expect(best?.grossRevenue).toBe(2400);
+    expect(best?.fuelRequired).toBe(100);
+    expect(best?.fuelUnitPrice).toBe(1);
+    expect(best?.fuelCostCredits).toBe(100);
+    expect(best?.netRevenue).toBe(2300);
+  });
+
+  it("returns null when no sellable non-fuel cargo is provided", () => {
+    const ship = makeShip();
+
+    const best = getBestNetSellMarketForCargo({
+      ship,
+      cargo: [{ symbol: "FUEL", units: 20 }],
+      resetDate,
+      returnWaypointSymbol: "X1-TEST-A1",
+    });
+
+    expect(best).toBeNull();
   });
 });

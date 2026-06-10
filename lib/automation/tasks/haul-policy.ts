@@ -51,10 +51,23 @@ export type HaulDecision =
 export function decideHaulStep(params: {
   ship: Ship;
   meta: HaulTaskMeta;
+  sellMarket: string;
+  /**
+   * Count of ALL producers (miners/siphoners) assigned to the mining waypoint,
+   * regardless of whether they have signalled waitingForHauler.
+   * Used to determine whether to travel to the mining location.
+   */
   waitingProducersCount: number;
   nonFuelCargoUnits: number;
   singleRunCollectedCargo: boolean;
   hasSellableCargo: boolean;
+  /**
+   * Whether the most recent PICKUP_FROM_MINERS tick transferred any cargo.
+   * undefined = no pickup has been attempted yet this cycle.
+   * true  = last pass transferred cargo (keep collecting if not full).
+   * false = last pass found no cargo to collect (sell if cargo on board).
+   */
+  lastPickupTransferred: boolean | undefined;
   refineProduce: Extract<
     components["schemas"]["TradeSymbol"],
     | "IRON"
@@ -71,10 +84,12 @@ export function decideHaulStep(params: {
   const {
     ship,
     meta,
+    sellMarket,
     waitingProducersCount,
     nonFuelCargoUnits,
     singleRunCollectedCargo,
     hasSellableCargo,
+    lastPickupTransferred,
     refineProduce,
   } = params;
 
@@ -85,8 +100,13 @@ export function decideHaulStep(params: {
   }
 
   const shouldSell =
+    // Cargo hold is full — go sell immediately.
     ship.cargo.units >= ship.cargo.capacity ||
-    (waitingProducersCount === 0 && ship.cargo.units > 0);
+    // Last pickup pass found nothing to collect AND we have cargo — miners are
+    // currently empty, so head to the sell market with what we have.
+    (lastPickupTransferred === false && nonFuelCargoUnits > 0) ||
+    // No producers assigned to this waypoint at all (edge case) — sell any cargo.
+    (waitingProducersCount === 0 && nonFuelCargoUnits > 0);
 
   if (!shouldSell) {
     if (ship.nav.waypointSymbol !== meta.miningWaypoint) {
@@ -104,7 +124,9 @@ export function decideHaulStep(params: {
       };
     }
 
-    if (singleRunMode && waitingProducersCount === 0 && nonFuelCargoUnits === 0) {
+    // Single-run completion: we attempted at least one pickup pass (transferred
+    // something or found nothing) and there is no cargo left to sell.
+    if (singleRunMode && lastPickupTransferred !== undefined && nonFuelCargoUnits === 0) {
       return { kind: "COMPLETE" };
     }
 
@@ -115,17 +137,17 @@ export function decideHaulStep(params: {
     return { kind: "WAIT" };
   }
 
-  if (ship.nav.waypointSymbol !== meta.sellMarket) {
+  if (ship.nav.waypointSymbol !== sellMarket) {
     return {
       kind: "TRAVEL",
-      targetWaypoint: meta.sellMarket,
+      targetWaypoint: sellMarket,
     };
   }
 
   if (ship.nav.status !== "DOCKED") {
     return {
       kind: "ENSURE_POSTURE",
-      targetWaypoint: meta.sellMarket,
+      targetWaypoint: sellMarket,
       desiredStatus: "DOCKED",
     };
   }

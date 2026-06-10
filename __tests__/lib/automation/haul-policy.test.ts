@@ -31,10 +31,12 @@ describe("decideHaulStep", () => {
     const decision = decideHaulStep({
       ship: makeShip({ nav: { status: "IN_TRANSIT", waypointSymbol: "X1-TEST-MINE" } }),
       meta: makeMeta(),
+      sellMarket: "X1-TEST-MARKET",
       waitingProducersCount: 2,
       nonFuelCargoUnits: 0,
       singleRunCollectedCargo: false,
       hasSellableCargo: false,
+      lastPickupTransferred: undefined,
       refineProduce: null,
     });
 
@@ -45,10 +47,12 @@ describe("decideHaulStep", () => {
     const decision = decideHaulStep({
       ship: makeShip({ nav: { status: "IN_ORBIT", waypointSymbol: "X1-TEST-A2" } }),
       meta: makeMeta(),
+      sellMarket: "X1-TEST-MARKET",
       waitingProducersCount: 2,
       nonFuelCargoUnits: 0,
       singleRunCollectedCargo: false,
       hasSellableCargo: false,
+      lastPickupTransferred: undefined,
       refineProduce: null,
     });
 
@@ -59,10 +63,12 @@ describe("decideHaulStep", () => {
     const decision = decideHaulStep({
       ship: makeShip({ nav: { status: "DOCKED", waypointSymbol: "X1-TEST-MINE" } }),
       meta: makeMeta(),
+      sellMarket: "X1-TEST-MARKET",
       waitingProducersCount: 1,
       nonFuelCargoUnits: 0,
       singleRunCollectedCargo: false,
       hasSellableCargo: false,
+      lastPickupTransferred: undefined,
       refineProduce: null,
     });
 
@@ -73,35 +79,74 @@ describe("decideHaulStep", () => {
     });
   });
 
-  it("picks up from miners when at mining waypoint in orbit", () => {
+  it("picks up from miners when at mining waypoint in orbit (no prior pickup)", () => {
     const decision = decideHaulStep({
       ship: makeShip(),
       meta: makeMeta(),
+      sellMarket: "X1-TEST-MARKET",
       waitingProducersCount: 3,
       nonFuelCargoUnits: 0,
       singleRunCollectedCargo: false,
       hasSellableCargo: false,
+      lastPickupTransferred: undefined,
       refineProduce: null,
     });
 
     expect(decision).toEqual({ kind: "PICKUP_FROM_MINERS" });
   });
 
-  it("keeps collecting when not full and producers are still waiting", () => {
+  it("picks up from miners when last pass transferred cargo (keep collecting)", () => {
+    const decision = decideHaulStep({
+      ship: makeShip(),
+      meta: makeMeta(),
+      sellMarket: "X1-TEST-MARKET",
+      waitingProducersCount: 3,
+      nonFuelCargoUnits: 10,
+      singleRunCollectedCargo: false,
+      hasSellableCargo: true,
+      lastPickupTransferred: true,
+      refineProduce: null,
+    });
+
+    expect(decision).toEqual({ kind: "PICKUP_FROM_MINERS" });
+  });
+
+  it("keeps collecting when not full and last pass transferred cargo", () => {
     const decision = decideHaulStep({
       ship: makeShip({
         nav: { status: "IN_ORBIT", waypointSymbol: "X1-TEST-MINE" },
         cargo: { units: 90, capacity: 100, inventory: [] },
       }),
       meta: makeMeta(),
+      sellMarket: "X1-TEST-MARKET",
       waitingProducersCount: 2,
       nonFuelCargoUnits: 90,
       singleRunCollectedCargo: true,
       hasSellableCargo: true,
+      lastPickupTransferred: true,
       refineProduce: null,
     });
 
     expect(decision).toEqual({ kind: "PICKUP_FROM_MINERS" });
+  });
+
+  it("travels to sell market when last pickup pass found nothing and has cargo", () => {
+    const decision = decideHaulStep({
+      ship: makeShip({
+        nav: { status: "IN_ORBIT", waypointSymbol: "X1-TEST-MINE" },
+        cargo: { units: 30, capacity: 100, inventory: [] },
+      }),
+      meta: makeMeta(),
+      sellMarket: "X1-TEST-MARKET",
+      waitingProducersCount: 3,
+      nonFuelCargoUnits: 30,
+      singleRunCollectedCargo: true,
+      hasSellableCargo: true,
+      lastPickupTransferred: false,
+      refineProduce: null,
+    });
+
+    expect(decision).toEqual({ kind: "TRAVEL", targetWaypoint: "X1-TEST-MARKET" });
   });
 
   it("travels to sell market when cargo is full", () => {
@@ -111,10 +156,12 @@ describe("decideHaulStep", () => {
         cargo: { units: 100, capacity: 100, inventory: [] },
       }),
       meta: makeMeta(),
+      sellMarket: "X1-TEST-MARKET",
       waitingProducersCount: 2,
       nonFuelCargoUnits: 100,
       singleRunCollectedCargo: true,
       hasSellableCargo: true,
+      lastPickupTransferred: true,
       refineProduce: null,
     });
 
@@ -128,10 +175,12 @@ describe("decideHaulStep", () => {
         cargo: { units: 20, capacity: 100, inventory: [] },
       }),
       meta: makeMeta(),
+      sellMarket: "X1-TEST-MARKET",
       waitingProducersCount: 0,
       nonFuelCargoUnits: 20,
       singleRunCollectedCargo: true,
       hasSellableCargo: true,
+      lastPickupTransferred: false,
       refineProduce: null,
     });
 
@@ -149,10 +198,12 @@ describe("decideHaulStep", () => {
         cargo: { units: 20, capacity: 100, inventory: [] },
       }),
       meta: makeMeta(),
+      sellMarket: "X1-TEST-MARKET",
       waitingProducersCount: 0,
       nonFuelCargoUnits: 20,
       singleRunCollectedCargo: true,
       hasSellableCargo: true,
+      lastPickupTransferred: false,
       refineProduce: "IRON",
     });
 
@@ -166,44 +217,72 @@ describe("decideHaulStep", () => {
         cargo: { units: 20, capacity: 100, inventory: [] },
       }),
       meta: makeMeta(),
+      sellMarket: "X1-TEST-MARKET",
       waitingProducersCount: 0,
       nonFuelCargoUnits: 20,
       singleRunCollectedCargo: true,
       hasSellableCargo: true,
+      lastPickupTransferred: false,
       refineProduce: null,
     });
 
     expect(decision).toEqual({ kind: "SELL" });
   });
 
-  it("completes single-run haul when no cargo remains after collection", () => {
+  it("completes single-run haul after pickup attempt found nothing to collect or sell", () => {
+    // Hauler did one pickup pass (lastPickupTransferred = false) and found nothing.
     const decision = decideHaulStep({
       ship: makeShip({
         nav: { status: "IN_ORBIT", waypointSymbol: "X1-TEST-MINE" },
         cargo: { units: 0, capacity: 100, inventory: [] },
       }),
       meta: makeMeta({ singleRun: true }),
-      waitingProducersCount: 0,
+      sellMarket: "X1-TEST-MARKET",
+      waitingProducersCount: 2,
       nonFuelCargoUnits: 0,
-      singleRunCollectedCargo: true,
+      singleRunCollectedCargo: false,
       hasSellableCargo: false,
+      lastPickupTransferred: false,
       refineProduce: null,
     });
 
     expect(decision).toEqual({ kind: "COMPLETE" });
   });
 
-  it("waits when nothing to sell in non-single-run mode", () => {
+  it("completes single-run haul after selling all collected cargo", () => {
+    // Hauler collected cargo (singleRunCollectedCargo=true), sold it (nonFuelCargoUnits=0).
+    const decision = decideHaulStep({
+      ship: makeShip({
+        nav: { status: "IN_ORBIT", waypointSymbol: "X1-TEST-MINE" },
+        cargo: { units: 0, capacity: 100, inventory: [] },
+      }),
+      meta: makeMeta({ singleRun: true }),
+      sellMarket: "X1-TEST-MARKET",
+      waitingProducersCount: 2,
+      nonFuelCargoUnits: 0,
+      singleRunCollectedCargo: true,
+      hasSellableCargo: false,
+      lastPickupTransferred: true,
+      refineProduce: null,
+    });
+
+    expect(decision).toEqual({ kind: "COMPLETE" });
+  });
+
+  it("waits when nothing to sell and no pickup has been attempted yet", () => {
+    // Hauler is at mining waypoint, no miners present, no prior pickup attempt.
     const decision = decideHaulStep({
       ship: makeShip({
         nav: { status: "IN_ORBIT", waypointSymbol: "X1-TEST-MINE" },
         cargo: { units: 0, capacity: 100, inventory: [] },
       }),
       meta: makeMeta(),
+      sellMarket: "X1-TEST-MARKET",
       waitingProducersCount: 0,
       nonFuelCargoUnits: 0,
       singleRunCollectedCargo: false,
       hasSellableCargo: false,
+      lastPickupTransferred: undefined,
       refineProduce: null,
     });
 

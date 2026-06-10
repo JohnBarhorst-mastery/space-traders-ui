@@ -27,6 +27,7 @@ import {
   createFleetTask,
   getFleetTask,
   assignFleetTask,
+  failFleetTask,
   getShipRoleRow,
   upsertShipRole,
   bumpShipIdleTracking,
@@ -48,6 +49,7 @@ import {
 import { calcDistance, calcFuelCost } from "@/lib/nav-estimates";
 import {
   getFleetTeamById,
+  getFleetTeamMembers,
   getFleetTeamMembersByShips,
   getFleetTeamsByIds,
   updateFleetTeamStatus,
@@ -570,6 +572,18 @@ export class FleetOrchestrator {
     const haulingByWaypoint = new Map<string, string>();
     const idleHaulers: Ship[] = [];
 
+    const popIdleHauler = (
+      predicate?: (ship: Ship) => boolean
+    ): Ship | undefined => {
+      if (idleHaulers.length === 0) return undefined;
+      const index = predicate
+        ? idleHaulers.findIndex((candidate) => predicate(candidate))
+        : 0;
+      if (index < 0) return undefined;
+      const [selected] = idleHaulers.splice(index, 1);
+      return selected;
+    };
+
     for (const ship of ships) {
       if (!automatedSymbols.has(ship.symbol)) continue;
 
@@ -603,8 +617,57 @@ export class FleetOrchestrator {
           ? "SIPHON"
           : "MINE";
 
+      const teamForWaypoint = producers
+        .map((entry) => entry.meta.teamId)
+        .find((teamId): teamId is number => typeof teamId === "number");
+      const team =
+        teamForWaypoint !== undefined ? getFleetTeamById(teamForWaypoint) : null;
+      const teamHaulerSymbols = new Set(
+        team
+          ? getFleetTeamMembers(team.id)
+              .filter((member) => member.memberRole === "HAULER")
+              .map((member) => member.shipSymbol)
+          : []
+      );
+      const teamHasPermanentHauler = teamHaulerSymbols.size > 0;
+
+      if (assignedHauler && teamHasPermanentHauler) {
+        const assignedRole = getShipRoleRow(assignedHauler)?.role;
+        if (assignedRole === "COMMAND") {
+          const commandRole = getShipRoleRow(assignedHauler);
+          const commandTask =
+            commandRole?.currentTaskId != null
+              ? getFleetTask(commandRole.currentTaskId)
+              : undefined;
+
+          if (commandTask?.type === "HAUL") {
+            const commandMeta = JSON.parse(commandTask.metadata) as HaulTaskMeta;
+            if (commandMeta.miningWaypoint === miningWaypoint) {
+              const releasedCommandShip = assignedHauler;
+              failFleetTask(commandTask.id);
+              upsertShipRole(assignedHauler, { currentTaskId: null });
+              haulingByWaypoint.delete(miningWaypoint);
+              assignedHauler = undefined;
+
+              orchestratorLogger.info("Released COMMAND haul for team-owned hauler", {
+                shipSymbol: releasedCommandShip,
+                taskId: commandTask.id,
+                taskType: commandTask.type,
+                teamId: team?.id,
+                waypointSymbol: miningWaypoint,
+              });
+            }
+          }
+        }
+      }
+
       if (!assignedHauler) {
-        const hauler = idleHaulers.shift();
+        const hauler = teamHasPermanentHauler
+          ? popIdleHauler((candidate) => teamHaulerSymbols.has(candidate.symbol))
+          : popIdleHauler(
+              (candidate) => getShipRoleRow(candidate.symbol)?.role !== "COMMAND"
+            ) ?? popIdleHauler();
+
         if (hauler) {
           const waypoints =
             getCachedSystemWaypoints(hauler.nav.systemSymbol, this.ctx.resetDate) ?? [];
@@ -620,11 +683,6 @@ export class FleetOrchestrator {
               wp.traits.some((t) => t.symbol === "MARKETPLACE") &&
               isWaypointReachableWithCurrentFuel(hauler, wp)
           );
-          const teamForWaypoint = producers
-            .map((entry) => entry.meta.teamId)
-            .find((teamId): teamId is number => typeof teamId === "number");
-          const team =
-            teamForWaypoint !== undefined ? getFleetTeamById(teamForWaypoint) : null;
 
           if (team) {
             const teamHasCruiseLoop = canHaulerOperateCruiseLoop({
@@ -688,6 +746,8 @@ export class FleetOrchestrator {
               targetMarket: sellMarket,
             });
           }
+        } else if (teamHasPermanentHauler) {
+          continue;
         }
       }
 
@@ -1069,6 +1129,13 @@ export class FleetOrchestrator {
           continue;
         }
 
+        const isHaulerContext =
+          roleRow?.role === "HAULER" || this.isDedicatedHaulerShip(ship, roleRow?.role);
+        if (isHaulerContext) {
+          await this.handleIdleShip(ship, prevIdleTicks, "HAULER_WAITING_PICKUP");
+          continue;
+        }
+
         const assigned = await this.assignScoutFallbackTask(ship, roleRow?.role);
         if (assigned) {
           clearShipIdleTracking(ship.symbol);
@@ -1076,7 +1143,7 @@ export class FleetOrchestrator {
           await this.handleIdleShip(
             ship,
             prevIdleTicks,
-            roleRow?.role === "HAULER" ? "HAULER_WAITING_PICKUP" : "NO_ASSIGNMENT"
+            isHaulerContext ? "HAULER_WAITING_PICKUP" : "NO_ASSIGNMENT"
           );
         }
       }
@@ -1097,8 +1164,10 @@ export class FleetOrchestrator {
       ? IDLE_ESCALATE_TICKS_SPECIALIZED
       : IDLE_ESCALATE_TICKS;
     const nextIdleTicks = prevIdleTicks + 1;
+    const isHaulerContext =
+      currentRole === "HAULER" || this.isDedicatedHaulerShip(ship, currentRole);
 
-    if (currentRole !== "COMMAND" && nextIdleTicks >= threshold) {
+    if (!isHaulerContext && currentRole !== "COMMAND" && nextIdleTicks >= threshold) {
       const assigned = await this.assignScoutFallbackTask(ship, currentRole);
       if (assigned) {
         clearShipIdleTracking(ship.symbol);
