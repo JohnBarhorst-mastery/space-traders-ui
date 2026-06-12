@@ -1,7 +1,5 @@
-import Link from "next/link";
 import { getSystemWaypoints, getMyShips, getMyContracts } from "@/lib/dal";
 import SystemMapClient from "./SystemMapClient";
-import WaypointItem from "./WaypointItem";
 import type { ShipsByWaypoint, ContractsByWaypoint } from "./types";
 
 export type { ShipsByWaypoint, ContractsByWaypoint };
@@ -59,7 +57,7 @@ export default async function SystemView({
   }
 
   return (
-    <div className="flex flex-col gap-6">
+    <div className="flex flex-col gap-4">
       {/* Header */}
       <div className="flex items-baseline justify-between gap-4 flex-wrap">
         <div className="flex flex-col gap-1">
@@ -75,34 +73,12 @@ export default async function SystemView({
         </span>
       </div>
 
-      {/* Interactive map (client component) */}
+      {/* Two-column layout: sidebar + map (client component owns both) */}
       <SystemMapClient
         waypoints={waypoints}
         shipsByWaypoint={shipsByWaypoint}
         contractsByWaypoint={contractsByWaypoint}
       />
-
-      {/* Waypoint list */}
-      <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5">
-        <span className="font-mono text-xs tracking-widest uppercase text-green-400 block mb-4">
-          Waypoints
-        </span>
-
-        {waypoints.length === 0 ? (
-          <p className="font-mono text-xs text-green-400/40">None found</p>
-        ) : (
-          <div>
-            {waypoints.map((wp) => (
-              <WaypointItem
-                key={wp.symbol}
-                wp={wp}
-                ships={shipsByWaypoint[wp.symbol] ?? []}
-                contracts={contractsByWaypoint[wp.symbol] ?? []}
-              />
-            ))}
-          </div>
-        )}
-      </div>
     </div>
   );
 }

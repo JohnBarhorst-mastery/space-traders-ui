@@ -14,9 +14,10 @@ import type { AcquirePricingDataTaskMeta } from "@/lib/automation/types";
 
 const orchestratorLogger = createAutomationLogger("orchestrator");
 
+// Only non-producer roles can be repurposed as scouts. MINER and SIPHONER ships
+// must never be assigned ACQUIRE_PRICING_DATA — they have dedicated mining tasks
+// and falling back to scout work indicates a misconfiguration, not a normal idle.
 const ASSIGNABLE_SCOUT_ROLES: ShipRole[] = [
-  "MINER",
-  "SIPHONER",
   "SURVEYOR",
   "SCOUT",
   "COMMAND",
@@ -94,7 +95,14 @@ export async function assignScoutFallbackTask({
   ship,
   roleHint,
 }: AssignScoutFallbackTaskParams): Promise<boolean> {
-  if (roleHint === "HAULER") {
+  // Producers must never fall back to scout work. If a MINER or SIPHONER is
+  // idle it means createAndAssignMineTask / createAndAssignSiphonTask failed —
+  // that should be investigated, not papered over with pricing-data runs.
+  if (
+    roleHint === "HAULER" ||
+    roleHint === "MINER" ||
+    roleHint === "SIPHONER"
+  ) {
     return false;
   }
 

@@ -9,8 +9,12 @@ Primary objective:
 
 Secondary objective:
 
-- Keep contributing useful throughput (typically finite HAUL fallback) when
-  growth work is temporarily blocked.
+- Perform shipyard intel routes when purchase decisions are blocked by missing
+  listing visibility.
+
+Note: COMMAND no longer hauls as a fallback for SIPHON teams. It may still
+perform a single-run HAUL for MINER teams when no dedicated hauler is available
+and no purchase work is pending.
 
 ## Core Responsibilities
 
@@ -20,6 +24,16 @@ Secondary objective:
 - Perform shipyard intel fallback work when purchase decisions are blocked by
   missing listing visibility.
 - Yield immediately to higher-priority growth opportunities as they appear.
+
+## Geographic Capacity vs. Market Quality
+
+Purchase expansion uses **structural capacity** (any marketplace with a nearby
+mining waypoint) rather than market-data quality to determine how many MINER
+teams the system can support. This ensures COMMAND continues buying ships even
+before all potential base markets have been visited.
+
+Actual team base selection (which market a new team is assigned to) uses the
+full quality-ranked candidates list, which requires fresh snapshot data.
 
 ## Phase-Aware Credit Policy
 
@@ -41,10 +55,12 @@ Before starting additional new MINER teams, fill existing teams first.
 
 A MINER team is considered **full** when:
 
-- it has at least 5 producer members (`MINER` for MINER teams, `SIPHONER` for
-  SIPHON teams),
+- it has exactly `PRODUCERS_PER_TEAM_TARGET` (5) producer members assigned,
 - it has at least 1 HAULER member,
 - and it can run as an ACTIVE team under CRUISE loop viability rules.
+
+Full teams cannot receive new miner assignments. Ships are always assigned to
+the highest-profit team with remaining capacity first.
 
 Expansion rule:
 
@@ -56,7 +72,7 @@ Expansion rule:
 
 1. Execute/prepare next ship purchase.
 2. Resolve purchase blockers (shipyard intel/repositioning support).
-3. Run finite HAUL fallback work.
+3. Run finite HAUL fallback work (MINER teams only).
 
 At every tick, COMMAND should be able to preempt fallback work if (1) or (2)
 becomes available.

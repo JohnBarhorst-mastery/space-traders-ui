@@ -666,7 +666,7 @@ export class FleetOrchestrator {
           ? popIdleHauler((candidate) => teamHaulerSymbols.has(candidate.symbol))
           : popIdleHauler(
               (candidate) => getShipRoleRow(candidate.symbol)?.role !== "COMMAND"
-            ) ?? popIdleHauler();
+            ) ?? (producerType !== "SIPHON" ? popIdleHauler() : undefined);
 
         if (hauler) {
           const waypoints =

@@ -48,6 +48,14 @@ const ORE_TO_REFINED: Record<string, string> = {
   HYDROCARBON: "FUEL",
 };
 
+/**
+ * Flat bonus added to a market's profit score for each distinct miner-produce
+ * trade good type it will buy (IMPORT or EXCHANGE). Rewards breadth — a
+ * market that buys 6 ore types beats one that buys 1 expensive ore, all else
+ * being equal.
+ */
+const MINER_DIVERSITY_BONUS_PER_TYPE = 1_500;
+
 export type MinerTeamBaseCandidate = {
   baseMarketWaypoint: string;
   baseContractWaypoint: string | null;
@@ -87,28 +95,41 @@ function hasMarketplace(waypoint: Waypoint): boolean {
   return waypoint.traits.some((trait) => trait.symbol === "MARKETPLACE");
 }
 
-function estimateMarketProfitScore(
+/**
+ * Assesses how valuable a market is as a MINER team base.
+ *
+ * Returns:
+ *   goodsCount — total distinct miner-produce types the market will buy
+ *                (IMPORT or EXCHANGE), uncapped. Used for exclusion (0 means
+ *                no point basing here) and the diversity bonus.
+ *   score      — price-weighted sum of the top-6 miner goods by sell price,
+ *                plus a flat diversity bonus per type (goodsCount × 1 500).
+ */
+function getMinerMarketAssessment(
   marketWaypointSymbol: string,
   resetDate: Date
-): number {
+): { score: number; goodsCount: number } {
   const snapshot = getLatestMarketSnapshot(marketWaypointSymbol, resetDate);
-  if (!snapshot?.tradeGoods) return 0;
+  if (!snapshot?.tradeGoods) return { score: 0, goodsCount: 0 };
 
-  const sellable = snapshot.tradeGoods
+  const allMinerGoods = snapshot.tradeGoods
     .filter((good) => good.type === "IMPORT" || good.type === "EXCHANGE")
     .filter(
       (good) =>
         MINEABLE_GOODS.has(good.symbol) || REFINED_FROM_ORE.has(good.symbol)
-    )
-    .sort((a, b) => b.sellPrice - a.sellPrice)
-    .slice(0, 6);
+    );
 
-  if (sellable.length === 0) return 0;
+  const goodsCount = allMinerGoods.length;
+  if (goodsCount === 0) return { score: 0, goodsCount: 0 };
 
-  return sellable.reduce((sum, good, index) => {
+  const topSix = allMinerGoods.sort((a, b) => b.sellPrice - a.sellPrice).slice(0, 6);
+
+  const priceScore = topSix.reduce((sum, good, index) => {
     const weight = 1 - index * 0.12;
     return sum + Math.max(0, good.sellPrice) * Math.max(0.35, weight);
   }, 0);
+
+  return { score: priceScore + goodsCount * MINER_DIVERSITY_BONUS_PER_TYPE, goodsCount };
 }
 
 function pickNearestWaypointBySymbolSet(params: {
@@ -164,6 +185,25 @@ function pickNearestSiphonWaypoint(baseMarket: Waypoint, waypoints: Waypoint[]):
   return nearest?.symbol ?? null;
 }
 
+/**
+ * Returns the number of marketplace waypoints in the system that are paired
+ * with at least one extractable waypoint — i.e. the maximum number of MINER
+ * teams the system's geography can support.
+ *
+ * Intentionally does NOT require market snapshot data. Markets that have never
+ * been visited still count as potential future base slots. Use this for
+ * capacity planning in purchase decisions.
+ *
+ * Use rankMinerTeamBaseCandidates (which does require snapshot data) for
+ * actual team creation ranking.
+ */
+export function countMinerTeamBaseSlots(waypoints: Waypoint[]): number {
+  return waypoints
+    .filter((waypoint) => hasMarketplace(waypoint))
+    .filter((market) => pickNearestMiningWaypoint(market, waypoints) !== null)
+    .length;
+}
+
 export function rankMinerTeamBaseCandidates(params: {
   waypoints: Waypoint[];
   resetDate: Date;
@@ -191,7 +231,12 @@ export function rankMinerTeamBaseCandidates(params: {
             symbols: contractDestinationWaypoints,
           });
 
-      const marketProfitScore = estimateMarketProfitScore(market.symbol, resetDate);
+      const { score: marketProfitScore, goodsCount: miningGoodsCount } =
+        getMinerMarketAssessment(market.symbol, resetDate);
+
+      // Exclude markets that buy none of the cargo MINER ships produce.
+      if (miningGoodsCount === 0) return null;
+
       const contractBonus = sameLocationContract ? 25_000 : nearbyContract ? 5_000 : 0;
 
       return {
@@ -236,7 +281,7 @@ export function rankSiphonTeamBaseCandidates(params: {
             symbols: contractDestinationWaypoints,
           });
 
-      const marketProfitScore = estimateMarketProfitScore(market.symbol, resetDate);
+      const { score: marketProfitScore } = getMinerMarketAssessment(market.symbol, resetDate);
       const contractBonus = sameLocationContract ? 25_000 : nearbyContract ? 5_000 : 0;
 
       return {

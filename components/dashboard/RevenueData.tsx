@@ -243,14 +243,28 @@ export default async function RevenueData() {
 
         <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-4 flex flex-col gap-3">
           <span className="font-mono text-xs tracking-widest uppercase text-green-400">
-            Event Count
+            Current Balance
           </span>
           <p className="font-mono text-3xl text-zinc-100 leading-none">
-            {events.length.toLocaleString("en-US")}
+            {events[0] != null
+              ? events[0].creditsAfter.toLocaleString("en-US") + " CR"
+              : "—"}
           </p>
           <p className="font-mono text-xs text-zinc-500">
-            From `credit_events` during this reset
+            As of last recorded event
           </p>
+
+          <div className="border-t border-zinc-700/50 pt-3 mt-1 flex flex-col gap-1">
+            <span className="font-mono text-xs tracking-widest uppercase text-green-400">
+              Event Count
+            </span>
+            <p className="font-mono text-3xl text-zinc-100 leading-none">
+              {events.length.toLocaleString("en-US")}
+            </p>
+            <p className="font-mono text-xs text-zinc-500">
+              From `credit_events` during this reset
+            </p>
+          </div>
         </div>
       </div>
 

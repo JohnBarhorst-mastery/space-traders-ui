@@ -7,6 +7,8 @@ import type {
   TickContext,
   TickResult,
 } from "@/lib/automation/types";
+import { getServerResetDate } from "@/lib/api/queries/server-status";
+import { recordCreditEvent } from "@/lib/db/fleet";
 
 import {
   extractApiErrorMeta,
@@ -120,7 +122,7 @@ export async function tickRefuel(params: {
 
       const cargoErr = extractApiErrorMeta(cargoRefuelErr);
 
-      const { error } = await client.POST("/my/ships/{shipSymbol}/refuel", {
+      const { data: refuelData, error } = await client.POST("/my/ships/{shipSymbol}/refuel", {
         params: { path: { shipSymbol } },
       });
       if (error) {
@@ -135,6 +137,18 @@ export async function tickRefuel(params: {
           err.code ?? cargoErr.code
         );
       }
+
+      const { resetDate } = await getServerResetDate();
+      recordCreditEvent({
+        resetDate: resetDate.toISOString(),
+        shipSymbol,
+        eventType: "REFUEL",
+        tradeSymbol: refuelData.data.transaction.tradeSymbol,
+        units: refuelData.data.transaction.units,
+        creditDelta: -refuelData.data.transaction.totalPrice,
+        creditsAfter: refuelData.data.agent.credits,
+        waypointSymbol: refuelData.data.transaction.waypointSymbol,
+      });
 
       if (ship.nav.flightMode !== "CRUISE") {
         await client.PATCH("/my/ships/{shipSymbol}/nav", {

@@ -46,10 +46,12 @@ export default function WaypointItem({
   wp,
   ships,
   contracts,
+  isHighlighted = false,
 }: {
   wp: Waypoint;
   ships: ShipsByWaypoint[string];
   contracts: ContractsByWaypoint[string];
+  isHighlighted?: boolean;
 }) {
   const { state, toggle } = useSendShip(wp.symbol);
 
@@ -59,7 +61,9 @@ export default function WaypointItem({
   return (
     <div
       id={`wp-${wp.symbol}`}
-      className="flex flex-col gap-1 py-3 border-b border-zinc-800 last:border-0 scroll-mt-4"
+      className={`flex flex-col gap-1 py-3 border-b border-zinc-800 last:border-0 scroll-mt-4 transition-colors rounded px-1 -mx-1 ${
+        isHighlighted ? "bg-zinc-800/60" : ""
+      }`}
     >
       {/* ── Main row ──────────────────────────────────────────────────────── */}
       <div className="flex flex-col sm:flex-row sm:items-center gap-2">

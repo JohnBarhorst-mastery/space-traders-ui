@@ -8,6 +8,41 @@ OAS spec at project root: `space-traders-oas.json` (OpenAPI 3.0.1, 78 schemas, 6
 
 ## Completed
 
+### 49. Fix MINER initial positioning — DRIFT for new drones + block ACQUIRE_PRICING_DATA fallback
+
+- **Root cause A**: `ASSIGNABLE_SCOUT_ROLES` in `scout-assignment.ts` included `"MINER"` and `"SIPHONER"`. After 3 idle ticks with `NO_MINABLE_WAYPOINT`, `handleIdleShip` escalated to `assignScoutFallbackTask`, which assigned `ACQUIRE_PRICING_DATA`. Producers must never do pricing runs.
+- **Root cause B**: `createAndAssignMineTask` in `task-assigners.ts` (team path) called `canShipReachWaypointWithFuelCapacity(ship, targetWp, ship.fuel.capacity)` using the ship's **current position**. MINING_DRONEs have only 80 fuel capacity (CRUISE cost = distance). A freshly-purchased drone at a shipyard may be >80 units from the team's `primaryMiningWaypoint` → check fails → task not assigned → silent failure → idle escalation → ACQUIRE_PRICING_DATA.
+- **Fix 1** (`lib/automation/fleet-orchestrator/scout-assignment.ts`):
+  - Removed `"MINER"` and `"SIPHONER"` from `ASSIGNABLE_SCOUT_ROLES`.
+  - Extended the guard in `assignScoutFallbackTask` from `roleHint === "HAULER"` to also block `"MINER"` and `"SIPHONER"`, with a comment explaining the policy.
+- **Fix 2** (`lib/automation/fleet-orchestrator/task-assigners.ts`):
+  - Removed the early `return false` in the team path when fuel capacity check fails.
+  - Replaced it with a `logger.info` noting DRIFT is needed — the MINE task executor handles the mode switch.
+  - Added `logger.warn` for the silent `!targetWp` early-return so waypoint-cache misses surface in logs.
+- **Fix 3** (`lib/automation/ship-state-machine/tasks/mine.ts`):
+  - In the TRAVEL case, before calling `advanceTravelToWaypoint`, added a check: if the drone is not in DRIFT mode AND the CRUISE fuel needed exceeds `ship.fuel.capacity`, call `PATCH /my/ships/{symbol}/nav` to switch to DRIFT mode, log it, and return "continue". On the next tick, the `/navigate` call uses DRIFT (cost = 1 fuel), and the drone reaches its mining waypoint regardless of initial distance.
+  - Added imports: `getCachedSystemWaypoints`, `calcDistance`, `calcFuelCost`, `extractApiErrorMeta`, `failedTick`.
+- Validation: `npx tsc --noEmit` ✅ (pre-existing phase.test.ts errors only).
+
+### 48. Fix COMMAND idle when credit reserve blocks purchase + GROWTH_CREDIT_FLOOR
+
+*(Deferred — the JBARHORST-A issue takes priority; COMMAND became active once the phase was confirmed as GROWTH and credits accumulated. Will revisit if COMMAND goes idle again after the fleet grows past 10 ships.)*
+
+### 47. Fix HAULER SELL-phase stuck when cargo contains non-sellable items (JBARHORST-8)
+- Root cause: `classifyMinerTeamCargo` puts items not buyable at the team's base market into `jettisonSymbols`. When the hauler arrived at the sell market IN_ORBIT with free capacity (not full), `shouldCollectBeforeDelivery` was `true` (miners still active), which gated the jettison check. The ship would then dock (`ENSURE_POSTURE DOCKED`). Once docked, `hasSellableCargo = false` caused `decideHaulStep` to return `{ kind: "WAIT" }`, which silently returned `"continue"` with no action and no logging — permanent silent loop.
+- Fix 1 (`lib/automation/ship-state-machine/tasks/haul.ts`):
+  - Replaced `if (!shouldCollectBeforeDelivery)` jettison guard with `canJettisonHere`:
+  - `canJettisonHere = ship.nav.status === "IN_ORBIT" && (!shouldCollectBeforeDelivery || ship.nav.waypointSymbol === meta.sellMarket)`
+  - This allows jettison any time the ship is IN_ORBIT at the sell market, regardless of remaining capacity. Non-sellable cargo is now jettisoned before docking so sell always has sellable items or an empty hold.
+- Fix 2 (`lib/automation/tasks/haul-policy.ts`):
+  - When `shouldSell = true`, DOCKED at sell market, `hasSellableCargo = false`, `nonFuelCargoUnits > 0`: return `ENSURE_POSTURE (IN_ORBIT)` instead of `WAIT`. This handles restart/edge cases where the ship is already docked with non-sellable cargo — it undocks so Fix 1 can run on the next tick.
+- Added tests in `__tests__/lib/automation/haul-policy.test.ts`:
+  - DOCKED at sell market, non-sellable cargo only → `ENSURE_POSTURE IN_ORBIT` (not WAIT)
+  - DOCKED at sell market, empty hold → TRAVEL to mining waypoint
+- Validation:
+  - `npx vitest run __tests__/lib/automation/haul-policy.test.ts __tests__/lib/automation/market-intelligence.test.ts __tests__/lib/automation/purchase-orchestrator.test.ts` ✅ (34 tests)
+  - `npx tsc --noEmit` ✅
+
 ### 46. COMMAND hauling handoff to permanent team HAULER
 - Updated `coordinateHaulers(...)` in `lib/automation/fleet-orchestrator/index.ts` so COMMAND hauling is truly last-resort during team build-up.
 - New behavior:

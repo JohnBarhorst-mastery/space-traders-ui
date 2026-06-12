@@ -163,6 +163,16 @@ export function decideHaulStep(params: {
     if (singleRunMode && singleRunCollectedCargo) {
       return { kind: "COMPLETE" };
     }
+    // Non-sellable cargo remains but can only be jettisoned in orbit.
+    // If the ship docked before jettisoning everything, undock so the
+    // jettison guard can run on the next tick.
+    if (nonFuelCargoUnits > 0) {
+      return {
+        kind: "ENSURE_POSTURE",
+        targetWaypoint: sellMarket,
+        desiredStatus: "IN_ORBIT",
+      };
+    }
     return { kind: "WAIT" };
   }
 

@@ -184,27 +184,51 @@ export async function syncMinerTeams({
     );
     const waypointBySymbol = new Map(waypoints.map((wp) => [wp.symbol, wp]));
 
+    // Lookup profit score for each team from the ranked candidates list.
+    const candidateByMarket = new Map(
+      candidates.map((candidate) => [candidate.baseMarketWaypoint, candidate])
+    );
+
+    // Track running producer count per team so full teams are skipped and
+    // the highest-profit team saturates before lower-ranked teams receive members.
+    const runningProducerCount = new Map<number, number>();
+    for (const row of memberRows) {
+      if (row.memberRole !== "MINER") continue;
+      runningProducerCount.set(row.teamId, (runningProducerCount.get(row.teamId) ?? 0) + 1);
+    }
+
     for (const miner of minerShips) {
       const existingTeamId = existingTeamForMiner.get(miner.symbol);
       if (existingTeamId && teamById.has(existingTeamId)) continue;
 
+      const minerX = miner.nav.route.destination.x;
+      const minerY = miner.nav.route.destination.y;
+
       const bestTeam = teams
+        // Only consider teams that still have capacity.
+        .filter((team) => (runningProducerCount.get(team.id) ?? 0) < PRODUCERS_PER_TEAM_TARGET)
         .map((team) => {
           const miningWaypoint = waypointBySymbol.get(team.primaryMiningWaypoint);
           if (!miningWaypoint) return null;
 
-          const minerX = miner.nav.route.destination.x;
-          const minerY = miner.nav.route.destination.y;
+          const candidate = candidateByMarket.get(team.baseMarketWaypoint);
           return {
             team,
+            profitScore: candidate?.profitScore ?? 0,
             distance: calcDistance(minerX, minerY, miningWaypoint.x, miningWaypoint.y),
           };
         })
         .filter(
-          (entry): entry is { team: (typeof teams)[number]; distance: number } =>
+          (entry): entry is { team: (typeof teams)[number]; profitScore: number; distance: number } =>
             entry !== null
         )
-        .sort((a, b) => a.distance - b.distance || a.team.name.localeCompare(b.team.name))[0];
+        // Highest-profit team first; distance and name break ties.
+        .sort(
+          (a, b) =>
+            b.profitScore - a.profitScore ||
+            a.distance - b.distance ||
+            a.team.name.localeCompare(b.team.name)
+        )[0];
 
       if (!bestTeam) continue;
 
@@ -213,6 +237,10 @@ export async function syncMinerTeams({
         shipSymbol: miner.symbol,
         memberRole: "MINER",
       });
+      runningProducerCount.set(
+        bestTeam.team.id,
+        (runningProducerCount.get(bestTeam.team.id) ?? 0) + 1
+      );
     }
 
     const haulerCandidates = systemShips

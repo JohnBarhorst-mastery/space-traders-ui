@@ -17,17 +17,38 @@ TEAM_BASE is primarily a MARKET location.
 
 Selection priority:
 
-1. MARKET that is also a local contract delivery location.
-2. MARKET-only location when no dual-purpose location exists.
+1. Markets that trade in MINER-produce goods (raw ores, refined metals) — markets
+   with no such goods are excluded entirely.
+2. Among eligible markets, rank by:
+   a. **Most distinct MINER-produce trade types** (breadth — more types = higher score).
+      Each tradeable type adds a flat diversity bonus (`1_500` credits/type, uncapped).
+   b. **Highest sell-price sum** of top-6 miner goods (weighted, decaying by rank).
+   c. **Contract colocation bonus** — `+25_000` if the market is also a contract
+      delivery destination, `+5_000` if one is nearby.
+3. Distance is used only as a tiebreaker between equal-scoring markets.
 
-FACTION/contract delivery fit is secondary to market viability for now.
+Markets without recent snapshot data are not excluded from geographic capacity
+counts — only from active ranking. They become rankable once a ship visits them.
 
 ## Team Expansion Policy
 
-- Spread teams across the system.
-- Seed one MINER team per MARKET location first.
-- After market saturation, create additional teams where expected profits are
-  highest.
+- Saturate the highest-scoring MARKET with producers up to `PRODUCERS_PER_TEAM_TARGET`
+  before starting a new team at any other market.
+- New teams are created in descending profitScore order (best unoccupied market first).
+- After all markets have one team (market saturation), additional teams are placed
+  at the highest-profit markets regardless of existing occupancy.
+
+## Miner Assignment Rules
+
+When assigning unassigned miner ships to teams each tick:
+
+1. **Full teams are hard-excluded** — a team that already has
+   `PRODUCERS_PER_TEAM_TARGET` (5) miners cannot receive additional miners.
+2. Among teams with remaining capacity, the **highest profitScore team fills
+   first** (same ranking as TEAM_BASE selection).
+3. Distance to the team's `primaryMiningWaypoint` breaks ties between
+   equal-score teams.
+4. Ships already assigned to a valid team are never moved.
 
 ## Team Lifecycle
 

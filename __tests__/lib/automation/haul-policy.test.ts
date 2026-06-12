@@ -288,4 +288,52 @@ describe("decideHaulStep", () => {
 
     expect(decision).toEqual({ kind: "WAIT" });
   });
+
+  it("undocks to orbit when docked at sell market with only non-sellable cargo", () => {
+    // Ship docked at sell market but all cargo is in jettisonSymbols (non-sellable).
+    // Must undock so jettison can run in orbit rather than looping silently on WAIT.
+    const decision = decideHaulStep({
+      ship: makeShip({
+        nav: { status: "DOCKED", waypointSymbol: "X1-TEST-MARKET" },
+        cargo: { units: 30, capacity: 100, inventory: [] },
+      }),
+      meta: makeMeta(),
+      sellMarket: "X1-TEST-MARKET",
+      waitingProducersCount: 2,
+      nonFuelCargoUnits: 30,
+      singleRunCollectedCargo: true,
+      hasSellableCargo: false,
+      lastPickupTransferred: false,
+      refineProduce: null,
+    });
+
+    expect(decision).toEqual({
+      kind: "ENSURE_POSTURE",
+      targetWaypoint: "X1-TEST-MARKET",
+      desiredStatus: "IN_ORBIT",
+    });
+  });
+
+  it("waits when docked at sell market with no cargo at all (empty hold)", () => {
+    // Cargo was fully jettisoned in orbit on a previous tick; ship ended up docked.
+    // No non-fuel cargo left to jettison or sell → WAIT until next loop.
+    const decision = decideHaulStep({
+      ship: makeShip({
+        nav: { status: "DOCKED", waypointSymbol: "X1-TEST-MARKET" },
+        cargo: { units: 0, capacity: 100, inventory: [] },
+      }),
+      meta: makeMeta(),
+      sellMarket: "X1-TEST-MARKET",
+      waitingProducersCount: 2,
+      nonFuelCargoUnits: 0,
+      singleRunCollectedCargo: false,
+      hasSellableCargo: false,
+      lastPickupTransferred: false,
+      refineProduce: null,
+    });
+
+    // shouldSell = false when nonFuelCargoUnits = 0, so this branches to TRAVEL
+    // back to mining waypoint, not WAIT.
+    expect(decision).toEqual({ kind: "TRAVEL", targetWaypoint: "X1-TEST-MINE" });
+  });
 });

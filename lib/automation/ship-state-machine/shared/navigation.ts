@@ -6,6 +6,8 @@ import { getFuelSourcesInSystem } from "@/lib/automation/market-intelligence";
 import { createApiClient } from "@/lib/api/client";
 import { updateNextTickAt } from "@/lib/db/fleet";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
+import { getServerResetDate } from "@/lib/api/queries/server-status";
+import { recordCreditEvent } from "@/lib/db/fleet";
 
 import type { Ship } from "../types";
 import {
@@ -201,11 +203,22 @@ export async function executeTaskRouteStep<T extends RouteMetaCarrier>(params: {
 
       const cargoErr = extractApiErrorMeta(cargoRefuelErr);
 
-      const { error } = await client.POST("/my/ships/{shipSymbol}/refuel", {
+      const { data: refuelData, error } = await client.POST("/my/ships/{shipSymbol}/refuel", {
         params: { path: { shipSymbol } },
       });
 
       if (!error) {
+        const { resetDate } = await getServerResetDate();
+        recordCreditEvent({
+          resetDate: resetDate.toISOString(),
+          shipSymbol,
+          eventType: "REFUEL",
+          tradeSymbol: refuelData.data.transaction.tradeSymbol,
+          units: refuelData.data.transaction.units,
+          creditDelta: -refuelData.data.transaction.totalPrice,
+          creditsAfter: refuelData.data.agent.credits,
+          waypointSymbol: refuelData.data.transaction.waypointSymbol,
+        });
         updateTag("my-ships");
         updateTag("my-agent");
         return "continue";

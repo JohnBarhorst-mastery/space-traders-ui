@@ -23,13 +23,15 @@ The COMMAND ship remains responsible for fleet growth and team enablement:
 
 ## Team Expansion Policy
 
-- Expand teams over time across the current system.
-- Create one team per MARKET location first (system saturation pass).
-- After saturation, create additional teams by highest profit potential.
-- Fill existing MINER teams to target composition before starting additional
-  new teams.
-- Target producer count per team is 5 (MINER or SIPHONER by team type), plus at
-  least one HAULER.
+- Saturate the highest-scoring MARKET (by miner-produce sell breadth and price)
+  before starting a new team at any lower-ranked market.
+- New teams are created in descending profitScore order (best unoccupied market first).
+- Teams are **hard-capped** at `PRODUCERS_PER_TEAM_TARGET` (5) producer members;
+  excess ships are never assigned to an already-full team.
+- Only when all existing teams are full should purchases shift toward starting
+  additional teams.
+- After all markets have one team (market saturation), additional teams are placed
+  at the highest-profit markets regardless of existing occupancy.
 
 ## Bootstrap Credit Rule
 

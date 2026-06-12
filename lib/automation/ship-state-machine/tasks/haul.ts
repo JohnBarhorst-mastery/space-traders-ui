@@ -96,7 +96,17 @@ export async function tickHaul(params: {
         })
       : null;
 
-  if (!shouldCollectBeforeDelivery) {
+  // Jettison non-team cargo when:
+  // - cargo is full (no collection benefit) OR there are no active producers, OR
+  // - ship is already IN_ORBIT at the sell market — jettison before docking so
+  //   we don't get stuck at sell market when all remaining cargo is non-sellable.
+  // Use meta.sellMarket here (not the dynamic bestNetSellMarket, which is
+  // computed later and only covers sellable cargo anyway).
+  // Jettison is only attempted in orbit; never while DOCKED (game rule).
+  const canJettisonHere =
+    ship.nav.status === "IN_ORBIT" &&
+    (!shouldCollectBeforeDelivery || ship.nav.waypointSymbol === meta.sellMarket);
+  if (canJettisonHere) {
     const jettisonTeamCargoSymbol = teamPolicy?.jettisonSymbols.find((symbol) =>
       ship.cargo.inventory.some((item) => item.symbol === symbol && item.units > 0)
     );

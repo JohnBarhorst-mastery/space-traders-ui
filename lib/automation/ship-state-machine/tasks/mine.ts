@@ -12,11 +12,13 @@ import type {
   TickResult,
 } from "@/lib/automation/types";
 import { updateFleetTaskMetadata } from "@/lib/db/fleet";
+import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 import {
   deleteSurveyBySignature,
   getSurveysForWaypoint,
   saveSurveys,
 } from "@/lib/db/surveys";
+import { calcDistance, calcFuelCost } from "@/lib/nav-estimates";
 import { pickBestSurvey, storedSurveyToApiSurvey } from "@/lib/mining-utils";
 import { canSurvey, getCooldownRemaining } from "@/lib/ship-capabilities";
 
@@ -25,6 +27,7 @@ import {
   type OutstandingContractDemand,
   toTeamPolicyContractTermMap,
 } from "../shared/contracts";
+import { extractApiErrorMeta, failedTick } from "../shared/api-errors";
 import {
   advanceTravelToWaypoint,
   ensureShipStatusAtWaypoint,
@@ -142,6 +145,43 @@ export async function tickMine(params: {
       return "failed";
 
     case "TRAVEL": {
+      // Mining drones have only 80 fuel capacity. A freshly-purchased drone may
+      // be farther from the team's primary mining waypoint than it can reach in
+      // CRUISE mode. When that's the case, switch to DRIFT (fuel cost = 1
+      // regardless of distance) so the initial positioning leg always succeeds.
+      if (ship.nav.flightMode !== "DRIFT") {
+        const waypoints = getCachedSystemWaypoints(ship.nav.systemSymbol, ctx.resetDate) ?? [];
+        const targetWp = waypoints.find((wp) => wp.symbol === decision.targetWaypoint);
+        if (targetWp) {
+          const dist = calcDistance(
+            ship.nav.route.destination.x,
+            ship.nav.route.destination.y,
+            targetWp.x,
+            targetWp.y
+          );
+          const cruiseFuelNeeded = calcFuelCost(dist, ship.nav.flightMode);
+          if (cruiseFuelNeeded > ship.fuel.capacity) {
+            const { error } = await client.PATCH("/my/ships/{shipSymbol}/nav", {
+              params: { path: { shipSymbol } },
+              body: { flightMode: "DRIFT" },
+            });
+            if (error) {
+              const err = extractApiErrorMeta(error);
+              return failedTick(`MINE set flight mode DRIFT failed: ${err.message}`, err.code);
+            }
+            tickShipLogger.info("Switched to DRIFT for initial positioning leg", {
+              shipSymbol,
+              taskType: "MINE",
+              targetWaypoint: decision.targetWaypoint,
+              distanceUnits: Math.round(dist),
+              fuelCapacity: ship.fuel.capacity,
+              cruiseFuelNeeded: Math.round(cruiseFuelNeeded),
+            });
+            updateTag("my-ships");
+            return "continue";
+          }
+        }
+      }
       const travel = await advanceTravelToWaypoint({
         ship,
         client,

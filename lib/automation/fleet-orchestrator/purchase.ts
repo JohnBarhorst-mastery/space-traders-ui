@@ -2,6 +2,7 @@ import type { TickContext, ShipRole } from "@/lib/automation/types";
 import {
   BOOTSTRAP_CREDIT_FLOOR,
   CREDIT_RESERVE,
+  MAX_SIPHON_TEAMS_EARLY_PHASE,
   PRODUCERS_PER_TEAM_TARGET,
   PURCHASE_PRIORITY,
 } from "@/lib/automation/fleet-config";
@@ -11,6 +12,7 @@ import {
   evaluateTeamFillStatuses,
   rankMinerTeamBaseCandidates,
   rankSiphonTeamBaseCandidates,
+  countMinerTeamBaseSlots,
 } from "@/lib/automation/tasks/miner-team-policy";
 import { createApiClient } from "@/lib/api/client";
 import {
@@ -430,16 +432,16 @@ export async function tryPurchaseNextShip({
     producersPerTeamTarget: PRODUCERS_PER_TEAM_TARGET,
   });
 
-  const maxMinerTeams = rankMinerTeamBaseCandidates({
+  const maxMinerTeams = countMinerTeamBaseSlots(waypoints);
+  const geographicSiphonMax = rankSiphonTeamBaseCandidates({
     waypoints,
     resetDate: ctx.resetDate,
     contractDestinationWaypoints: new Set<string>(),
   }).length;
-  const maxSiphonTeams = rankSiphonTeamBaseCandidates({
-    waypoints,
-    resetDate: ctx.resetDate,
-    contractDestinationWaypoints: new Set<string>(),
-  }).length;
+  const maxSiphonTeams =
+    phase === "MATURE"
+      ? geographicSiphonMax
+      : Math.min(MAX_SIPHON_TEAMS_EARLY_PHASE, geographicSiphonMax);
 
   const minerExpansionStatus = summarizeTeamExpansionStatus({
     teamType: "MINER",

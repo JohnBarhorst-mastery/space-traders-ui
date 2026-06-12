@@ -16,7 +16,7 @@ export default function Page({
   params,
 }: PageProps<"/systems/[systemSymbol]">) {
   return (
-    <main className="flex-1 px-6 py-8 max-w-5xl w-full mx-auto">
+    <main className="flex-1 px-6 py-8 max-w-7xl w-full mx-auto">
         <PanelErrorBoundary label="System">
           <Suspense fallback={<Loading />}>
             <SystemContent paramsPromise={params} />

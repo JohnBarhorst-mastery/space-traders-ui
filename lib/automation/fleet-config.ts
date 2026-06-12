@@ -29,6 +29,14 @@ export const PURCHASE_PRIORITY: string[] = [
   "SHIP_SIPHON_DRONE",
 ];
 
+/**
+ * Maximum SIPHON teams the orchestrator will target during BOOTSTRAP and
+ * GROWTH phases. Set to 0 to pause all siphon purchasing while the mining
+ * fleet matures. During MATURE phase, the geographic cap from
+ * rankSiphonTeamBaseCandidates takes over instead.
+ */
+export const MAX_SIPHON_TEAMS_EARLY_PHASE = 0;
+
 // ─── Phase transitions ────────────────────────────────────────────────────────
 
 /**

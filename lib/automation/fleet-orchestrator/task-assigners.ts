@@ -168,6 +168,12 @@ export async function createAndAssignMineTask(
 
     const targetWp = waypoints.find((wp) => wp.symbol === targetWaypoint);
     if (!targetWp) {
+      orchestratorLogger.warn("Team primaryMiningWaypoint not in waypoint cache — resetting team to SETUP", {
+        shipSymbol: ship.symbol,
+        teamId: team.teamId,
+        primaryMiningWaypoint: targetWaypoint,
+        systemSymbol,
+      });
       const teamRecord = getFleetTeamById(team.teamId);
       if (teamRecord) {
         updateFleetTeamStatus(team.teamId, "SETUP");
@@ -175,8 +181,20 @@ export async function createAndAssignMineTask(
       return false;
     }
 
+    // Note: we intentionally skip the fuel-capacity check here. Mining drones
+    // have only 80 fuel capacity — a freshly-purchased drone may be far from
+    // the team's primaryMiningWaypoint and unable to CRUISE there on a full
+    // tank. The MINE task executor handles this by switching to DRIFT mode
+    // (cost = 1 fuel regardless of distance) for the initial positioning leg.
     if (!canShipReachWaypointWithFuelCapacity(ship, targetWp, ship.fuel.capacity)) {
-      return false;
+      orchestratorLogger.info("Team mining waypoint requires DRIFT for initial positioning", {
+        shipSymbol: ship.symbol,
+        teamId: team.teamId,
+        primaryMiningWaypoint: targetWaypoint,
+        fuelCapacity: ship.fuel.capacity,
+        distance: Math.round(estimateFuelToWaypoint(ship, targetWp)),
+      });
+      // Fall through — the MINE task executor will switch to DRIFT on first TRAVEL step.
     }
 
     const bestValuationForWaypoint = valuations.find((valuation) =>
@@ -230,40 +248,51 @@ export async function createAndAssignMineTask(
   }
 
   const targetWp = waypoints.find((wp) => wp.symbol === targetWaypoint);
-  if (targetWp && estimateFuelToWaypoint(ship, targetWp) > ship.fuel.current) {
-    const reachableFuel = getNearestReachableFuelSource(
-      ship,
-      waypoints,
-      deps.ctx.resetDate
-    );
-    const hasFuelCargo = ship.cargo.inventory.some(
-      (item) => item.symbol === "FUEL" && item.units > 0
-    );
-    const refuelTarget =
-      reachableFuel?.symbol ?? (hasFuelCargo ? ship.nav.waypointSymbol : null);
+  if (targetWp) {
+    const cruiseFuelNeeded = estimateFuelToWaypoint(ship, targetWp);
+    // When the mining waypoint is unreachable in CRUISE mode even on a full
+    // tank, the MINE task executor will switch to DRIFT (cost = 1 fuel).
+    // Use DRIFT cost for the pre-flight fuel check so we don't trigger an
+    // unresolvable refuel loop where topping off never provides enough fuel.
+    const willUseDrift = cruiseFuelNeeded > ship.fuel.capacity;
+    const effectiveFuelNeeded = willUseDrift ? 1 : cruiseFuelNeeded;
 
-    if (refuelTarget) {
-      const refuelTask = createFleetTask({
-        type: "REFUEL",
-        metadata: { targetWaypoint: refuelTarget } as RefuelTaskMeta,
-        priority: REFUEL_PRIORITY,
-      });
-      assignFleetTask(refuelTask.id, ship.symbol);
-      upsertShipRole(ship.symbol, {
-        role: deps.getRoleForAssignment(ship.symbol, "MINER"),
-        currentTaskId: refuelTask.id,
-      });
-      orchestratorLogger.info("Assigned REFUEL before MINE", {
-        shipSymbol: ship.symbol,
-        taskId: refuelTask.id,
-        taskType: "REFUEL",
-        targetWaypoint,
-        waypointSymbol: refuelTarget,
-      });
-      return true;
+    if (effectiveFuelNeeded > ship.fuel.current) {
+      const reachableFuel = getNearestReachableFuelSource(
+        ship,
+        waypoints,
+        deps.ctx.resetDate
+      );
+      const hasFuelCargo = ship.cargo.inventory.some(
+        (item) => item.symbol === "FUEL" && item.units > 0
+      );
+      const refuelTarget =
+        reachableFuel?.symbol ?? (hasFuelCargo ? ship.nav.waypointSymbol : null);
+
+      if (refuelTarget) {
+        const refuelTask = createFleetTask({
+          type: "REFUEL",
+          metadata: { targetWaypoint: refuelTarget } as RefuelTaskMeta,
+          priority: REFUEL_PRIORITY,
+        });
+        assignFleetTask(refuelTask.id, ship.symbol);
+        upsertShipRole(ship.symbol, {
+          role: deps.getRoleForAssignment(ship.symbol, "MINER"),
+          currentTaskId: refuelTask.id,
+        });
+        orchestratorLogger.info("Assigned REFUEL before MINE", {
+          shipSymbol: ship.symbol,
+          taskId: refuelTask.id,
+          taskType: "REFUEL",
+          targetWaypoint,
+          waypointSymbol: refuelTarget,
+          willUseDrift,
+        });
+        return true;
+      }
+
+      return false;
     }
-
-    return false;
   }
 
   const meta: MineTaskMeta = {
