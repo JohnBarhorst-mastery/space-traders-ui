@@ -22,7 +22,12 @@ import {
   getJumpGateConnections,
 } from "@/lib/automation/expansion/jump-helpers";
 import { scoreConnectedSystems } from "@/lib/automation/expansion/target-scorer";
-import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
+import {
+  getCachedSystemWaypoints,
+  invalidateCachedSystemWaypoints,
+  getLastGateConstructionRecheck,
+  markGateConstructionRecheck,
+} from "@/lib/db/waypoints";
 
 type Ship = components["schemas"]["Ship"];
 
@@ -123,9 +128,40 @@ export async function tryLaunchExpansion(params: {
   const gate = findUsableJumpGate(homeWaypoints);
 
   if (!gate) {
-    logger.info("No usable jump gate in home system — expansion not possible via jump", {
-      homeSystem: commandShip.nav.systemSymbol,
-    });
+    // Check if a gate exists but is under construction. If so, the cached
+    // waypoint data may be stale — the gate could have completed construction
+    // since the cache was populated. Invalidate the cache every 30 minutes so
+    // prewarmWaypointCaches re-fetches fresh status on the next tick.
+    const underConstructionGate = homeWaypoints.find(
+      (wp) => wp.type === "JUMP_GATE" && wp.isUnderConstruction
+    );
+
+    if (underConstructionGate) {
+      const RECHECK_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
+      const lastRecheck = getLastGateConstructionRecheck(commandShip.nav.systemSymbol);
+      const now = Date.now();
+
+      if (now - lastRecheck >= RECHECK_INTERVAL_MS) {
+        invalidateCachedSystemWaypoints(commandShip.nav.systemSymbol);
+        markGateConstructionRecheck(commandShip.nav.systemSymbol);
+        logger.info("Jump gate under construction — invalidated waypoint cache for re-fetch", {
+          homeSystem: commandShip.nav.systemSymbol,
+          gateSymbol: underConstructionGate.symbol,
+          nextRecheckInMs: RECHECK_INTERVAL_MS,
+        });
+      } else {
+        logger.info("Jump gate under construction — waiting for next recheck window", {
+          homeSystem: commandShip.nav.systemSymbol,
+          gateSymbol: underConstructionGate.symbol,
+          recheckInMs: RECHECK_INTERVAL_MS - (now - lastRecheck),
+        });
+      }
+    } else {
+      logger.info("No jump gate found in home system — expansion not possible via jump", {
+        homeSystem: commandShip.nav.systemSymbol,
+      });
+    }
+
     return false;
   }
 

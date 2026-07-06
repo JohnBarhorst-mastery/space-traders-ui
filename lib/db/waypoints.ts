@@ -12,6 +12,10 @@ type WaypointTraitSymbol = components["schemas"]["WaypointTraitSymbol"];
 const COMPLETE_KEY = (systemSymbol: string) =>
   `waypoints_complete:${systemSymbol}`;
 
+/** app_meta key prefix for gate construction re-check cooldown */
+const GATE_RECHECK_KEY = (systemSymbol: string) =>
+  `waypoints_construction_recheck:${systemSymbol}`;
+
 /**
  * Read all cached waypoints for a system from SQLite.
  *
@@ -135,6 +139,49 @@ export function upsertCachedWaypoint(waypoint: Waypoint): void {
         data: sql`excluded.data`,
         cachedAt: sql`excluded.cached_at`,
       },
+    })
+    .run();
+}
+
+/**
+ * Invalidate the waypoint cache for a system by deleting its completion
+ * marker from app_meta. The next call to `getCachedSystemWaypoints` will
+ * return null, causing `prewarmWaypointCaches` to re-fetch on the next tick.
+ *
+ * Does NOT delete the individual waypoint rows — they remain as stale fallback
+ * data and will be overwritten cleanly when the fresh fetch completes.
+ */
+export function invalidateCachedSystemWaypoints(systemSymbol: string): void {
+  db.delete(appMeta).where(eq(appMeta.key, COMPLETE_KEY(systemSymbol))).run();
+}
+
+/**
+ * Read the timestamp of the last gate construction re-check for a system.
+ * Returns 0 if no re-check has been recorded.
+ */
+export function getLastGateConstructionRecheck(systemSymbol: string): number {
+  const row = db
+    .select()
+    .from(appMeta)
+    .where(eq(appMeta.key, GATE_RECHECK_KEY(systemSymbol)))
+    .get();
+
+  if (!row) return 0;
+  const ts = parseInt(row.value, 10);
+  return isNaN(ts) ? 0 : ts;
+}
+
+/**
+ * Record that a gate construction re-check was performed for a system,
+ * stamping the current time so the cooldown can be enforced.
+ */
+export function markGateConstructionRecheck(systemSymbol: string): void {
+  const now = Date.now();
+  db.insert(appMeta)
+    .values({ key: GATE_RECHECK_KEY(systemSymbol), value: now.toString() })
+    .onConflictDoUpdate({
+      target: appMeta.key,
+      set: { value: now.toString() },
     })
     .run();
 }
