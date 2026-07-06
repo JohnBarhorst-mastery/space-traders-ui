@@ -12,10 +12,8 @@ import { getProbeAssignmentForWaypoint } from "@/lib/db/probe-assignments";
 import { deriveProbeStatus } from "@/lib/probe-status";
 import ShipPurchasePanel from "./ShipPurchasePanel";
 import ShipMaintenancePanel from "./ShipMaintenancePanel";
-import ShipRoutingSection from "@/components/shared/ShipRoutingSection";
 import type { components } from "@/lib/api/types";
 
-type Shipyard = components["schemas"]["Shipyard"];
 type ShipyardTransaction = components["schemas"]["ShipyardTransaction"];
 
 // ─── Shared helpers ───────────────────────────────────────────────────────────
@@ -78,81 +76,6 @@ function TransactionsTable({
   );
 }
 
-// ─── Routing section skeleton ─────────────────────────────────────────────────
-
-function RoutingSkeleton() {
-  return (
-    <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5 flex flex-col gap-3 animate-pulse">
-      <div className="h-3 w-24 bg-zinc-800 rounded" />
-      <div className="h-px w-full bg-zinc-800" />
-      {[0, 1].map((i) => (
-        <div key={i} className="flex justify-between items-center">
-          <div className="h-4 w-40 bg-zinc-800 rounded" />
-          <div className="h-7 w-24 bg-zinc-800 rounded" />
-        </div>
-      ))}
-    </div>
-  );
-}
-
-function LastKnownListingsTable({ shipyard }: { shipyard: Shipyard }) {
-  const listings = shipyard.ships ?? [];
-
-  if (listings.length === 0) {
-    return (
-      <p className="font-mono text-xs text-zinc-500">
-        No listing prices captured yet. Visit this shipyard with a ship present
-        to capture pricing.
-      </p>
-    );
-  }
-
-  return (
-    <div className="overflow-x-auto">
-      <table className="w-full text-left border-collapse">
-        <thead>
-          <tr className="border-b border-zinc-800">
-            {[
-              "Type",
-              "Price",
-              "Supply",
-              "Activity",
-            ].map((h) => (
-              <th
-                key={h}
-                className="font-mono text-xs tracking-wider text-zinc-600 uppercase pb-2 pr-6 last:pr-0"
-              >
-                {h}
-              </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {listings.map((listing) => (
-            <tr
-              key={`${listing.type}-${listing.purchasePrice}`}
-              className="border-b border-zinc-800/50 last:border-0"
-            >
-              <td className="font-mono text-xs text-zinc-300 py-2 pr-6">
-                {listing.type}
-              </td>
-              <td className="font-mono text-xs text-green-400 py-2 pr-6">
-                {listing.purchasePrice.toLocaleString()} cr
-              </td>
-              <td className="font-mono text-xs text-zinc-500 py-2 pr-6">
-                {listing.supply ?? "-"}
-              </td>
-              <td className="font-mono text-xs text-zinc-500 py-2">
-                {listing.activity ?? "-"}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}
-
 // ─── Main RSC ─────────────────────────────────────────────────────────────────
 
 export default async function ShipyardView({
@@ -169,32 +92,33 @@ export default async function ShipyardView({
     getServerResetDate(),
   ]);
 
+  // Best available snapshot: prefer live API result, fall back to DB snapshot
+  // when the RSC cache is stale (probe is on station but cache was populated
+  // before the probe arrived).
   const latestPricingSnapshot = getLatestShipyardPricingSnapshot(
     waypointSymbol,
     resetDate
   );
+  const fallbackPricingShipyard =
+    (shipyard.ships?.length ?? 0) > 0
+      ? shipyard
+      : latestPricingSnapshot?.shipyard ?? null;
+  const hasLiveListings = (shipyard.ships?.length ?? 0) > 0;
+  const pricingSnapshotAt = latestPricingSnapshot?.snapshotAt ?? null;
 
   // Probe assigned to this waypoint (if any) and its current nav status
   const probeAssignment = getProbeAssignmentForWaypoint(waypointSymbol);
   const probeStatus = probeAssignment
     ? deriveProbeStatus(probeAssignment.probeSymbol, ships)
     : null;
-  const fallbackPricingShipyard =
-    (shipyard.ships?.length ?? 0) > 0
-      ? shipyard
-      : latestPricingSnapshot?.shipyard ?? null;
-  const hasLiveListings = (shipyard.ships?.length ?? 0) > 0;
-  const hasKnownListings = (fallbackPricingShipyard?.ships?.length ?? 0) > 0;
-  const pricingSnapshotAt = latestPricingSnapshot?.snapshotAt ?? null;
+
+  // modificationsFee comes from rich responses only; prefer the fallback source
+  const modificationsFee =
+    fallbackPricingShipyard?.modificationsFee ?? shipyard.modificationsFee ?? 0;
 
   // Ships that are DOCKED at this exact waypoint (can use shipyard services)
   const dockedHere = ships.filter(
     (s) => s.nav.waypointSymbol === waypointSymbol && s.nav.status === "DOCKED"
-  );
-
-  // Ships that are NOT already docked at this waypoint (routing candidates)
-  const remoteShips = ships.filter(
-    (s) => s.nav.waypointSymbol !== waypointSymbol || s.nav.status !== "DOCKED"
   );
 
   // Repair cost + scrap value for each docked ship (parallel fetches)
@@ -213,7 +137,6 @@ export default async function ShipyardView({
   );
 
   const isRich = shipyard.ships && shipyard.ships.length > 0;
-  const modificationsFee = shipyard.modificationsFee ?? 0;
 
   return (
     <div className="flex flex-col gap-6">
@@ -230,12 +153,12 @@ export default async function ShipyardView({
             {waypointSymbol}
           </h1>
           <span className="font-mono text-xs text-zinc-500">Shipyard</span>
-          {hasKnownListings && pricingSnapshotAt !== null && (
+          {fallbackPricingShipyard && pricingSnapshotAt !== null && (
             <span className="font-mono text-xs text-zinc-500">
               Last refreshed at {new Date(pricingSnapshotAt).toLocaleString()}
             </span>
           )}
-          {!hasLiveListings && hasKnownListings && (
+          {!hasLiveListings && fallbackPricingShipyard && (
             <span className="font-mono text-xs text-zinc-500">
               Showing last known listing prices
             </span>
@@ -244,16 +167,26 @@ export default async function ShipyardView({
         <div className="flex flex-col items-end gap-1.5">
           {probeStatus && (
             probeStatus.navStatus === "IN_TRANSIT" ? (
-              <span className="font-mono text-xs text-amber-400 bg-amber-400/10 border border-amber-400/20 px-2 py-0.5 rounded">
-                Probe in transit
-              </span>
+              <div className="flex flex-col items-end gap-0.5">
+                <span className="font-mono text-xs text-amber-400 bg-amber-400/10 border border-amber-400/20 px-2 py-0.5 rounded">
+                  Probe in transit
+                </span>
+                <span className="font-mono text-[10px] text-amber-400/70">
+                  {probeStatus.probeSymbol}
+                </span>
+              </div>
             ) : (
-              <span className="font-mono text-xs text-cyan-400 bg-cyan-400/10 border border-cyan-400/20 px-2 py-0.5 rounded">
-                Probe on station
-              </span>
+              <div className="flex flex-col items-end gap-0.5">
+                <span className="font-mono text-xs text-cyan-400 bg-cyan-400/10 border border-cyan-400/20 px-2 py-0.5 rounded">
+                  Probe on station
+                </span>
+                <span className="font-mono text-[10px] text-cyan-400/70">
+                  {probeStatus.probeSymbol}
+                </span>
+              </div>
             )
           )}
-          {isRich && modificationsFee > 0 && (
+          {fallbackPricingShipyard && modificationsFee > 0 && (
             <span className="font-mono text-xs text-zinc-500 text-right">
               Modification fee<br />
               <span className="text-zinc-300">
@@ -267,23 +200,17 @@ export default async function ShipyardView({
       {/* ── Available Ships ── */}
       <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5 flex flex-col gap-4">
         <SectionHeading>
-          Available Ships{isRich && ` (${shipyard.ships!.length})`}
+          Available Ships
+          {(fallbackPricingShipyard?.ships?.length ?? 0) > 0
+            && ` (${fallbackPricingShipyard!.ships!.length})`}
         </SectionHeading>
         <div className="h-px bg-zinc-800" />
         <ShipPurchasePanel
-          ships={shipyard.ships}
+          ships={fallbackPricingShipyard?.ships}
           shipTypes={shipyard.shipTypes}
           waypointSymbol={waypointSymbol}
         />
       </div>
-
-      {!hasLiveListings && hasKnownListings && fallbackPricingShipyard && (
-        <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5 flex flex-col gap-4">
-          <SectionHeading>Last Known Listing Prices</SectionHeading>
-          <div className="h-px bg-zinc-800" />
-          <LastKnownListingsTable shipyard={fallbackPricingShipyard} />
-        </div>
-      )}
 
       {/* ── Your Ships Here ── */}
       {maintenanceData.length > 0 && (
@@ -307,20 +234,6 @@ export default async function ShipyardView({
           <SectionHeading>Recent Transactions</SectionHeading>
           <div className="h-px bg-zinc-800" />
           <TransactionsTable transactions={shipyard.transactions} />
-        </div>
-      )}
-
-      {/* ── Send Ships Here ── */}
-      {remoteShips.length > 0 && (
-        <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5 flex flex-col gap-4">
-          <SectionHeading>Send Ships Here</SectionHeading>
-          <div className="h-px bg-zinc-800" />
-          <Suspense fallback={<RoutingSkeleton />}>
-            <ShipRoutingSection
-              ships={remoteShips}
-              waypointSymbol={waypointSymbol}
-            />
-          </Suspense>
         </div>
       )}
     </div>

@@ -3,11 +3,16 @@ import { connection } from "next/server";
 import { getServerResetDate } from "@/lib/api/queries/server-status";
 import { getCachedWaypointsByTrait } from "@/lib/db/waypoints";
 import { getLatestShipyardPricingSnapshotsForWaypoints } from "@/lib/db/shipyard";
-import DiscoveredWaypointCard from "@/components/shared/DiscoveredWaypointCard";
-import type { KnownData } from "@/components/shared/DiscoveredWaypointCard";
+import ShipyardOverviewCard from "@/components/shipyards/ShipyardOverviewCard";
 import { getProbeStatusesForWaypoints } from "@/lib/probe-status";
+import SystemTabBar from "@/components/shared/SystemTabBar";
 
-export default async function ShipyardsOverview() {
+interface ShipyardsOverviewProps {
+  /** When set, only cards for this system symbol are shown. */
+  systemFilter?: string;
+}
+
+export default async function ShipyardsOverview({ systemFilter }: ShipyardsOverviewProps) {
   await connection();
 
   const { resetDate } = await getServerResetDate();
@@ -21,45 +26,17 @@ export default async function ShipyardsOverview() {
     getProbeStatusesForWaypoints(shipyardSymbols),
   ]);
 
-  const cards = discoveredShipyards
+  const allCards = discoveredShipyards
     .map((wp) => {
       const snapshot = snapshotsByWaypoint.get(wp.symbol);
       const shipyard = snapshot?.shipyard;
-
-      const stats = [] as Array<{ label: string; value: string }>;
-      let knownData: KnownData | null = null;
-
-      if (shipyard) {
-        stats.push({ label: "Ship types", value: String(shipyard.shipTypes.length) });
-        if (shipyard.ships) {
-          stats.push({ label: "Known prices", value: String(shipyard.ships.length) });
-        }
-        if (shipyard.modificationsFee !== undefined) {
-          stats.push({
-            label: "Mod fee",
-            value: `${shipyard.modificationsFee.toLocaleString()} cr`,
-          });
-        }
-
-        knownData = {
-          kind: "shipyard",
-          shipTypes: shipyard.shipTypes.map((type) => type.type),
-          listings: (shipyard.ships ?? []).map((listing) => ({
-            type: listing.type,
-            purchasePrice: listing.purchasePrice,
-            supply: listing.supply,
-            activity: listing.activity,
-          })),
-          modificationsFee: shipyard.modificationsFee,
-        };
-      }
 
       return {
         waypointSymbol: wp.symbol,
         systemSymbol: wp.systemSymbol,
         snapshotAt: snapshot?.snapshotAt ?? null,
-        stats,
-        knownData,
+        ships: shipyard?.ships ?? null,
+        modificationsFee: shipyard?.modificationsFee,
         probeStatus: probeStatuses.get(wp.symbol) ?? null,
       };
     })
@@ -69,6 +46,18 @@ export default async function ShipyardsOverview() {
       return a.waypointSymbol.localeCompare(b.waypointSymbol);
     });
 
+  // Derive unique systems for the tab bar (preserves sort order)
+  const allSystems = [...new Set(allCards.map((c) => c.systemSymbol))];
+
+  // Filter to selected system if one is active
+  const visibleCards = systemFilter
+    ? allCards.filter((c) => c.systemSymbol === systemFilter)
+    : allCards;
+
+  const countLabel = systemFilter
+    ? `${visibleCards.length} of ${allCards.length} discovered`
+    : `${allCards.length} discovered`;
+
   return (
     <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5 flex flex-col gap-4">
       <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -76,27 +65,34 @@ export default async function ShipyardsOverview() {
           Shipyards
         </span>
         <span className="font-mono text-xs text-zinc-500">
-          {cards.length} discovered
+          {countLabel}
         </span>
       </div>
 
-      {cards.length === 0 ? (
+      {/* System filter tabs — only rendered when more than one system is present */}
+      <SystemTabBar
+        systems={allSystems}
+        activeSystem={systemFilter}
+        basePath="/shipyards"
+      />
+
+      {visibleCards.length === 0 ? (
         <p className="font-mono text-xs text-zinc-400 leading-relaxed">
-          No shipyard waypoints discovered yet. Explore systems to populate this
-          list.
+          {systemFilter
+            ? `No shipyard waypoints discovered in ${systemFilter}.`
+            : "No shipyard waypoints discovered yet. Explore systems to populate this list."}
         </p>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {cards.map((card) => (
-            <DiscoveredWaypointCard
+          {visibleCards.map((card) => (
+            <ShipyardOverviewCard
               key={card.waypointSymbol}
               waypointSymbol={card.waypointSymbol}
               systemSymbol={card.systemSymbol}
               href={`/shipyards/${card.waypointSymbol}`}
-              typeLabel="Shipyard"
               snapshotAt={card.snapshotAt}
-              stats={card.stats}
-              knownData={card.knownData}
+              ships={card.ships}
+              modificationsFee={card.modificationsFee}
               probeStatus={card.probeStatus}
             />
           ))}

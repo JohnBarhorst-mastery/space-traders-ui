@@ -1,99 +1,26 @@
 import { getAllMyShips } from "@/lib/dal";
-import FleetAutomationPanel from "@/components/dashboard/FleetAutomationPanel";
-import FleetLivePanel from "@/components/dashboard/FleetLivePanel";
-import type { DaemonState, ShipRole, FleetTask } from "@/lib/automation/types";
-import type { components } from "@/lib/api/types";
+import FleetDaemonBanner from "@/components/dashboard/FleetDaemonBanner";
+import FleetLivePanel, { type FleetLiveResponse } from "@/components/dashboard/FleetLivePanel";
+import type { DaemonState } from "@/lib/automation/types";
 import { ensureShipRoleDefaults } from "@/lib/db/fleet";
 
-// ─── Automation status fetch ──────────────────────────────────────────────────
+// ─── Daemon status fetch ──────────────────────────────────────────────────────
 
-interface AutomationStatus {
-  daemon: DaemonState;
-  ships: Array<{
-    shipSymbol: string;
-    automationEnabled: boolean;
-    role: ShipRole;
-    currentTask: FleetTask | null;
-    teamId?: number | null;
-    teamName?: string | null;
-    teamType?: string | null;
-    teamStatus?: string | null;
-    teamMemberRole?: string | null;
-    teamBaseMarketWaypoint?: string | null;
-    teamBaseContractWaypoint?: string | null;
-    teamPrimaryMiningWaypoint?: string | null;
-    teamIsFull?: boolean | null;
-  }>;
-  teamSummaries?: Array<{
-    teamId: number;
-    teamName: string;
-    teamType: string;
-    teamStatus: string;
-    systemSymbol: string;
-    teamBaseMarketWaypoint: string;
-    teamPrimaryMiningWaypoint: string;
-    producersPerTeamTarget: number;
-    producerCount: number;
-    haulerCount: number;
-    missingProducers: number;
-    missingHauler: boolean;
-    isFull: boolean;
-  }>;
-  teamCapacity?: {
-    totalTeams: number;
-    fullTeams: number;
-    fillingTeams: number;
-  };
-}
-
-interface FleetLiveStatus {
-  daemon: DaemonState;
-  ships: Array<{
-    ship: components["schemas"]["Ship"];
-    automationEnabled: boolean;
-    automationRole: ShipRole;
-    currentTask: FleetTask | null;
-    teamId?: number | null;
-    teamName?: string | null;
-    teamType?: string | null;
-    teamStatus?: string | null;
-    teamMemberRole?: string | null;
-    teamBaseMarketWaypoint?: string | null;
-    teamBaseContractWaypoint?: string | null;
-    teamPrimaryMiningWaypoint?: string | null;
-    idleTicks?: number;
-    idleReasonCode?: string | null;
-    idleSince?: number | null;
-    automationIdleReason?: string | null;
-    lastFailureKey?: string | null;
-    lastFailureMessage?: string | null;
-    failureCount?: number;
-    lastFailureAt?: number | null;
-    failureBackoffUntil?: number | null;
-    failureBackoffRemainingSeconds?: number;
-  }>;
-  updatedAt: number;
-}
-
-async function fetchAutomationStatus(): Promise<AutomationStatus> {
+async function fetchDaemonStatus(): Promise<DaemonState> {
   try {
-    // Use an absolute URL since this runs in a Server Component (no browser origin).
     const baseUrl = process.env.NEXT_PUBLIC_BASE_URL ?? "http://localhost:3000";
     const res = await fetch(`${baseUrl}/api/automation/status`, {
       cache: "no-store",
     });
     if (!res.ok) throw new Error(`Status ${res.status}`);
-    return res.json();
+    const data = await res.json() as { daemon: DaemonState };
+    return data.daemon;
   } catch {
-    // Return safe defaults if the status route is unavailable during build/SSR.
-    return {
-      daemon: { status: "paused", lastTickAt: null, tickCount: 0, recentErrors: [] },
-      ships: [],
-    };
+    return { status: "paused", lastTickAt: null, tickCount: 0, recentErrors: [] };
   }
 }
 
-async function fetchLiveFleetStatus(): Promise<FleetLiveStatus> {
+async function fetchLiveFleetStatus(): Promise<FleetLiveResponse> {
   try {
     const baseUrl = process.env.NEXT_PUBLIC_BASE_URL ?? "http://localhost:3000";
     const res = await fetch(`${baseUrl}/api/fleet/live`, {
@@ -128,9 +55,9 @@ function StatCard({ label, value }: { label: string; value: number }) {
 // ─── Main ────────────────────────────────────────────────────────────────────
 
 export default async function FleetData() {
-  const [ships, automationStatus, liveFleetStatus] = await Promise.all([
+  const [ships, daemonState, liveFleetStatus] = await Promise.all([
     getAllMyShips(),
-    fetchAutomationStatus(),
+    fetchDaemonStatus(),
     fetchLiveFleetStatus(),
   ]);
 
@@ -138,7 +65,6 @@ export default async function FleetData() {
 
   const inTransit = ships.filter((s) => s.nav.status === "IN_TRANSIT").length;
   const docked    = ships.filter((s) => s.nav.status === "DOCKED").length;
-  const allShipSymbols = ships.map((s) => s.symbol);
 
   return (
     <div className="flex flex-col gap-6">
@@ -159,11 +85,8 @@ export default async function FleetData() {
         <StatCard label="Docked" value={docked} />
       </div>
 
-      {/* Automation panel */}
-      <FleetAutomationPanel
-        allShipSymbols={allShipSymbols}
-        initialStatus={automationStatus}
-      />
+      {/* Daemon status banner */}
+      <FleetDaemonBanner initialDaemonState={daemonState} />
 
       {/* Unified live fleet feed (nav state + automation state together) */}
       <FleetLivePanel initialData={liveFleetStatus} />

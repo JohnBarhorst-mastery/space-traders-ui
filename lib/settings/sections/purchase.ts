@@ -41,6 +41,7 @@ export interface PurchaseSettings {
 export const PURCHASE_DEFAULTS: PurchaseSettings = {
   priority: [
     { shipType: "SHIP_MINING_DRONE", count: 3 },
+    { shipType: "SHIP_LIGHT_SHUTTLE", count: 3 }, // cheap early traders — revenue before HAULER threshold
     { shipType: "SHIP_LIGHT_HAULER", count: 1 },
     { shipType: "SHIP_MINING_DRONE", count: 1 },
     { shipType: "SHIP_SURVEYOR", count: 1 },

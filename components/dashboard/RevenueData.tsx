@@ -75,10 +75,13 @@ function ShipRates({ events }: { events: CreditEvent[] }) {
     );
   }
 
+  const INCOME_EVENT_TYPES = new Set(["SELL", "MINE", "SIPHON", "CONTRACT"]);
+
   const now = Date.now();
   const byShip = new Map<string, { sum: number; firstAt: number; lastAt: number }>();
 
   for (const ev of events) {
+    if (!INCOME_EVENT_TYPES.has(ev.eventType)) continue;
     const current = byShip.get(ev.shipSymbol);
     if (!current) {
       byShip.set(ev.shipSymbol, {

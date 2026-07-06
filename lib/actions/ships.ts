@@ -3,6 +3,7 @@
 import { createApiClient } from "@/lib/api/client";
 import { formatApiError } from "@/lib/api/error";
 import { saveSurveys } from "@/lib/db/surveys";
+import { upsertCachedWaypoint } from "@/lib/db/waypoints";
 import type { components } from "@/lib/api/types";
 import type { LegType } from "@/lib/routing";
 import { safeRevalidateTag } from "@/lib/cache/safe-revalidate-tag";
@@ -327,6 +328,56 @@ export async function jumpShip(
 
   updateTag("my-ships");
   return {};
+}
+
+/**
+ * Chart the waypoint at the ship's current location.
+ *
+ * Most waypoints in new systems are UNCHARTED — their traits are hidden.
+ * Charting permanently reveals traits for all agents and earns credits.
+ *
+ * Requires: ship at the waypoint (any status).
+ * No cooldown. The chart response includes the waypoint with real traits revealed.
+ *
+ * Side effect: updates the SQLite waypoint cache with the revealed traits so
+ * subsequent reads (getCachedSystemWaypoints, getCachedWaypointsByTrait) see
+ * the correct MARKETPLACE / SHIPYARD / etc. traits immediately.
+ */
+export async function chartWaypoint(
+  shipSymbol: string
+): Promise<{
+  waypointSymbol?: string;
+  /** True if the chart reveals a MARKETPLACE trait. */
+  hasMarket?: boolean;
+  /** True if the chart reveals a SHIPYARD trait. */
+  hasShipyard?: boolean;
+  /** Credits earned from charting this waypoint. */
+  creditsEarned?: number;
+  error?: string;
+}> {
+  const client = createApiClient(getToken());
+
+  const { data, error } = await client.POST(
+    "/my/ships/{shipSymbol}/chart",
+    { params: { path: { shipSymbol } } }
+  );
+
+  if (error) return { error: formatApiError(error) };
+
+  const waypoint = data.data.waypoint;
+
+  // Persist revealed traits to SQLite so the rest of the automation sees them
+  upsertCachedWaypoint(waypoint);
+
+  updateTag("my-ships");
+  updateTag("my-agent"); // credits change from chart reward
+
+  return {
+    waypointSymbol: waypoint.symbol,
+    hasMarket: waypoint.traits.some((t) => t.symbol === "MARKETPLACE"),
+    hasShipyard: waypoint.traits.some((t) => t.symbol === "SHIPYARD"),
+    creditsEarned: data.data.transaction.totalPrice,
+  };
 }
 
 /**

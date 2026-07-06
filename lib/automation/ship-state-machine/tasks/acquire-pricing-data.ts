@@ -15,7 +15,9 @@ import {
   updateNextTickAt,
 } from "@/lib/db/fleet";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
+import { upsertCachedWaypoint } from "@/lib/db/waypoints";
 
+import { createAutomationLogger } from "@/lib/automation/logger";
 import { clearTaskRouteStateIfPresent } from "../shared/route-state";
 import { calcNextTickAt } from "../shared/timing";
 import {
@@ -24,6 +26,8 @@ import {
 } from "../shared/navigation";
 import { updateTag } from "../shared/update-tag";
 import type { Ship } from "../types";
+
+const logger = createAutomationLogger("acquirePricingData");
 
 export async function tickAcquirePricingData(params: {
   ship: Ship;
@@ -145,6 +149,69 @@ export async function tickAcquirePricingData(params: {
         route[normalizedIndex] ??
         route.find((item) => item.waypointSymbol === decision.targetWaypoint);
 
+      // ── Chart UNCHARTED waypoints before scanning ────────────────────────
+      // In new/unexplored systems waypoints start with traits: [UNCHARTED].
+      // Charting reveals real traits (MARKETPLACE, SHIPYARD, etc.) and
+      // updates the SQLite cache. We then update this task's route entry so
+      // the next tick knows whether to scan a market or shipyard here.
+      const cachedWaypoints = getCachedSystemWaypoints(
+        ship.nav.systemSymbol,
+        ctx.resetDate
+      );
+      const cachedWp = cachedWaypoints?.find(
+        (wp) => wp.symbol === decision.targetWaypoint
+      );
+
+      const isUncharted = cachedWp?.traits.some(
+        (t) => t.symbol === "UNCHARTED"
+      ) ?? false;
+
+      if (isUncharted) {
+        const { data, error } = await client.POST(
+          "/my/ships/{shipSymbol}/chart",
+          { params: { path: { shipSymbol: ship.symbol } } }
+        );
+
+        if (!error) {
+          const revealedWp = data.data.waypoint;
+          // Persist revealed traits so UI + other tasks see them immediately
+          upsertCachedWaypoint(revealedWp);
+
+          // Update the route target so the next tick picks up the real traits
+          const updatedRoute = route.map((entry, i) =>
+            i === normalizedIndex
+              ? {
+                  ...entry,
+                  hasMarket: revealedWp.traits.some(
+                    (t) => t.symbol === "MARKETPLACE"
+                  ),
+                  hasShipyard: revealedWp.traits.some(
+                    (t) => t.symbol === "SHIPYARD"
+                  ),
+                }
+              : entry
+          );
+          updateFleetTaskMetadata(task.id, {
+            ...normalizedMeta,
+            route: updatedRoute,
+          });
+
+          const creditsEarned = data.data.transaction.totalPrice;
+          logger.info("Charted waypoint", {
+            shipSymbol: ship.symbol,
+            waypointSymbol: decision.targetWaypoint,
+            hasMarket: updatedRoute[normalizedIndex].hasMarket,
+            hasShipyard: updatedRoute[normalizedIndex].hasShipyard,
+            creditsEarned,
+          });
+
+          // Re-tick next loop with revealed traits — don't advance routeIndex yet
+          updateTag("my-agent");
+          return "continue";
+        }
+        // Chart failed — fall through and attempt scan anyway (traits stay hidden)
+      }
+
       if (target?.hasMarket) {
         await getMarket(ctx.token, ship.nav.systemSymbol, decision.targetWaypoint);
       }
@@ -166,6 +233,16 @@ export async function tickAcquirePricingData(params: {
         routeIndex: decision.nextRouteIndex,
       });
       updateTag("my-ships");
+
+      // Throttle sentinel probes: sleep until the next scheduled scan window.
+      // Non-zero interval keeps the probe parked at its waypoint without
+      // hammering the API on every tick. Single-pass tasks skip this sleep
+      // so they complete promptly.
+      const scanIntervalMs = ctx.settings.trading.probeScanIntervalMs;
+      if (scanIntervalMs > 0) {
+        updateNextTickAt(ship.symbol, Date.now() + scanIntervalMs);
+      }
+
       return "continue";
     }
 

@@ -107,6 +107,39 @@ export function setCachedSystemWaypoints(waypoints: Waypoint[]): void {
 }
 
 /**
+ * Upsert a single waypoint into the SQLite cache.
+ *
+ * Used after charting an UNCHARTED waypoint — the chart response returns the
+ * same waypoint with its real traits now revealed. This updates just that one
+ * row without disturbing the completion marker for the system (the marker only
+ * signals that a full paginated fetch occurred; individual row updates are fine).
+ */
+export function upsertCachedWaypoint(waypoint: Waypoint): void {
+  const now = Date.now();
+  db.insert(waypointsTable)
+    .values({
+      symbol: waypoint.symbol,
+      systemSymbol: waypoint.systemSymbol,
+      type: waypoint.type,
+      x: waypoint.x,
+      y: waypoint.y,
+      data: JSON.stringify(waypoint),
+      cachedAt: now,
+    })
+    .onConflictDoUpdate({
+      target: waypointsTable.symbol,
+      set: {
+        type: sql`excluded.type`,
+        x: sql`excluded.x`,
+        y: sql`excluded.y`,
+        data: sql`excluded.data`,
+        cachedAt: sql`excluded.cached_at`,
+      },
+    })
+    .run();
+}
+
+/**
  * Return all cached waypoints (post-reset only) that include a specific trait.
  *
  * Useful for building discovered-location hub views without triggering API

@@ -1,9 +1,11 @@
 import Link from "next/link";
 import { getMyShip, getSystemWaypoints, getMyContracts, getMarket } from "@/lib/dal";
 import { canBuyOrSell } from "@/lib/ship-capabilities";
+import { getShipRoleRow } from "@/lib/db/fleet";
 import NavControls from "./NavControls";
 import ETABanner from "./ETABanner";
 import CargoManifest, { type DeliverableMap } from "./CargoManifest";
+import ShipAutomationToggle from "./ShipAutomationToggle";
 import type { components } from "@/lib/api/types";
 
 type Ship = components["schemas"]["Ship"];
@@ -241,6 +243,7 @@ export default async function ShipDetail({
   // Fetch ship first; fetch waypoints for any non-transit ship so that DOCKED
   // ships can also check marketplace/shipyard traits for capability gating.
   const ship = await getMyShip(shipSymbol);
+  const roleRow = getShipRoleRow(shipSymbol);
   const waypoints =
     ship.nav.status !== "IN_TRANSIT"
       ? (await getSystemWaypoints(ship.nav.systemSymbol)).data
@@ -321,6 +324,10 @@ export default async function ShipDetail({
             <Badge
               label={ship.nav.status.replace(/_/g, " ")}
               className={NAV_STATUS_STYLES[ship.nav.status]}
+            />
+            <ShipAutomationToggle
+              shipSymbol={ship.symbol}
+              initialEnabled={roleRow?.automationEnabled ?? false}
             />
           </div>
         </div>

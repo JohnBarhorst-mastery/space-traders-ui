@@ -113,6 +113,15 @@ export async function runAutomationLoop(): Promise<void> {
       // Settings are read from SQLite once per tick so changes take effect
       // on the next iteration without restarting the server.
       const settings = getSettings();
+
+      // ── 2b. Global automation setting check ──────────────────────────────
+      // The daemon keeps running so it can resume quickly, but skips the
+      // orchestrator tick when the user has disabled automation in Settings.
+      if (!settings.daemon.automationEnabled) {
+        await sleep(TICK_INTERVAL_MS);
+        continue;
+      }
+
       const ctx: TickContext = {
         token,
         resetDate,

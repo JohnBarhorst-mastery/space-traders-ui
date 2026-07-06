@@ -81,7 +81,9 @@ export type FleetTaskType =
   /** Legacy compatibility for existing persisted tasks. */
   | "SCAN_MARKET"
   | "PURCHASE"
-  | "TRADE";
+  | "TRADE"
+  /** Multi-step mission: jump to a new system, chart it, and establish probes + traders. */
+  | "ESTABLISH_SYSTEM";
 
 /**
  * Action layer (atomic):
@@ -97,6 +99,8 @@ export type FleetActionType =
   | "ORBIT"
   | "SET_FLIGHT_MODE"
   | "ACQUIRE_PRICING_DATA"
+  | "CHART"
+  | "JUMP"
   | "EXTRACT"
   | "EXTRACT_WITH_SURVEY"
   | "SURVEY"
@@ -407,6 +411,80 @@ export interface TradeTaskMeta {
    * are insufficient given current capital — DRIFT is always a last resort.
    */
   flightMode?: components["schemas"]["ShipNavFlightMode"];
+  /**
+   * True when this task was planned as a multi-stop circuit by the circuit
+   * planner rather than as a simple buy→sell route.
+   * Informational only — does not change execution behaviour in the state
+   * machine. Used for telemetry and debugging.
+   */
+  circuitMode?: boolean;
+}
+
+// ─── Establish system task ─────────────────────────────────────────────────────
+
+/**
+ * Steps in the ESTABLISH_SYSTEM mission state machine.
+ *
+ * NAVIGATE_TO_GATE     — travel to the origin system's jump gate
+ * CHECK_ANTIMATTER     — verify ANTIMATTER is stocked at the gate's market
+ * ORBIT_GATE           — ensure IN_ORBIT at the gate waypoint
+ * JUMP                 — execute the jump (instant; costs 1 ANTIMATTER)
+ * WAIT_COOLDOWN        — wait for jump cooldown to clear
+ * FETCH_WAYPOINTS      — fetch + cache all waypoints in the new system
+ * EXPLORE_AND_CHART    — navigate to waypoints in distance order, charting
+ *                        UNCHARTED ones; stop when SHIPYARD + MARKETPLACE found
+ * NAVIGATE_TO_SHIPYARD — travel to the discovered shipyard
+ * BUY_PROBES           — purchase probes (one per market/shipyard waypoint)
+ * DEPLOY_PROBES        — assign ACQUIRE_PRICING_DATA tasks to purchased probes
+ * WAIT_FOR_COVERAGE    — wait until probes have fresh data for all markets
+ * BUY_TRADERS          — purchase trade ships per expansion settings
+ * COMPLETE             — mark system established, apply per-system settings overrides
+ * UNINHABITABLE        — no shipyard or no market found after full system chart; abort
+ */
+export type EstablishSystemStep =
+  | "NAVIGATE_TO_GATE"
+  | "CHECK_ANTIMATTER"
+  | "ORBIT_GATE"
+  | "JUMP"
+  | "WAIT_COOLDOWN"
+  | "FETCH_WAYPOINTS"
+  | "EXPLORE_AND_CHART"
+  | "NAVIGATE_TO_SHIPYARD"
+  | "BUY_PROBES"
+  | "DEPLOY_PROBES"
+  | "WAIT_FOR_COVERAGE"
+  | "BUY_TRADERS"
+  | "COMPLETE"
+  | "UNINHABITABLE";
+
+export interface EstablishSystemTaskMeta {
+  /** Target system symbol to establish (e.g. "X1-CD34"). */
+  targetSystem: string;
+  /** Current step in the state machine. */
+  step: EstablishSystemStep;
+  /** Jump gate waypoint in the origin system to depart from. */
+  originGateSymbol?: string;
+  /** Jump gate waypoint in the destination system (arrival point after jump). */
+  destGateSymbol?: string;
+  /**
+   * Waypoints left to explore + chart, sorted by distance from arrival point.
+   * Consumed front-to-back during EXPLORE_AND_CHART step.
+   */
+  waypointsToExplore?: string[];
+  /** Waypoints successfully charted during this mission. */
+  chartedWaypoints?: string[];
+  /** Discovered shipyard waypoint in the target system. */
+  shipyardWaypoint?: string;
+  /** True once a MARKETPLACE waypoint has been found during exploration. */
+  hasMarket?: boolean;
+  /** Probe ship symbols purchased during BUY_PROBES step. */
+  purchasedProbes?: string[];
+  /** Trader ship symbols purchased during BUY_TRADERS step. */
+  purchasedTraders?: string[];
+  /** Coverage wait start time (ms) — used to timeout WAIT_FOR_COVERAGE. */
+  coverageWaitStartMs?: number;
+  /** Persisted route state for the current navigation leg. */
+  routeState?: TaskRouteState;
 }
 
 export type FleetTaskMeta =
@@ -423,7 +501,8 @@ export type FleetTaskMeta =
   | AcquirePricingDataTaskMeta
   | LegacyScanMarketTaskMeta
   | PurchaseTaskMeta
-  | TradeTaskMeta;
+  | TradeTaskMeta
+  | EstablishSystemTaskMeta;
 
 // ─── DB row shapes ────────────────────────────────────────────────────────────
 // These mirror the Drizzle inferred types for the fleet_tasks and ship_roles

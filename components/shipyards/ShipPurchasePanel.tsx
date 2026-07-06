@@ -241,11 +241,11 @@ export default function ShipPurchasePanel({
     );
   }
 
-  // Sparse: no ship present — show type list only
+  // Sparse: no pricing data available yet
   return (
     <div className="flex flex-col gap-3">
       <p className="font-mono text-xs text-zinc-500">
-        Send a ship to this waypoint to see prices and full specifications.
+        No pricing data captured yet for this shipyard.
       </p>
       <div className="flex flex-col">
         {shipTypes.map(({ type }) => (

@@ -112,6 +112,7 @@ function shouldAssignCommandShipyardIntel(
 function isPreemptableCommandTaskType(taskType: string): boolean {
   return (
     taskType === "HAUL" ||
+    taskType === "TRADE" ||
     taskType === "ACQUIRE_PRICING_DATA" ||
     taskType === "SCAN_MARKET"
   );
@@ -500,6 +501,7 @@ export async function tryPurchaseNextShip({
     waypoints,
     systemSymbol: commandFrigate.nav.systemSymbol,
     fallbackShipType,
+    automatedShips,
   });
   const effectivePreferredShipTypes = tradeModePreferred ?? preferredShipTypes;
 
@@ -708,12 +710,27 @@ function findShipyardStationedProbe(params: {
 // ─── Trade-mode purchase priority ─────────────────────────────────────────────
 
 const TRADE_PROBE_SHIP_TYPE = "SHIP_PROBE";
+/** Cheap early trader — 40 cargo, 300 fuel. Fields faster than a HAULER. */
+const TRADE_SHUTTLE_SHIP_TYPE = "SHIP_LIGHT_SHUTTLE";
 const TRADE_HAULER_SHIP_TYPE = "SHIP_LIGHT_HAULER";
 
 /**
+ * Number of SHUTTLE traders to buy in trade mode before switching to HAULERs.
+ *
+ * SHUTTLEs (~72k cr) cost ~1/3 of a LIGHT_HAULER (~244k cr). Three of them get
+ * traders on the field fast during early BOOTSTRAP while saving for the first
+ * proper HAULER. Once this many SHUTTLEs exist in the fleet, the priority
+ * switches to LIGHT_HAULERs. Three also satisfies the expansion trigger threshold
+ * (3 SHUTTLEs on TRADE = COMMAND is free to leave).
+ */
+const TRADE_MODE_SHUTTLE_TARGET = 3;
+
+/**
  * When trade mode is active (traderTeamsEnabled && !minerTeamsEnabled), return
- * a purchase priority list that puts probes first (until all market and
- * shipyard waypoints are covered) then haulers.
+ * a purchase priority list that:
+ *  1. Puts probes first until all market/shipyard waypoints are covered.
+ *  2. Buys SHUTTLE traders up to TRADE_MODE_SHUTTLE_TARGET for fast early income.
+ *  3. Then buys LIGHT_HAULERs for larger cargo runs.
  *
  * Probe saturation includes both MARKETPLACE and SHIPYARD waypoints so that
  * the COMMAND ship never needs to leave a TRADE task to gather shipyard intel
@@ -727,8 +744,9 @@ function buildTradeModePreferredShipTypes(params: {
   waypoints: Waypoint[];
   systemSymbol: string;
   fallbackShipType: string;
+  automatedShips: Ship[];
 }): string[] | null {
-  const { ctx, waypoints, systemSymbol, fallbackShipType } = params;
+  const { ctx, waypoints, systemSymbol, fallbackShipType, automatedShips } = params;
 
   if (!ctx.settings.fleet.traderTeamsEnabled) return null;
   if (ctx.settings.fleet.minerTeamsEnabled) return null;
@@ -743,7 +761,17 @@ function buildTradeModePreferredShipTypes(params: {
   const probesSaturated = probeTargetCount > 0 && assignedProbeCount >= probeTargetCount;
 
   if (!probesSaturated) {
-    return [TRADE_PROBE_SHIP_TYPE, TRADE_HAULER_SHIP_TYPE, fallbackShipType];
+    return [TRADE_PROBE_SHIP_TYPE, TRADE_SHUTTLE_SHIP_TYPE, TRADE_HAULER_SHIP_TYPE, fallbackShipType];
+  }
+
+  // Count how many SHUTTLEs we already own (excluding COMMAND).
+  const shuttleCount = automatedShips.filter(
+    (s) => s.registration.role !== "COMMAND" && s.frame.symbol === "FRAME_SHUTTLE"
+  ).length;
+
+  if (shuttleCount < TRADE_MODE_SHUTTLE_TARGET) {
+    // Still building the cheap early-trader pool — prefer SHUTTLEs.
+    return [TRADE_SHUTTLE_SHIP_TYPE, TRADE_HAULER_SHIP_TYPE, fallbackShipType];
   }
 
   return [TRADE_HAULER_SHIP_TYPE, fallbackShipType];

@@ -3,8 +3,11 @@ import "server-only";
 import type { components } from "@/lib/api/types";
 import type { TradeLeg, TradeGoodAction } from "@/lib/automation/types";
 import type { TradingSettings } from "@/lib/settings/sections/trading";
+import { createAutomationLogger } from "@/lib/automation/logger";
 import { getLatestMarketSnapshot, getMarketSnapshotAge } from "@/lib/db/market";
 import { calcDistance, calcFuelCost } from "@/lib/nav-estimates";
+
+const logger = createAutomationLogger("tradeRoutePolicy");
 
 type Ship = components["schemas"]["Ship"];
 type Waypoint = components["schemas"]["Waypoint"];
@@ -132,16 +135,58 @@ function getBestFuelPrice(waypoints: Waypoint[], resetDate: Date): number {
 }
 
 /**
- * True when ship has enough fuel for the full round trip.
+ * True if the buy waypoint's latest market snapshot shows FUEL available for
+ * purchase (EXPORT or EXCHANGE). When true, the fuel gate can be relaxed: the
+ * ship only needs enough fuel to reach the buy market, after which it refuels
+ * before starting the sell leg.
+ */
+function waypointSellsFuel(waypoint: Waypoint, resetDate: Date): boolean {
+  const snap = getLatestMarketSnapshot(waypoint.symbol, resetDate);
+  if (!snap?.tradeGoods) return false;
+  return snap.tradeGoods.some(
+    (g) => g.symbol === "FUEL" && (g.type === "EXPORT" || g.type === "EXCHANGE")
+  );
+}
+
+/**
+ * True when the ship can complete the route given its current fuel.
+ *
+ * Two scenarios are accepted:
+ *  1. No refueling needed — ship has enough fuel for the full round trip.
+ *  2. Buy market sells fuel — ship only needs enough fuel to reach the buy
+ *     market. After refueling there it departs on the sell leg with a full
+ *     tank; the remaining legs (buy→sell + sell→buy) must each fit within
+ *     the ship's fuel capacity.
+ *
  * Ships with capacity <= 0 (solar-powered probes) are always considered capable.
  */
-function canShipCompleteRoundTrip(
-  ship: Ship,
-  outboundFuel: number,
-  returnFuel: number
-): boolean {
+function canShipCompleteRoundTrip(params: {
+  ship: Ship;
+  /** Fuel needed from the ship's current position to the buy waypoint. */
+  fuelToReachBuy: number;
+  /** Fuel needed from the buy waypoint to the sell waypoint. */
+  fuelBuyToSell: number;
+  /** Fuel needed for the return leg: sell waypoint → buy waypoint. */
+  returnFuelUnits: number;
+  /** True if the buy waypoint's latest snapshot shows FUEL available to purchase. */
+  buyWpSellsFuel: boolean;
+}): boolean {
+  const { ship, fuelToReachBuy, fuelBuyToSell, returnFuelUnits, buyWpSellsFuel } = params;
   if (ship.fuel.capacity <= 0) return true;
-  return ship.fuel.current >= outboundFuel + returnFuel;
+
+  // Scenario 1: enough current fuel to cover the entire round trip without stopping.
+  if (ship.fuel.current >= fuelToReachBuy + fuelBuyToSell + returnFuelUnits) return true;
+
+  // Scenario 2: buy market sells fuel — only need to reach it; refuel there
+  // before the sell leg. The sell leg + return must fit within a full tank.
+  if (buyWpSellsFuel) {
+    return (
+      ship.fuel.current >= fuelToReachBuy &&
+      ship.fuel.capacity >= fuelBuyToSell + returnFuelUnits
+    );
+  }
+
+  return false;
 }
 
 // ─── Route ranking ────────────────────────────────────────────────────────────
@@ -156,7 +201,8 @@ function canShipCompleteRoundTrip(
  * Routes are filtered by:
  *  - Minimum profit margin from settings
  *  - Snapshot age ≤ MAX_SNAPSHOT_AGE_MS (2 hours)
- *  - Full round-trip fuel reachable from ship's current position
+ *  - Fuel reachability: ship must be able to reach the buy market AND complete
+ *    the buy→sell + sell→buy legs (refueling at the buy market if it sells fuel)
  *  - Not already in the active set (exclusivity: one ship per route triplet)
  *
  * Routes are scored by: netProfit × confidence
@@ -181,12 +227,36 @@ export function rankTradeRoutes(params: {
 
   const routes: TradeRoute[] = [];
 
+  // Diagnostic counters — logged when no routes are found to explain why.
+  const excluded = {
+    noSnapshotAtBuy: 0,
+    staleSnapshotAtBuy: 0,
+    noSnapshotAtSell: 0,
+    staleSnapshotAtSell: 0,
+    noImporter: 0,
+    negativeProfitability: 0,
+    belowMinMargin: 0,
+    fuelInsufficient: 0,
+    zeroConfidence: 0,
+    alreadyActive: 0,
+  };
+
   for (const buyWp of marketWaypoints) {
     const buySnap = getLatestMarketSnapshot(buyWp.symbol, resetDate);
-    if (!buySnap?.tradeGoods) continue;
+    if (!buySnap?.tradeGoods) {
+      excluded.noSnapshotAtBuy++;
+      continue;
+    }
 
     const buyAgeMs = getMarketSnapshotAge(buyWp.symbol, resetDate);
-    if (buyAgeMs >= MAX_SNAPSHOT_AGE_MS) continue;
+    if (buyAgeMs >= MAX_SNAPSHOT_AGE_MS) {
+      excluded.staleSnapshotAtBuy++;
+      continue;
+    }
+
+    // Hoist per-buy-waypoint calculations used inside the inner loops
+    const fuelToReachBuy = estimateFuelFromShip(ship, buyWp);
+    const buyWpSellsFuelFlag = waypointSellsFuel(buyWp, resetDate);
 
     // Goods this market sells (EXPORT or EXCHANGE)
     const exportGoods = buySnap.tradeGoods.filter(
@@ -203,26 +273,49 @@ export function rankTradeRoutes(params: {
         if (sellWp.symbol === buyWp.symbol) continue;
 
         const sellSnap = getLatestMarketSnapshot(sellWp.symbol, resetDate);
-        if (!sellSnap?.tradeGoods) continue;
+        if (!sellSnap?.tradeGoods) {
+          excluded.noSnapshotAtSell++;
+          continue;
+        }
 
         const sellAgeMs = getMarketSnapshotAge(sellWp.symbol, resetDate);
-        if (sellAgeMs >= MAX_SNAPSHOT_AGE_MS) continue;
+        if (sellAgeMs >= MAX_SNAPSHOT_AGE_MS) {
+          excluded.staleSnapshotAtSell++;
+          continue;
+        }
 
         const sellGood = sellSnap.tradeGoods.find(
           (g: MarketTradeGood) =>
             g.symbol === buyGood.symbol &&
             (g.type === "IMPORT" || g.type === "EXCHANGE")
         );
-        if (!sellGood) continue;
+        if (!sellGood) {
+          excluded.noImporter++;
+          continue;
+        }
 
         const sellPrice = Number(sellGood.sellPrice);
-        if (!Number.isFinite(sellPrice) || sellPrice <= purchasePrice) continue;
+        if (!Number.isFinite(sellPrice) || sellPrice <= purchasePrice) {
+          excluded.negativeProfitability++;
+          continue;
+        }
 
-        // Fuel cost for both legs — CRUISE (primary scoring) and DRIFT (bootstrap fallback)
-        const outboundFuelUnits = estimateFuelFromShip(ship, buyWp) + estimateFuelBetween(buyWp, sellWp, ship.nav.flightMode);
+        // Fuel cost for both legs — CRUISE (primary scoring) and DRIFT (bootstrap fallback).
+        // fuelToReachBuy is hoisted above; fuelBuyToSell is route-specific.
+        const fuelBuyToSell = estimateFuelBetween(buyWp, sellWp, ship.nav.flightMode);
         const returnFuelUnits = estimateFuelBetween(sellWp, buyWp, ship.nav.flightMode);
+        const outboundFuelUnits = fuelToReachBuy + fuelBuyToSell;
 
-        if (!canShipCompleteRoundTrip(ship, outboundFuelUnits, returnFuelUnits)) continue;
+        if (!canShipCompleteRoundTrip({
+          ship,
+          fuelToReachBuy,
+          fuelBuyToSell,
+          returnFuelUnits,
+          buyWpSellsFuel: buyWpSellsFuelFlag,
+        })) {
+          excluded.fuelInsufficient++;
+          continue;
+        }
 
         const roundTripFuelCostCredits = (outboundFuelUnits + returnFuelUnits) * fuelUnitPrice;
 
@@ -236,14 +329,23 @@ export function rankTradeRoutes(params: {
 
         const capital = purchasePrice * tradeVolume;
         const marginFraction = capital > 0 ? netProfit / capital : 0;
-        if (marginFraction * 100 < settings.minProfitMarginPercent) continue;
+        if (marginFraction * 100 < settings.minProfitMarginPercent) {
+          excluded.belowMinMargin++;
+          continue;
+        }
 
         const snapshotAgeMs = Math.max(buyAgeMs, sellAgeMs);
         const confidence = calcConfidence(snapshotAgeMs);
-        if (confidence <= 0) continue;
+        if (confidence <= 0) {
+          excluded.zeroConfidence++;
+          continue;
+        }
 
         const routeKey = `${buyWp.symbol}|${sellWp.symbol}|${buyGood.symbol}`;
-        if (activeRouteKeys.has(routeKey)) continue;
+        if (activeRouteKeys.has(routeKey)) {
+          excluded.alreadyActive++;
+          continue;
+        }
 
         routes.push({
           buyWaypoint: buyWp.symbol,
@@ -265,6 +367,18 @@ export function rankTradeRoutes(params: {
         });
       }
     }
+  }
+
+  if (routes.length === 0) {
+    logger.info("No viable routes found — exclusion breakdown", {
+      shipSymbol: ship.symbol,
+      system: ship.nav.systemSymbol,
+      marketWaypoints: marketWaypoints.length,
+      minProfitMarginPercent: settings.minProfitMarginPercent,
+      shipFuelCurrent: ship.fuel.current,
+      shipFuelCapacity: ship.fuel.capacity,
+      excluded,
+    });
   }
 
   return routes.sort((a, b) => b.score - a.score);

@@ -41,6 +41,8 @@ interface FleetLiveResponse {
   updatedAt: number;
 }
 
+export type { FleetLiveResponse };
+
 const NAV_STATUS_STYLES: Record<ShipNavStatus, string> = {
   DOCKED: "text-green-400 bg-green-400/10 border border-green-400/20",
   IN_ORBIT: "text-blue-400 bg-blue-400/10 border border-blue-400/20",

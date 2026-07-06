@@ -12,6 +12,7 @@ import {
 const KNOWN_SHIP_TYPES = [
   "SHIP_MINING_DRONE",
   "SHIP_SIPHON_DRONE",
+  "SHIP_LIGHT_SHUTTLE",
   "SHIP_LIGHT_HAULER",
   "SHIP_SURVEYOR",
   "SHIP_COMMAND_FRIGATE",
@@ -318,11 +319,13 @@ export default function SettingsForm({
   const [isPending, startTransition] = useTransition();
 
   // Per-section dirty tracking
+  const [dirtyDaemon, setDirtyDaemon] = useState(false);
   const [dirtyFleet, setDirtyFleet] = useState(false);
   const [dirtyPurchase, setDirtyPurchase] = useState(false);
   const [dirtyCredits, setDirtyCredits] = useState(false);
   const [dirtyMaintenance, setDirtyMaintenance] = useState(false);
   const [dirtyTrading, setDirtyTrading] = useState(false);
+  const [dirtyExpansion, setDirtyExpansion] = useState(false);
 
   // Per-section saving tracking
   const [savingSection, setSavingSection] = useState<string | null>(null);
@@ -363,11 +366,13 @@ export default function SettingsForm({
       if (result.success) {
         setSettings(result.settings);
         setSavedSettings(result.settings);
+        setDirtyDaemon(false);
         setDirtyFleet(false);
         setDirtyPurchase(false);
         setDirtyCredits(false);
         setDirtyMaintenance(false);
         setDirtyTrading(false);
+        setDirtyExpansion(false);
         setStatus({ message: "All settings reset to defaults.", kind: "success" });
       } else {
         setStatus({ message: result.error, kind: "error" });
@@ -398,6 +403,28 @@ export default function SettingsForm({
       </div>
 
       {status && <StatusBanner message={status.message} kind={status.kind} />}
+
+      {/* ── Section 0: Automation ─────────────────────────────────────────── */}
+      <SectionCard
+        title="Automation"
+        description="Master switch for the automation loop. Disabling pauses all ship automation persistently across server restarts."
+        onSave={() => saveSection("daemon", () => setDirtyDaemon(false))}
+        dirty={dirtyDaemon}
+        saving={savingSection === "daemon"}
+      >
+        <Toggle
+          checked={settings.daemon.automationEnabled}
+          savedValue={savedSettings.daemon.automationEnabled}
+          onChange={(v) =>
+            patchSettings(
+              "daemon",
+              { ...settings.daemon, automationEnabled: v },
+              () => setDirtyDaemon(true)
+            )
+          }
+          label="Enable automation"
+        />
+      </SectionCard>
 
       {/* ── Section 1: Fleet Strategies ───────────────────────────────────── */}
       <SectionCard
@@ -774,8 +801,8 @@ export default function SettingsForm({
           </FieldRow>
 
           <FieldRow
-            label="Max Trader Ships"
-            hint="Maximum ships receiving TRADE tasks. 0 = trading disabled."
+            label="Max Trader Ships (per system)"
+            hint="Maximum ships receiving TRADE tasks in each system independently. Uses per-system override if set. 0 = trading disabled fleet-wide."
           >
             <NumberInput
               value={settings.trading.maxTraderShips}
@@ -787,6 +814,126 @@ export default function SettingsForm({
                 )
               }
               min={0}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Probe Scan Interval (s)"
+            hint="Seconds between market/shipyard scans for stationed probe sentinels. Probes are staggered across this window. Default 120 (2 min)."
+          >
+            <NumberInput
+              value={settings.trading.probeScanIntervalMs / 1000}
+              onChange={(v) =>
+                patchSettings(
+                  "trading",
+                  { ...settings.trading, probeScanIntervalMs: v * 1000 },
+                  () => setDirtyTrading(true)
+                )
+              }
+              min={30}
+              step={30}
+            />
+          </FieldRow>
+        </div>
+      </SectionCard>
+
+      {/* ── Section 6: Expansion ──────────────────────────────────────────── */}
+      <SectionCard
+        title="Expansion"
+        description="Multi-system expansion mission. When enabled, COMMAND will travel to new systems via jump gates and establish probes + traders there once the shuttle threshold is met."
+        onSave={() => saveSection("expansion", () => setDirtyExpansion(false))}
+        dirty={dirtyExpansion}
+        saving={savingSection === "expansion"}
+      >
+        <Toggle
+          checked={settings.expansion.enabled}
+          savedValue={savedSettings.expansion.enabled}
+          onChange={(v) =>
+            patchSettings(
+              "expansion",
+              { ...settings.expansion, enabled: v },
+              () => setDirtyExpansion(true)
+            )
+          }
+          label="Enable system expansion"
+        />
+
+        <div className="border-t border-zinc-800 pt-3 grid gap-4 sm:grid-cols-2">
+          <FieldRow
+            label="Shuttle Threshold"
+            hint="SHUTTLE traders actively running TRADE tasks in home system before COMMAND departs."
+          >
+            <NumberInput
+              value={settings.expansion.shuttleThreshold}
+              onChange={(v) =>
+                patchSettings(
+                  "expansion",
+                  { ...settings.expansion, shuttleThreshold: v },
+                  () => setDirtyExpansion(true)
+                )
+              }
+              min={1}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Traders per New System"
+            hint="Trade ships purchased in each newly established system."
+          >
+            <NumberInput
+              value={settings.expansion.tradeShipCount}
+              onChange={(v) =>
+                patchSettings(
+                  "expansion",
+                  { ...settings.expansion, tradeShipCount: v },
+                  () => setDirtyExpansion(true)
+                )
+              }
+              min={1}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Trader Ship Type"
+            hint="Ship type purchased as traders in new systems."
+          >
+            <select
+              value={settings.expansion.tradeShipType}
+              onChange={(e) =>
+                patchSettings(
+                  "expansion",
+                  { ...settings.expansion, tradeShipType: e.target.value },
+                  () => setDirtyExpansion(true)
+                )
+              }
+              className="w-full bg-zinc-800 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 text-xs focus:outline-none focus:border-green-500/60"
+            >
+              {KNOWN_SHIP_TYPES.filter((t) => t !== "SHIP_PROBE").map((type) => (
+                <option key={type} value={type}>
+                  {type
+                    .replace("SHIP_", "")
+                    .replace(/_/g, " ")
+                    .toLowerCase()
+                    .replace(/\b\w/g, (c) => c.toUpperCase())}
+                </option>
+              ))}
+            </select>
+          </FieldRow>
+
+          <FieldRow
+            label="Coverage Timeout (min)"
+            hint="Minutes to wait for probe market coverage before buying traders anyway. Default 20."
+          >
+            <NumberInput
+              value={settings.expansion.coverageTimeoutMinutes}
+              onChange={(v) =>
+                patchSettings(
+                  "expansion",
+                  { ...settings.expansion, coverageTimeoutMinutes: v },
+                  () => setDirtyExpansion(true)
+                )
+              }
+              min={1}
             />
           </FieldRow>
         </div>

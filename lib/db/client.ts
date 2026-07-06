@@ -205,6 +205,16 @@ function createDb(): BetterSQLite3Database<typeof schema> {
     );
     CREATE INDEX IF NOT EXISTS idx_probe_assignments_system
       ON probe_assignments (system_symbol);
+
+    CREATE TABLE IF NOT EXISTS established_systems (
+      system_symbol     TEXT    PRIMARY KEY,
+      status            TEXT    NOT NULL DEFAULT 'ESTABLISHING',
+      probe_count       INTEGER NOT NULL DEFAULT 0,
+      trader_count      INTEGER NOT NULL DEFAULT 0,
+      shipyard_waypoint TEXT,
+      established_at    INTEGER,
+      last_seen_at      INTEGER NOT NULL
+    );
   `);
 
   // Idempotent column migration: add target_waypoint to mining_jobs if absent.

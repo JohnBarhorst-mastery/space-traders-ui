@@ -6,8 +6,14 @@ import { getLatestMarketPricingSnapshotsForWaypoints } from "@/lib/db/market";
 import DiscoveredWaypointCard from "@/components/shared/DiscoveredWaypointCard";
 import type { KnownData } from "@/components/shared/DiscoveredWaypointCard";
 import { getProbeStatusesForWaypoints } from "@/lib/probe-status";
+import SystemTabBar from "@/components/shared/SystemTabBar";
 
-export default async function MarketsOverview() {
+interface MarketsOverviewProps {
+  /** When set, only cards for this system symbol are shown. */
+  systemFilter?: string;
+}
+
+export default async function MarketsOverview({ systemFilter }: MarketsOverviewProps) {
   await connection();
 
   const { resetDate } = await getServerResetDate();
@@ -21,7 +27,7 @@ export default async function MarketsOverview() {
     getProbeStatusesForWaypoints(marketSymbols),
   ]);
 
-  const cards = discoveredMarkets
+  const allCards = discoveredMarkets
     .map((wp) => {
       const snapshot = snapshotsByWaypoint.get(wp.symbol);
       const market = snapshot?.market;
@@ -67,6 +73,18 @@ export default async function MarketsOverview() {
       return a.waypointSymbol.localeCompare(b.waypointSymbol);
     });
 
+  // Derive unique systems for the tab bar (preserves sort order)
+  const allSystems = [...new Set(allCards.map((c) => c.systemSymbol))];
+
+  // Filter to selected system if one is active
+  const visibleCards = systemFilter
+    ? allCards.filter((c) => c.systemSymbol === systemFilter)
+    : allCards;
+
+  const countLabel = systemFilter
+    ? `${visibleCards.length} of ${allCards.length} discovered`
+    : `${allCards.length} discovered`;
+
   return (
     <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5 flex flex-col gap-4">
       <div className="flex items-center justify-between gap-3 flex-wrap">
@@ -74,18 +92,26 @@ export default async function MarketsOverview() {
           Markets
         </span>
         <span className="font-mono text-xs text-zinc-500">
-          {cards.length} discovered
+          {countLabel}
         </span>
       </div>
 
-      {cards.length === 0 ? (
+      {/* System filter tabs — only rendered when more than one system is present */}
+      <SystemTabBar
+        systems={allSystems}
+        activeSystem={systemFilter}
+        basePath="/markets"
+      />
+
+      {visibleCards.length === 0 ? (
         <p className="font-mono text-xs text-zinc-400 leading-relaxed">
-          No market waypoints discovered yet. Explore systems to populate this
-          list.
+          {systemFilter
+            ? `No market waypoints discovered in ${systemFilter}.`
+            : "No market waypoints discovered yet. Explore systems to populate this list."}
         </p>
       ) : (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          {cards.map((card) => (
+          {visibleCards.map((card) => (
             <DiscoveredWaypointCard
               key={card.waypointSymbol}
               waypointSymbol={card.waypointSymbol}

@@ -26,6 +26,7 @@ import { tickSiphon } from "./tasks/siphon";
 import { tickHaul } from "./tasks/haul";
 import { tickMine } from "./tasks/mine";
 import { tickTrade } from "./tasks/trade";
+import { tickEstablishSystem } from "./tasks/establish-system";
 import type { Ship } from "./types";
 
 const tickShipLogger = createAutomationLogger("tickShip");
@@ -77,6 +78,8 @@ export async function tickShip(
         return await tickPurchase({ ship, task, ctx });
       case "TRADE":
         return await tickTrade({ ship, task, ctx });
+      case "ESTABLISH_SYSTEM":
+        return await tickEstablishSystem({ ship, task, ctx });
       default: {
         const exhaustiveCheck: never = task.type;
         tickShipLogger.error("Unknown task type", {

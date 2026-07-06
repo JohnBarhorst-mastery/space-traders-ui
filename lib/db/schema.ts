@@ -270,3 +270,31 @@ export const probeAssignments = sqliteTable("probe_assignments", {
   /** Unix timestamp ms when assignment was created */
   assignedAt:     integer("assigned_at").notNull(),
 });
+
+/**
+ * Established star systems.
+ *
+ * Tracks every system where the automation has (or is in the process of)
+ * establishing a fleet presence. Written by the ESTABLISH_SYSTEM task.
+ *
+ * Status lifecycle:
+ *   ESTABLISHING → COMMAND is in-system, buying probes/traders
+ *   ESTABLISHED  → probes deployed, traders running; COMMAND has moved on
+ *   UNINHABITABLE → no shipyard or no market found after full chart; skipped
+ */
+export const establishedSystems = sqliteTable("established_systems", {
+  /** Star system symbol, e.g. "X1-CD34" */
+  systemSymbol:    text("system_symbol").primaryKey(),
+  /** ESTABLISHING | ESTABLISHED | UNINHABITABLE */
+  status:          text("status").notNull().default("ESTABLISHING"),
+  /** Probe count currently deployed in this system */
+  probeCount:      integer("probe_count").notNull().default(0),
+  /** Trader count currently deployed in this system */
+  traderCount:     integer("trader_count").notNull().default(0),
+  /** Shipyard waypoint found during exploration (null if not yet discovered) */
+  shipyardWaypoint: text("shipyard_waypoint"),
+  /** Unix ms when status became ESTABLISHED (null while ESTABLISHING) */
+  establishedAt:   integer("established_at"),
+  /** Unix ms of the last orchestrator tick that referenced this system */
+  lastSeenAt:      integer("last_seen_at").notNull(),
+});

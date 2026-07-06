@@ -14,12 +14,20 @@ function MarketsOverviewSkeleton() {
   );
 }
 
-export default function MarketsPage() {
+export default async function MarketsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ [key: string]: string | string[] | undefined }>;
+}) {
+  const params = await searchParams;
+  const systemFilter =
+    typeof params.system === "string" ? params.system : undefined;
+
   return (
     <main className="flex-1 px-6 py-8 max-w-5xl w-full mx-auto">
       <PanelErrorBoundary label="Markets">
         <Suspense fallback={<MarketsOverviewSkeleton />}>
-          <MarketsOverview />
+          <MarketsOverview systemFilter={systemFilter} />
         </Suspense>
       </PanelErrorBoundary>
     </main>

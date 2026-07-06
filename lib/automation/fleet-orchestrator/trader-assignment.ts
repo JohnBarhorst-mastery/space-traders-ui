@@ -6,7 +6,9 @@ import { createAutomationLogger } from "@/lib/automation/logger";
 import {
   rankTradeRoutes,
   enrichRouteWithSupplementals,
+  type EnrichedTradeRoute,
 } from "@/lib/automation/tasks/trade-route-policy";
+import { planTradingCircuit } from "@/lib/automation/tasks/circuit-planner";
 import {
   assignFleetTask,
   createFleetTask,
@@ -76,10 +78,13 @@ function buildActiveRouteKeys(
  *
  * Called once per orchestrator tick. For each ship eligible to trade that
  * currently has no active task, this function:
- *   1. Ranks all viable trade routes in the system (accounting for existing
- *      active routes to enforce exclusivity).
- *   2. Picks the top-scoring route.
- *   3. Enriches the route with supplemental cargo fills.
+ *   1. Determines whether the ship qualifies for circuit trade mode.
+ *      - Circuit mode: ships with cargo ≥ circuitModeCargoThreshold receive
+ *        a multi-stop route (buy → sell & rebuy → sell ...) from the circuit
+ *        planner. Falls back to simple routing if no circuit is found.
+ *   2. (Fallback) Ranks all viable trade routes in the system (accounting for
+ *      existing active routes to enforce exclusivity).
+ *   3. Picks the top-scoring route and enriches it with supplemental cargo fills.
  *   4. Creates and assigns a TRADE task.
  *
  * The COMMAND ship is included as a trader when it has no higher-priority
@@ -112,33 +117,89 @@ export function assignTradeRoutes(params: {
     const isCommandShip = getShipRoleRow(ship.symbol)?.role === "COMMAND";
     if (!isTraderEligible(ship, { ignoreWeaponry: isCommandShip })) continue;
 
-    // Rank routes for this specific ship (fuel reachability is ship-dependent)
-    const routes = rankTradeRoutes({
-      ship,
-      waypoints,
-      resetDate: ctx.resetDate,
-      settings: ctx.settings.trading,
-      activeRouteKeys,
-    });
+    // ── Attempt circuit planning for large ships ─────────────────────────
+    const useCircuit =
+      ctx.settings.trading.circuitModeEnabled &&
+      ship.cargo.capacity >= ctx.settings.trading.circuitModeCargoThreshold;
 
-    if (routes.length === 0) {
-      logger.info("No viable trade routes for ship", {
-        shipSymbol: ship.symbol,
-        system: ship.nav.systemSymbol,
+    let enriched: EnrichedTradeRoute | null = null;
+    let isCircuitRoute = false;
+
+    if (useCircuit) {
+      enriched = planTradingCircuit({
+        ship,
+        waypoints,
+        resetDate: ctx.resetDate,
+        settings: ctx.settings.trading,
+        activeRouteKeys,
       });
-      continue;
+      if (enriched) isCircuitRoute = true;
     }
 
-    const bestRoute = routes[0];
+    // ── Fallback: simple route ranking ───────────────────────────────────
+    if (!enriched) {
+      // Rank routes for this specific ship (fuel reachability is ship-dependent)
+      const routes = rankTradeRoutes({
+        ship,
+        waypoints,
+        resetDate: ctx.resetDate,
+        settings: ctx.settings.trading,
+        activeRouteKeys,
+      });
 
-    // Enrich with supplemental cargo
-    const enriched = enrichRouteWithSupplementals({
-      primaryRoute: bestRoute,
-      ship,
-      waypoints,
-      resetDate: ctx.resetDate,
-      settings: ctx.settings.trading,
-    });
+      // Margin fallback: if no routes pass the configured margin threshold, retry
+      // with margin = 0 (net-positive after fuel cost is sufficient). Any profit
+      // beats idle; the normal threshold prevents taking thin routes when better
+      // ones are expected, but it shouldn't strand the ship indefinitely.
+      let usedMarginFallback = false;
+      let rankedRoutes = routes;
+      if (rankedRoutes.length === 0 && ctx.settings.trading.minProfitMarginPercent > 0) {
+        rankedRoutes = rankTradeRoutes({
+          ship,
+          waypoints,
+          resetDate: ctx.resetDate,
+          settings: { ...ctx.settings.trading, minProfitMarginPercent: 0 },
+          activeRouteKeys,
+        });
+        if (rankedRoutes.length > 0) {
+          usedMarginFallback = true;
+        }
+      }
+
+      if (rankedRoutes.length === 0) {
+        logger.info("No viable trade routes for ship", {
+          shipSymbol: ship.symbol,
+          system: ship.nav.systemSymbol,
+        });
+        continue;
+      }
+
+      if (usedMarginFallback) {
+        logger.info("No routes above margin threshold — using best net-positive route as fallback", {
+          shipSymbol: ship.symbol,
+          system: ship.nav.systemSymbol,
+          configuredMinMarginPercent: ctx.settings.trading.minProfitMarginPercent,
+          fallbackMarginPercent: (rankedRoutes[0].marginFraction * 100).toFixed(1),
+          fallbackScore: rankedRoutes[0].score,
+          tradeSymbol: rankedRoutes[0].tradeSymbol,
+        });
+      }
+
+      const bestRoute = rankedRoutes[0];
+
+      // Enrich with supplemental cargo
+      enriched = enrichRouteWithSupplementals({
+        primaryRoute: bestRoute,
+        ship,
+        waypoints,
+        resetDate: ctx.resetDate,
+        settings: ctx.settings.trading,
+      });
+    }
+
+    if (!enriched) continue;
+
+    const bestRoute = enriched.primaryRoute;
 
     const meta: TradeTaskMeta = {
       legs: enriched.legs,
@@ -146,6 +207,7 @@ export function assignTradeRoutes(params: {
       snapshotAgeMs: enriched.maxSnapshotAgeMs,
       fuelCostCredits: bestRoute.roundTripFuelCostCredits,
       driftFuelCostCredits: bestRoute.roundTripDriftFuelCostCredits,
+      ...(isCircuitRoute ? { circuitMode: true } : {}),
     };
 
     const task = createFleetTask({
@@ -176,6 +238,7 @@ export function assignTradeRoutes(params: {
     logger.info("Assigned TRADE task", {
       shipSymbol: ship.symbol,
       taskId: task.id,
+      circuitMode: isCircuitRoute,
       primaryGood: bestRoute.tradeSymbol,
       buyWaypoint: bestRoute.buyWaypoint,
       sellWaypoint: bestRoute.sellWaypoint,

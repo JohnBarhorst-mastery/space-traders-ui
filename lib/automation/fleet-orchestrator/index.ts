@@ -93,10 +93,17 @@ import {
 } from "@/lib/automation/fleet-orchestrator/purchase";
 import {
   deployProbesWithWaypoints,
+  staggerReadyProbes,
 } from "@/lib/automation/fleet-orchestrator/probe-deployment";
 import {
   assignTradeRoutes,
 } from "@/lib/automation/fleet-orchestrator/trader-assignment";
+import {
+  isExpansionReady,
+  tryLaunchExpansion,
+  getActiveSystems,
+} from "@/lib/automation/fleet-orchestrator/expansion-trigger";
+import { getEffectiveSettings } from "@/lib/settings";
 import {
   createAndAssignDeliverContractTask as createAndAssignDeliverContractTaskFlow,
   createAndAssignJettisonTask as createAndAssignJettisonTaskFlow,
@@ -540,6 +547,17 @@ export class FleetOrchestrator {
     // Assign trade routes to idle TRADER-eligible ships.
     this.assignTradeRoutes(ships, automatedSymbols);
 
+    // Check expansion trigger: if enough SHUTTLEs are trading and expansion is
+    // enabled, launch COMMAND on an ESTABLISH_SYSTEM mission.
+    if (commandShip && isExpansionReady(this.ctx, ships, automatedSymbols)) {
+      await tryLaunchExpansion({
+        ctx: this.ctx,
+        ships,
+        automatedSymbols,
+        commandShip,
+      });
+    }
+
     const evalTickCounter = incrementEvalTickCounter();
     if (evalTickCounter % CONTRACT_EVAL_INTERVAL === 0) {
       await this.evaluateContracts(ships);
@@ -842,7 +860,7 @@ export class FleetOrchestrator {
 
   /**
    * Assign undeployed SHIP_PROBE ships to uncovered marketplace waypoints.
-   * Only runs when traderTeamsEnabled is true.
+   * Runs for the home system (COMMAND's system) AND all established secondary systems.
    */
   private deployProbes(ships: Ship[]): void {
     if (!this.ctx.settings.fleet.traderTeamsEnabled) return;
@@ -851,27 +869,38 @@ export class FleetOrchestrator {
       const r = getShipRoleRow(s.symbol);
       return r?.role === "COMMAND";
     });
-    const systemSymbol =
+    const homeSystem =
       commandShip?.nav.systemSymbol ??
       ships[0]?.nav.systemSymbol;
-    if (!systemSymbol) return;
+    if (!homeSystem) return;
 
-    const waypoints = getCachedSystemWaypoints(systemSymbol, this.ctx.resetDate);
-    if (!waypoints) return;
+    // Run probe deployment for home system + all established secondary systems
+    const activeSystems = getActiveSystems(homeSystem);
 
-    deployProbesWithWaypoints({
-      ctx: this.ctx,
-      ships,
-      waypoints,
-      systemSymbol,
-    });
+    for (const systemSymbol of activeSystems) {
+      const waypoints = getCachedSystemWaypoints(systemSymbol, this.ctx.resetDate);
+      if (!waypoints) continue;
+
+      deployProbesWithWaypoints({
+        ctx: this.ctx,
+        ships,
+        waypoints,
+        systemSymbol,
+      });
+
+      // Spread any probes that became simultaneously ready
+      staggerReadyProbes({
+        systemSymbol,
+        scanIntervalMs: this.ctx.settings.trading.probeScanIntervalMs,
+      });
+    }
   }
 
   // ─── assignTradeRoutes ────────────────────────────────────────────────────
 
   /**
    * Assign TRADE tasks to idle TRADER-eligible ships.
-   * Only runs when traderTeamsEnabled is true.
+   * Runs for the home system AND all established secondary systems.
    *
    * COMMAND ship priority order (each tier preempts the next):
    *   1. PURCHASE — buying ships, via tryPurchaseNextShip (preempts HAUL,
@@ -895,29 +924,12 @@ export class FleetOrchestrator {
       const r = getShipRoleRow(s.symbol);
       return r?.role === "COMMAND";
     });
-    const systemSymbol =
+    const homeSystem =
       commandShip?.nav.systemSymbol ??
       ships.find((s) => automatedSymbols.has(s.symbol))?.nav.systemSymbol;
-    if (!systemSymbol) return;
+    if (!homeSystem) return;
 
-    const waypoints = getCachedSystemWaypoints(systemSymbol, this.ctx.resetDate);
-    if (!waypoints) return;
-
-    // Collect idle TRADER-eligible ships (no current task, not a probe).
-    // The COMMAND ship is included even if it carries a mining laser — it uses
-    // weaponry-exempt eligibility so it can trade as its fallback role.
-    const idleTraderShips = ships.filter((ship) => {
-      if (!automatedSymbols.has(ship.symbol)) return false;
-      if (isProbe(ship)) return false;
-      const roleRow = getShipRoleRow(ship.symbol);
-      const isCommandShipForTrading = roleRow?.role === "COMMAND";
-      if (!isTraderEligible(ship, { ignoreWeaponry: isCommandShipForTrading })) return false;
-      return roleRow?.currentTaskId == null;
-    });
-
-    if (idleTraderShips.length === 0) return;
-
-    // Collect active TRADE task metadata for exclusivity checking
+    // Collect active TRADE task metadata once — used for exclusivity across all systems
     const activeTradeTasks: Array<{ metadata: string }> = [];
     for (const ship of ships) {
       if (!automatedSymbols.has(ship.symbol)) continue;
@@ -929,14 +941,56 @@ export class FleetOrchestrator {
       }
     }
 
-    assignTradeRoutes({
-      ctx: this.ctx,
-      ships,
-      waypoints,
-      systemSymbol,
-      idleTraderShips,
-      activeTradeTasks,
-    });
+    // Run trade assignment for home system + all established secondary systems
+    const activeSystems = getActiveSystems(homeSystem);
+
+    for (const systemSymbol of activeSystems) {
+      const waypoints = getCachedSystemWaypoints(systemSymbol, this.ctx.resetDate);
+      if (!waypoints) continue;
+
+      // Resolve per-system cap (uses system override if set, falls back to global)
+      const effectiveSettings = getEffectiveSettings(this.ctx.settings, systemSymbol);
+      const maxTraders = effectiveSettings.trading.maxTraderShips;
+
+      // Count traders already actively running TRADE tasks in this system
+      const activeTraderCountInSystem = ships.filter((ship) => {
+        if (!automatedSymbols.has(ship.symbol)) return false;
+        if (ship.nav.systemSymbol !== systemSymbol) return false;
+        const roleRow = getShipRoleRow(ship.symbol);
+        if (!roleRow?.currentTaskId) return false;
+        const task = getFleetTask(roleRow.currentTaskId);
+        return task?.type === "TRADE";
+      }).length;
+
+      // Skip entirely if already at or above cap
+      const slotsRemaining = maxTraders - activeTraderCountInSystem;
+      if (slotsRemaining <= 0) continue;
+
+      // Find idle traders in this specific system
+      const allIdleTraderShips = ships.filter((ship) => {
+        if (!automatedSymbols.has(ship.symbol)) return false;
+        if (isProbe(ship)) return false;
+        if (ship.nav.systemSymbol !== systemSymbol) return false;
+        const roleRow = getShipRoleRow(ship.symbol);
+        const isCommandShipForTrading = roleRow?.role === "COMMAND";
+        if (!isTraderEligible(ship, { ignoreWeaponry: isCommandShipForTrading })) return false;
+        return roleRow?.currentTaskId == null;
+      });
+
+      if (allIdleTraderShips.length === 0) continue;
+
+      // Respect per-system cap: only assign up to slotsRemaining ships
+      const idleTraderShips = allIdleTraderShips.slice(0, slotsRemaining);
+
+      assignTradeRoutes({
+        ctx: { ...this.ctx, settings: effectiveSettings },
+        ships,
+        waypoints,
+        systemSymbol,
+        idleTraderShips,
+        activeTradeTasks,
+      });
+    }
   }
 
   // ─── tickShips ─────────────────────────────────────────────────────────────

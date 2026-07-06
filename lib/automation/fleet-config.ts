@@ -23,6 +23,9 @@ export const PURCHASE_PRIORITY: string[] = [
   "SHIP_MINING_DRONE",
   "SHIP_MINING_DRONE",
   "SHIP_MINING_DRONE",
+  "SHIP_LIGHT_SHUTTLE", // cheap early trader #1 — gets revenue flowing before HAULER threshold
+  "SHIP_LIGHT_SHUTTLE", // cheap early trader #2
+  "SHIP_LIGHT_SHUTTLE", // cheap early trader #3 — 3 traders before COMMAND expands
   "SHIP_LIGHT_HAULER",
   "SHIP_MINING_DRONE",
   "SHIP_SURVEYOR",

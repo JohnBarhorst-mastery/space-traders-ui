@@ -11,6 +11,7 @@ import {
   failFleetTask,
   getFleetTask,
   getShipRoleRow,
+  updateNextTickAt,
   upsertShipRole,
 } from "@/lib/db/fleet";
 import {
@@ -220,6 +221,23 @@ export function deployProbesWithWaypoints(params: {
       hasShipyard: intelMeta.route[0].hasShipyard,
       taskId: intelTask.id,
     });
+
+    // Stagger initial scan across the configured interval so newly deployed
+    // probe batches don't all hit the API at the same moment. Probe 0 scans
+    // immediately; each subsequent probe is offset by interval / N.
+    const scanIntervalMs = ctx.settings.trading.probeScanIntervalMs;
+    if (scanIntervalMs > 0 && uncoveredTargets.length > 1) {
+      const staggerDelayMs = Math.floor(
+        (i / uncoveredTargets.length) * scanIntervalMs
+      );
+      if (staggerDelayMs > 0) {
+        updateNextTickAt(probe.symbol, Date.now() + staggerDelayMs);
+        logger.info("Staggered probe initial scan", {
+          probeSymbol: probe.symbol,
+          staggerDelayMs,
+        });
+      }
+    }
   }
 
   // Any probes beyond the number of uncovered targets are excess (purchased due
@@ -267,4 +285,61 @@ function dispatchExcessProbesScrapping(params: {
       targetShipyard: shipyard.symbol,
     });
   }
+}
+
+// ─── Pile-up safety stagger ───────────────────────────────────────────────────
+
+/**
+ * Spread any stationed probes that are simultaneously ready to scan.
+ *
+ * Under normal operation (steady-state) at most one probe becomes due on any
+ * given tick, so this function is effectively a no-op. It only acts when two
+ * or more probes share the same (or expired) nextTickAt — which happens on
+ * first run after this feature is deployed, or after a server outage longer
+ * than the scan interval.
+ *
+ * When a pile-up is detected the probes are sorted by symbol and assigned
+ * evenly-spaced nextTickAt values across the configured interval, preserving
+ * the probe already at position 0 (first to scan) and deferring the rest.
+ *
+ * Call this once per tick, after deployProbesWithWaypoints().
+ */
+export function staggerReadyProbes(params: {
+  systemSymbol: string;
+  scanIntervalMs: number;
+}): void {
+  const { systemSymbol, scanIntervalMs } = params;
+  if (scanIntervalMs <= 0) return;
+
+  const assignedSymbols = getAssignedProbeSymbolsInSystem(systemSymbol);
+  if (assignedSymbols.size < 2) return;
+
+  const now = Date.now();
+
+  // Collect probes whose nextTickAt has already expired (ready to scan).
+  const readySymbols = [...assignedSymbols]
+    .sort() // deterministic ordering
+    .filter((symbol) => {
+      const roleRow = getShipRoleRow(symbol);
+      return roleRow != null && roleRow.nextTickAt <= now;
+    });
+
+  // Only act when 2+ probes are ready simultaneously — anything fewer is fine.
+  if (readySymbols.length < 2) return;
+
+  logger.info("Probe pile-up detected; re-staggering ready probes", {
+    systemSymbol,
+    readyCount: readySymbols.length,
+    scanIntervalMs,
+  });
+
+  readySymbols.forEach((symbol, i) => {
+    // Probe 0 scans immediately (delay 0); subsequent probes are offset by
+    // interval / N so they spread evenly across the full scan window.
+    const delayMs = Math.floor((i / readySymbols.length) * scanIntervalMs);
+    if (delayMs > 0) {
+      updateNextTickAt(symbol, now + delayMs);
+      logger.info("Re-staggered probe", { probeSymbol: symbol, delayMs });
+    }
+  });
 }

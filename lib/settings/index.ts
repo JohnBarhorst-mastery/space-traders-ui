@@ -18,19 +18,31 @@ import { db } from "@/lib/db/client";
 import { appMeta } from "@/lib/db/schema";
 
 import type { AutomationSettings } from "./types";
+import { DAEMON_DEFAULTS } from "./sections/daemon";
 import { FLEET_DEFAULTS } from "./sections/fleet";
 import { PURCHASE_DEFAULTS } from "./sections/purchase";
 import { CREDIT_DEFAULTS } from "./sections/credits";
 import { MAINTENANCE_DEFAULTS } from "./sections/maintenance";
 import { TRADING_DEFAULTS } from "./sections/trading";
+import { EXPANSION_DEFAULTS } from "./sections/expansion";
 
 export type { AutomationSettings } from "./types";
+export type { DaemonSettings } from "./sections/daemon";
 export type { FleetSettings } from "./sections/fleet";
 export type { PurchaseSettings, PurchaseEntry } from "./sections/purchase";
 export type { CreditSettings } from "./sections/credits";
 export type { MaintenanceSettings } from "./sections/maintenance";
 export type { TradingSettings } from "./sections/trading";
-export { expandPurchasePriority } from "./sections/purchase";
+export type { SystemOverrideSettings } from "./sections/system-override";
+export type { ExpansionSettings } from "./sections/expansion";
+export {
+  expandPurchasePriority,
+} from "./sections/purchase";
+export {
+  getEffectiveSettings,
+  getSystemFleetCap,
+  getSystemProbeTarget,
+} from "./sections/system-override";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
 
@@ -46,11 +58,14 @@ const CURRENT_VERSION = 1;
 
 export const DEFAULT_SETTINGS: AutomationSettings = {
   _version: CURRENT_VERSION,
+  daemon: DAEMON_DEFAULTS,
   fleet: FLEET_DEFAULTS,
   purchase: PURCHASE_DEFAULTS,
   credits: CREDIT_DEFAULTS,
   maintenance: MAINTENANCE_DEFAULTS,
   trading: TRADING_DEFAULTS,
+  systemOverrides: {},
+  expansion: EXPANSION_DEFAULTS,
 };
 
 // ─── Deep partial type ────────────────────────────────────────────────────────
@@ -101,11 +116,16 @@ function deepMerge(
 function mergeWithDefaults(stored: Partial<AutomationSettings>): AutomationSettings {
   return {
     _version: CURRENT_VERSION,
+    daemon: { ...DAEMON_DEFAULTS, ...(stored.daemon ?? {}) },
     fleet: { ...FLEET_DEFAULTS, ...(stored.fleet ?? {}) },
     purchase: { ...PURCHASE_DEFAULTS, ...(stored.purchase ?? {}) },
     credits: { ...CREDIT_DEFAULTS, ...(stored.credits ?? {}) },
     maintenance: { ...MAINTENANCE_DEFAULTS, ...(stored.maintenance ?? {}) },
     trading: { ...TRADING_DEFAULTS, ...(stored.trading ?? {}) },
+    expansion: { ...EXPANSION_DEFAULTS, ...(stored.expansion ?? {}) },
+    // Per-system overrides are plain objects — spread stored entries onto an empty
+    // base so new systems picked up in future resets appear with null overrides.
+    systemOverrides: { ...(stored.systemOverrides ?? {}) },
   };
 }
 

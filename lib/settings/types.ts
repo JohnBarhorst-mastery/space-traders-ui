@@ -7,17 +7,23 @@
  * to change.
  */
 
+export type { DaemonSettings } from "./sections/daemon";
 export type { FleetSettings } from "./sections/fleet";
 export type { PurchaseSettings, PurchaseEntry } from "./sections/purchase";
 export type { CreditSettings } from "./sections/credits";
 export type { MaintenanceSettings } from "./sections/maintenance";
 export type { TradingSettings } from "./sections/trading";
+export type { SystemOverrideSettings } from "./sections/system-override";
+export type { ExpansionSettings } from "./sections/expansion";
 
+import type { DaemonSettings } from "./sections/daemon";
 import type { FleetSettings } from "./sections/fleet";
 import type { PurchaseSettings } from "./sections/purchase";
 import type { CreditSettings } from "./sections/credits";
 import type { MaintenanceSettings } from "./sections/maintenance";
 import type { TradingSettings } from "./sections/trading";
+import type { SystemOverrideSettings } from "./sections/system-override";
+import type { ExpansionSettings } from "./sections/expansion";
 
 export interface AutomationSettings {
   /**
@@ -25,6 +31,8 @@ export interface AutomationSettings {
    * stored JSON can be migrated forward on read.
    */
   _version: number;
+  /** Global daemon controls — master on/off switch for the automation loop. */
+  daemon: DaemonSettings;
   /** Team strategy toggles, caps, and producer-per-team targets. */
   fleet: FleetSettings;
   /** Ship purchase queue and fleet phase transition thresholds. */
@@ -33,6 +41,17 @@ export interface AutomationSettings {
   credits: CreditSettings;
   /** Maintenance trigger thresholds (fuel, condition, miner handoff). */
   maintenance: MaintenanceSettings;
-  /** Future trading system settings (no effect until trader tasks are built). */
+  /** Trading system settings. */
   trading: TradingSettings;
+  /**
+   * Per-system overrides. Keys are system symbols (e.g. "X1-AB12").
+   * Each entry overrides specific global settings for that system only.
+   * Fields set to null in an override inherit the corresponding global value.
+   *
+   * Used to configure secondary/expansion systems independently from the
+   * home system (e.g. smaller trader caps, trade-only without mining).
+   */
+  systemOverrides: Record<string, SystemOverrideSettings>;
+  /** Multi-system expansion mission settings. */
+  expansion: ExpansionSettings;
 }

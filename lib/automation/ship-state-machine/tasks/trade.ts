@@ -86,6 +86,70 @@ function nextPendingSellAction(leg: TradeLeg, ship: Ship): TradeGoodAction | nul
   return null;
 }
 
+// ─── Proactive refueling ──────────────────────────────────────────────────────
+
+/**
+ * Attempt to refuel at the ship's current docked waypoint by purchasing fuel
+ * from the market. Returns "continue" on success so the task tick can return
+ * immediately; the next tick will see full fuel and proceed normally.
+ *
+ * Returns null if refueling failed (e.g. stale snapshot, market error) so the
+ * caller can fall through without failing the task.
+ *
+ * No credit-floor check is applied — fuel purchases are always permitted
+ * regardless of operating floor (the floor exists to protect trade capital,
+ * not fuel reserves).
+ */
+async function refuelAtCurrentWaypoint(params: {
+  ship: Ship;
+  client: ReturnType<typeof createApiClient>;
+  ctx: TickContext;
+  shipSymbol: string;
+  taskId: number;
+}): Promise<"continue" | null> {
+  const { ship, client, ctx, shipSymbol, taskId } = params;
+
+  const { data, error } = await client.POST("/my/ships/{shipSymbol}/refuel", {
+    params: { path: { shipSymbol } },
+  });
+
+  if (error) {
+    logger.warn("Proactive refuel failed — will rely on navigation refuel stops", {
+      shipSymbol,
+      taskId,
+      waypointSymbol: ship.nav.waypointSymbol,
+      fuelCurrent: ship.fuel.current,
+      fuelCapacity: ship.fuel.capacity,
+    });
+    return null;
+  }
+
+  recordCreditEvent({
+    resetDate: ctx.resetDate.toISOString(),
+    shipSymbol,
+    eventType: "REFUEL",
+    tradeSymbol: data.data.transaction.tradeSymbol,
+    units: data.data.transaction.units,
+    creditDelta: -data.data.transaction.totalPrice,
+    creditsAfter: data.data.agent.credits,
+    waypointSymbol: data.data.transaction.waypointSymbol,
+  });
+
+  logger.info("Proactive refuel at trade waypoint", {
+    shipSymbol,
+    taskId,
+    waypointSymbol: ship.nav.waypointSymbol,
+    units: data.data.transaction.units,
+    totalCost: data.data.transaction.totalPrice,
+    fuelBefore: ship.fuel.current,
+    fuelCapacity: ship.fuel.capacity,
+  });
+
+  updateTag("my-ships");
+  updateTag("my-agent");
+  return "continue";
+}
+
 // ─── Main export ─────────────────────────────────────────────────────────────
 
 /**
@@ -106,6 +170,32 @@ function nextPendingSellAction(leg: TradeLeg, ship: Ship): TradeGoodAction | nul
  *     only when net revenue ≤ 0 everywhere
  */
 export async function tickTrade(params: {
+  ship: Ship;
+  task: FleetTask;
+  ctx: TickContext;
+}): Promise<TickResult> {
+  const result = await _tickTrade(params);
+  if (result === "complete") {
+    const { ship, ctx } = params;
+    if (ship.nav.flightMode !== "CRUISE") {
+      // A prior DRIFT-bootstrap trade or refuel task may have left the ship in
+      // DRIFT mode. Restore CRUISE here so the next task doesn't inherit it.
+      const client = createApiClient(ctx.token);
+      await client.PATCH("/my/ships/{shipSymbol}/nav", {
+        params: { path: { shipSymbol: ship.symbol } },
+        body: { flightMode: "CRUISE" },
+      });
+      updateTag("my-ships");
+      logger.info("Restored flight mode to CRUISE on TRADE task completion", {
+        shipSymbol: ship.symbol,
+        priorFlightMode: ship.nav.flightMode,
+      });
+    }
+  }
+  return result;
+}
+
+async function _tickTrade(params: {
   ship: Ship;
   task: FleetTask;
   ctx: TickContext;
@@ -176,7 +266,10 @@ export async function tickTrade(params: {
       meta,
       destinationWaypoint: currentLeg.waypointSymbol,
       taskLabel: "TRADE",
-      preferredFlightMode: meta.flightMode,
+      // Default to CRUISE when no stored flight mode — avoids inheriting a stale
+      // DRIFT from a prior task. The route planner will fall back to DRIFT
+      // automatically if the ship genuinely lacks fuel for CRUISE.
+      preferredFlightMode: meta.flightMode ?? "CRUISE",
     });
     return routeStep === "arrived" ? "continue" : routeStep;
   }
@@ -194,6 +287,30 @@ export async function tickTrade(params: {
       taskLabel: "TRADE",
     });
     return posture === "arrived" ? "continue" : posture;
+  }
+
+  // ── Proactive refuel — top up before buying or selling ────────────────────
+  // Refuel at every marketplace visit so the ship always departs with a full
+  // tank. This runs once per stop: after a successful refuel the ship is full,
+  // the check is skipped on the next tick, and normal actions proceed.
+  // Failure is non-fatal — navigation will insert a refuel stop if needed.
+  if (ship.fuel.capacity > 0 && ship.fuel.current < ship.fuel.capacity) {
+    const snap = getLatestMarketSnapshot(ship.nav.waypointSymbol, ctx.resetDate);
+    const waypointSellsFuel = snap?.tradeGoods?.some(
+      (g) => g.symbol === "FUEL" && (g.type === "EXPORT" || g.type === "EXCHANGE")
+    );
+    if (waypointSellsFuel) {
+      const refuelResult = await refuelAtCurrentWaypoint({
+        ship,
+        client,
+        ctx,
+        shipSymbol,
+        taskId: task.id,
+      });
+      if (refuelResult !== null) return refuelResult;
+      // Refuel failed (stale snapshot or API error) — fall through and proceed
+      // with current fuel; navigation will handle refuel stops as needed.
+    }
   }
 
   // ── Execute BUY actions ───────────────────────────────────────────────────
