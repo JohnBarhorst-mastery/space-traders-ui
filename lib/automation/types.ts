@@ -7,6 +7,7 @@
  */
 
 import type { components } from "@/lib/api/types";
+import type { AutomationSettings } from "@/lib/settings/types";
 
 // ─── Ship roles ───────────────────────────────────────────────────────────────
 
@@ -21,7 +22,8 @@ export type ShipRole =
   | "HAULER"
   | "SURVEYOR"
   | "IDLE"
-  | "SCOUT";
+  | "SCOUT"
+  | "TRADER";
 
 // ─── Fleet teams ──────────────────────────────────────────────────────────────
 
@@ -74,10 +76,12 @@ export type FleetTaskType =
   | "DELIVER_CONTRACT"
   | "REFUEL"
   | "REPAIR"
+  | "SCRAP"
   | "ACQUIRE_PRICING_DATA"
   /** Legacy compatibility for existing persisted tasks. */
   | "SCAN_MARKET"
-  | "PURCHASE";
+  | "PURCHASE"
+  | "TRADE";
 
 /**
  * Action layer (atomic):
@@ -98,7 +102,9 @@ export type FleetActionType =
   | "SURVEY"
   | "SIPHON"
   | "REFINE"
+  | "BUY"
   | "SELL"
+  | "PRICE_CHECK"
   | "JETTISON"
   | "DELIVER_CONTRACT"
   | "REFUEL"
@@ -280,6 +286,13 @@ export interface RepairTaskMeta {
   routeState?: TaskRouteState;
 }
 
+export interface ScrapTaskMeta {
+  /** Shipyard waypoint where the ship should be scrapped. */
+  targetWaypoint: string;
+  /** Optional persisted route plan to the shipyard. */
+  routeState?: TaskRouteState;
+}
+
 export interface PricingDataRouteTarget {
   /** Waypoint symbol to visit for pricing intel. */
   waypointSymbol: string;
@@ -322,6 +335,80 @@ export interface PurchaseTaskMeta {
   routeState?: TaskRouteState;
 }
 
+// ─── Trade task metadata ──────────────────────────────────────────────────────
+
+/**
+ * A single buy or sell action within a trade route leg.
+ *
+ * isPrimary distinguishes the anchor good that motivated the route from
+ * supplemental goods filling remaining cargo space.
+ */
+export interface TradeGoodAction {
+  tradeSymbol: string;
+  units: number;
+  action: "BUY" | "SELL";
+  /** Snapshot price used at planning time — validated against live price before BUY. */
+  expectedPrice: number;
+  /** True for the route's anchor good; false for supplemental fills. */
+  isPrimary: boolean;
+}
+
+/**
+ * One stop on a trade route. The ship navigates to waypointSymbol, docks,
+ * and executes all actions in order.
+ */
+export interface TradeLeg {
+  waypointSymbol: string;
+  actions: TradeGoodAction[];
+}
+
+/**
+ * Metadata for a TRADE task.
+ *
+ * The route is encoded as an ordered list of legs. The state machine processes
+ * them sequentially: travel to leg waypoint → dock → execute actions → advance.
+ *
+ * Leg structure example (40-cargo ship, primary A=10u, supplemental C=7u needing
+ * a detour, supplemental E=23u selling at primary destination):
+ *
+ *   Leg 0 @ buyMarket:   BUY A(10), BUY C(7), BUY E(23)
+ *   Leg 1 @ detourMarket: SELL C(7)
+ *   Leg 2 @ sellMarket:  SELL A(10), SELL E(23)
+ */
+export interface TradeTaskMeta {
+  /** Ordered list of stops the ship must visit. */
+  legs: TradeLeg[];
+  /** Index of the leg the ship is currently executing (or about to travel to). */
+  currentLegIndex: number;
+  /**
+   * Age (ms) of the oldest market snapshot used when planning this route.
+   * Used for telemetry and to detect routes built from stale data.
+   */
+  snapshotAgeMs: number;
+  /** Persisted nav route state for the current leg's travel segment. */
+  routeState?: TaskRouteState;
+  /**
+   * Round-trip fuel cost in credits for the primary route using CRUISE flight mode,
+   * estimated at planning time. Used at buy time to decide whether a credit-constrained
+   * partial buy is still profitable enough to proceed (partialProfit > fuelCostCredits).
+   * Optional for backward-compatibility — absent on tasks created before this field existed.
+   */
+  fuelCostCredits?: number;
+  /**
+   * Round-trip fuel cost in credits using DRIFT flight mode, estimated at planning time.
+   * DRIFT costs 1 fuel unit per leg regardless of distance, making it dramatically cheaper
+   * for long routes. Used as a last-resort fallback when a credit-constrained partial buy
+   * cannot cover CRUISE fuel costs but can still be profitable in DRIFT.
+   */
+  driftFuelCostCredits?: number;
+  /**
+   * Task-level flight mode override. When set to "DRIFT", the ship uses DRIFT flight mode
+   * for all navigation within this task. Assigned for bootstrap trades where CRUISE margins
+   * are insufficient given current capital — DRIFT is always a last resort.
+   */
+  flightMode?: components["schemas"]["ShipNavFlightMode"];
+}
+
 export type FleetTaskMeta =
   | MineTaskMeta
   | HaulTaskMeta
@@ -332,9 +419,11 @@ export type FleetTaskMeta =
   | DeliverContractMeta
   | RefuelTaskMeta
   | RepairTaskMeta
+  | ScrapTaskMeta
   | AcquirePricingDataTaskMeta
   | LegacyScanMarketTaskMeta
-  | PurchaseTaskMeta;
+  | PurchaseTaskMeta
+  | TradeTaskMeta;
 
 // ─── DB row shapes ────────────────────────────────────────────────────────────
 // These mirror the Drizzle inferred types for the fleet_tasks and ship_roles
@@ -405,6 +494,8 @@ export interface TickContext {
   token: string;
   /** Post-reset date used to reject stale SQLite cache entries. */
   resetDate: Date;
+  /** Automation settings loaded once per tick. */
+  settings: AutomationSettings;
   /** Optional callback for event-driven contract-cache invalidation. */
   onContractStateChanged?: () => void;
 }

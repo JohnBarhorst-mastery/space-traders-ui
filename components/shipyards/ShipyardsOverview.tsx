@@ -5,6 +5,7 @@ import { getCachedWaypointsByTrait } from "@/lib/db/waypoints";
 import { getLatestShipyardPricingSnapshotsForWaypoints } from "@/lib/db/shipyard";
 import DiscoveredWaypointCard from "@/components/shared/DiscoveredWaypointCard";
 import type { KnownData } from "@/components/shared/DiscoveredWaypointCard";
+import { getProbeStatusesForWaypoints } from "@/lib/probe-status";
 
 export default async function ShipyardsOverview() {
   await connection();
@@ -13,10 +14,12 @@ export default async function ShipyardsOverview() {
   const discoveredShipyards = getCachedWaypointsByTrait("SHIPYARD", resetDate);
 
   const shipyardSymbols = discoveredShipyards.map((wp) => wp.symbol);
-  const snapshotsByWaypoint = getLatestShipyardPricingSnapshotsForWaypoints(
-    shipyardSymbols,
-    resetDate
-  );
+  const [snapshotsByWaypoint, probeStatuses] = await Promise.all([
+    Promise.resolve(
+      getLatestShipyardPricingSnapshotsForWaypoints(shipyardSymbols, resetDate)
+    ),
+    getProbeStatusesForWaypoints(shipyardSymbols),
+  ]);
 
   const cards = discoveredShipyards
     .map((wp) => {
@@ -57,6 +60,7 @@ export default async function ShipyardsOverview() {
         snapshotAt: snapshot?.snapshotAt ?? null,
         stats,
         knownData,
+        probeStatus: probeStatuses.get(wp.symbol) ?? null,
       };
     })
     .sort((a, b) => {
@@ -93,6 +97,7 @@ export default async function ShipyardsOverview() {
               snapshotAt={card.snapshotAt}
               stats={card.stats}
               knownData={card.knownData}
+              probeStatus={card.probeStatus}
             />
           ))}
         </div>

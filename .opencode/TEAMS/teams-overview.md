@@ -52,5 +52,6 @@ Teams use namespacing + incremental suffixes:
 ## Team Types
 
 - COMMAND: fleet growth, purchase coordination, and team enablement.
+- PROBE (SCOUT role): SHIP_PROBE satellites permanently stationed one-per-waypoint as market/shipyard sentinels. Keep pricing data current; probes at shipyards can execute ship purchases on behalf of COMMAND.
 - MINING: resource extraction teams around asteroid/field production loops.
 - SIPHON: gas extraction teams around gas giant production loops.

@@ -18,6 +18,7 @@ export type IdleReasonCode =
   | "NO_MINABLE_WAYPOINT"
   | "NO_WAYPOINT_CACHE"
   | "TASK_BACKOFF"
+  | "WAITING_FOR_TRADE_ROUTES"
   | "NO_ASSIGNMENT";
 
 export type MinerCargoDisposition = {

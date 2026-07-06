@@ -1,4 +1,4 @@
-import { getMyShips } from "@/lib/dal";
+import { getAllMyShips } from "@/lib/dal";
 import FleetAutomationPanel from "@/components/dashboard/FleetAutomationPanel";
 import FleetLivePanel from "@/components/dashboard/FleetLivePanel";
 import type { DaemonState, ShipRole, FleetTask } from "@/lib/automation/types";
@@ -128,8 +128,8 @@ function StatCard({ label, value }: { label: string; value: number }) {
 // ─── Main ────────────────────────────────────────────────────────────────────
 
 export default async function FleetData() {
-  const [{ data: ships, meta }, automationStatus, liveFleetStatus] = await Promise.all([
-    getMyShips({ page: 1, limit: 20 }),
+  const [ships, automationStatus, liveFleetStatus] = await Promise.all([
+    getAllMyShips(),
     fetchAutomationStatus(),
     fetchLiveFleetStatus(),
   ]);
@@ -148,13 +148,13 @@ export default async function FleetData() {
           Fleet
         </span>
         <span className="font-mono text-xs px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 border border-zinc-700/50">
-          {meta.total}
+          {ships.length}
         </span>
       </div>
 
       {/* Overview stats */}
       <div className="grid grid-cols-3 gap-4">
-        <StatCard label="Total Ships" value={meta.total} />
+        <StatCard label="Total Ships" value={ships.length} />
         <StatCard label="In Transit" value={inTransit} />
         <StatCard label="Docked" value={docked} />
       </div>

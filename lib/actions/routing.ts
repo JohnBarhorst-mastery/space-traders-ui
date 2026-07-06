@@ -1,7 +1,7 @@
 "use server";
 
 import { findRoute } from "@/lib/routing";
-import { getMyShips } from "@/lib/api/queries/fleet";
+import { getAllMyShips } from "@/lib/api/queries/fleet";
 import { sendShipToWaypoint } from "@/lib/actions/ships";
 import type { ShipOption } from "@/components/shared/SendShipPanel";
 
@@ -12,7 +12,7 @@ import type { ShipOption } from "@/components/shared/SendShipPanel";
  * dropdown on a waypoint row. Ships already stationed at the destination are
  * excluded — there's nothing to send.
  *
- * getMyShips is 'use cache'-tagged so it is free on a warm cache; findRoute
+ * getAllMyShips is 'use cache'-tagged so it is free on a warm cache; findRoute
  * calls are parallelised and hit SQLite for waypoint data after the first load.
  */
 export async function getShipRoutingOptions(
@@ -21,7 +21,7 @@ export async function getShipRoutingOptions(
   const token = process.env.SPACETRADERS_TOKEN;
   if (!token) return [];
 
-  const { data: ships } = await getMyShips(token, {});
+  const ships = await getAllMyShips(token);
 
   // Exclude ships already docked or orbiting at this exact waypoint — they're
   // already there. IN_TRANSIT ships are included so the user can see them.
@@ -75,7 +75,7 @@ export async function sendShipToDiscoveredWaypoint(
   const token = process.env.SPACETRADERS_TOKEN;
   if (!token) return { error: "SPACETRADERS_TOKEN is not set" };
 
-  const { data: ships } = await getMyShips(token, {});
+  const ships = await getAllMyShips(token);
   const ship = ships.find((s) => s.symbol === shipSymbol);
   if (!ship) return { error: `Ship ${shipSymbol} not found` };
 

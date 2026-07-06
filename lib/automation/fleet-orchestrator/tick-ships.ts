@@ -12,6 +12,7 @@ import {
   updateFleetTaskStatus,
   upsertShipRole,
 } from "@/lib/db/fleet";
+import { deleteProbeAssignment } from "@/lib/db/probe-assignments";
 
 import {
   buildPurchaseFailureKey,
@@ -54,6 +55,12 @@ export async function tickShips(ctx: TickContext, ships: Ship[]): Promise<void> 
         completeFleetTask(task.id);
         clearShipFailureTracking(ship.symbol);
         upsertShipRole(ship.symbol, { currentTaskId: null });
+        // If a probe just finished scrapping, clean up its probe_assignments row
+        // (if it had one). This prevents the scrapped probe from being counted
+        // toward saturation checks on subsequent ticks.
+        if (task.type === "SCRAP") {
+          deleteProbeAssignment(ship.symbol);
+        }
         orchestratorLogger.info("Completed task", {
           shipSymbol: ship.symbol,
           taskId: task.id,

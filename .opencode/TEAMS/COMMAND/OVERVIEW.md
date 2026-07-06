@@ -22,8 +22,15 @@ and no purchase work is pending.
 - Accelerate team formation by ensuring new hulls can be assigned into MINER
   team structure quickly.
 - Perform shipyard intel fallback work when purchase decisions are blocked by
-  missing listing visibility.
+  missing listing visibility AND no probe is stationed at the target shipyard.
 - Yield immediately to higher-priority growth opportunities as they appear.
+
+## Probe Delegation
+
+Once SHIP_PROBE satellites are stationed at shipyard waypoints, COMMAND no longer
+needs to travel for ship purchases. `findShipyardStationedProbe` in purchase.ts
+detects any probe already at the target shipyard and delegates the PURCHASE task
+to it, keeping COMMAND free for TRADE tasks indefinitely.
 
 ## Geographic Capacity vs. Market Quality
 

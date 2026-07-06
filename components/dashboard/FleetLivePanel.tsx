@@ -8,6 +8,8 @@ import type { DaemonState, FleetTask, ShipRole } from "@/lib/automation/types";
 type Ship = components["schemas"]["Ship"];
 type ShipNavStatus = components["schemas"]["ShipNavStatus"];
 
+const PAGE_SIZE = 20;
+
 interface LiveShipEntry {
   ship: Ship;
   automationEnabled: boolean;
@@ -52,6 +54,7 @@ const ROLE_STYLES: Record<ShipRole, string> = {
   HAULER: "text-purple-400 bg-purple-400/10 border border-purple-400/20",
   SURVEYOR: "text-cyan-400 bg-cyan-400/10 border border-cyan-400/20",
   SCOUT: "text-teal-400 bg-teal-400/10 border border-teal-400/20",
+  TRADER: "text-green-400 bg-green-400/10 border border-green-400/20",
   IDLE: "text-zinc-400 bg-zinc-800 border border-zinc-700/50",
 };
 
@@ -259,6 +262,7 @@ export default function FleetLivePanel({
   initialData: FleetLiveResponse;
 }) {
   const [data, setData] = useState<FleetLiveResponse>(initialData);
+  const [page, setPage] = useState(1);
 
   useEffect(() => {
     let mounted = true;
@@ -285,15 +289,27 @@ export default function FleetLivePanel({
     [data.ships]
   );
 
+  // Reset to page 1 when the total count changes (ships bought/scrapped)
+  const totalShips = sortedShips.length;
+  useEffect(() => {
+    setPage(1);
+  }, [totalShips]);
+
+  const totalPages = Math.max(1, Math.ceil(totalShips / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const pageShips = sortedShips.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+  const rangeStart = totalShips === 0 ? 0 : (safePage - 1) * PAGE_SIZE + 1;
+  const rangeEnd = Math.min(safePage * PAGE_SIZE, totalShips);
+
   return (
     <div className="flex flex-col gap-4">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-3">
           <span className="font-mono text-xs tracking-widest uppercase text-green-400">
             Live Fleet
           </span>
           <span className="font-mono text-xs px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 border border-zinc-700/50">
-            {sortedShips.length}
+            {totalShips}
           </span>
         </div>
         <span className="font-mono text-[11px] text-zinc-500">
@@ -302,10 +318,37 @@ export default function FleetLivePanel({
       </div>
 
       <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-        {sortedShips.map((entry) => (
+        {pageShips.map((entry) => (
           <ShipRow key={entry.ship.symbol} entry={entry} />
         ))}
       </div>
+
+      {totalPages > 1 && (
+        <div className="flex items-center justify-between gap-3 pt-1">
+          <span className="font-mono text-xs text-zinc-500">
+            {rangeStart}–{rangeEnd} of {totalShips}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              disabled={safePage === 1}
+              className="font-mono text-xs px-2.5 py-1 rounded bg-zinc-800 text-zinc-300 border border-zinc-700 hover:bg-zinc-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              ← Prev
+            </button>
+            <span className="font-mono text-xs text-zinc-500">
+              {safePage} / {totalPages}
+            </span>
+            <button
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              disabled={safePage === totalPages}
+              className="font-mono text-xs px-2.5 py-1 rounded bg-zinc-800 text-zinc-300 border border-zinc-700 hover:bg-zinc-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Next →
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

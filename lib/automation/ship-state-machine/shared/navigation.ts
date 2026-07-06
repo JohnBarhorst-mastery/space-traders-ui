@@ -75,6 +75,13 @@ export async function executeTaskRouteStep<T extends RouteMetaCarrier>(params: {
   meta: T;
   destinationWaypoint: string;
   taskLabel: string;
+  /**
+   * Override the flight mode used when planning a new route.
+   * When set (e.g. "DRIFT" for bootstrap trades), the route planner will prefer
+   * this mode instead of the ship's current flight mode. The ship's mode will
+   * be updated via SET_FLIGHT_MODE before navigating if it differs.
+   */
+  preferredFlightMode?: components["schemas"]["ShipNavFlightMode"];
 }): Promise<"arrived" | "continue" | TickFailureResult> {
   const {
     ship,
@@ -84,6 +91,7 @@ export async function executeTaskRouteStep<T extends RouteMetaCarrier>(params: {
     meta,
     destinationWaypoint,
     taskLabel,
+    preferredFlightMode,
   } = params;
   const { symbol: shipSymbol } = ship;
 
@@ -128,7 +136,7 @@ export async function executeTaskRouteStep<T extends RouteMetaCarrier>(params: {
 
       const planned = planSameSystemRoute({
         shipWaypointSymbol: ship.nav.waypointSymbol,
-        shipFlightMode: ship.nav.flightMode,
+        shipFlightMode: preferredFlightMode ?? ship.nav.flightMode,
         shipFuelCurrent: ship.fuel.current,
         shipFuelCapacity: ship.fuel.capacity,
         destinationWaypoint,

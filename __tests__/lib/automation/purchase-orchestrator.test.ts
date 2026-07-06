@@ -249,36 +249,38 @@ describe("purchase orchestrator helpers", () => {
     expect(resolved).toBeNull();
   });
 
-  it("enforces phase-aware purchase affordability thresholds", () => {
+  it("enforces a single credit floor for ship purchases", () => {
+    // Affordable: remaining credits meet the default 100k floor
     expect(
       __test_only.canAffordShipPurchase({
-        phase: "BOOTSTRAP",
-        credits: 165_000,
-        purchasePrice: 155_000,
+        credits: 200_000,
+        purchasePrice: 80_000,
       })
     ).toBe(true);
 
+    // Not affordable: remaining credits fall below the default 100k floor
     expect(
       __test_only.canAffordShipPurchase({
-        phase: "BOOTSTRAP",
-        credits: 164_999,
-        purchasePrice: 155_000,
+        credits: 180_000,
+        purchasePrice: 90_000,
       })
     ).toBe(false);
 
+    // Affordable with a custom floor
     expect(
       __test_only.canAffordShipPurchase({
-        phase: "GROWTH",
-        credits: 205_000,
-        purchasePrice: 155_000,
+        credits: 60_000,
+        purchasePrice: 40_000,
+        shipPurchaseCreditFloor: 10_000,
       })
     ).toBe(true);
 
+    // Not affordable with a custom floor
     expect(
       __test_only.canAffordShipPurchase({
-        phase: "GROWTH",
-        credits: 204_999,
-        purchasePrice: 155_000,
+        credits: 49_999,
+        purchasePrice: 40_000,
+        shipPurchaseCreditFloor: 10_000,
       })
     ).toBe(false);
   });

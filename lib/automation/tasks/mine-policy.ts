@@ -1,6 +1,6 @@
 import type { components } from "@/lib/api/types";
 import type { MineTaskMeta } from "@/lib/automation/types";
-import { MINER_HANDOFF_THRESHOLD } from "@/lib/automation/fleet-config";
+import { MINER_HANDOFF_THRESHOLD as DEFAULT_HANDOFF_THRESHOLD } from "@/lib/automation/fleet-config";
 
 type Ship = components["schemas"]["Ship"];
 type DesiredMineStatus = Extract<components["schemas"]["ShipNavStatus"], "IN_ORBIT">;
@@ -30,9 +30,17 @@ export function decideMineStep(params: {
   cooldownRemaining: number;
   hasBestSurvey: boolean;
   canSurveyAtWaypoint: boolean;
+  /** Cargo fill fraction at which the miner signals its hauler. Defaults to fleet-config value. */
+  handoffThreshold?: number;
 }): MineDecision {
-  const { ship, meta, cooldownRemaining, hasBestSurvey, canSurveyAtWaypoint } =
-    params;
+  const {
+    ship,
+    meta,
+    cooldownRemaining,
+    hasBestSurvey,
+    canSurveyAtWaypoint,
+    handoffThreshold = DEFAULT_HANDOFF_THRESHOLD,
+  } = params;
 
   if (ship.nav.status === "IN_TRANSIT") {
     return { kind: "WAIT_IN_TRANSIT" };
@@ -71,7 +79,7 @@ export function decideMineStep(params: {
 
     const cargoFraction =
       ship.cargo.capacity > 0 ? ship.cargo.units / ship.cargo.capacity : 0;
-    if (cargoFraction >= MINER_HANDOFF_THRESHOLD) {
+    if (cargoFraction >= handoffThreshold) {
       return { kind: "SET_WAITING_FOR_HAULER" };
     }
   }

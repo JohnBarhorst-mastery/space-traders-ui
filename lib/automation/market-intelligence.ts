@@ -434,3 +434,82 @@ export function getNearestReachableFuelSource(
     return dWp < dNearest ? wp : nearest;
   });
 }
+
+// ─── Trade buying intelligence ────────────────────────────────────────────────
+
+export interface BuyMarketMatch {
+  waypointSymbol: string;
+  purchasePrice: number;
+  tradeVolume: number;
+  fuelRequired: number;
+}
+
+/**
+ * Find all known markets in the ship's system that sell (EXPORT or EXCHANGE)
+ * a given trade good, sorted by lowest purchase price then least fuel required.
+ *
+ * Uses only SQLite market snapshots — no live API calls.
+ * Only returns markets with a post-reset snapshot that includes tradeGoods.
+ */
+export function getBuyMarketsForGood(
+  tradeSymbol: string,
+  ship: Ship,
+  resetDate: Date
+): BuyMarketMatch[] {
+  const systemSymbol = ship.nav.systemSymbol;
+  const waypoints = getCachedSystemWaypoints(systemSymbol, resetDate);
+  if (!waypoints) return [];
+
+  const matches: BuyMarketMatch[] = [];
+
+  for (const waypoint of waypoints) {
+    const hasMarketplace = waypoint.traits.some(
+      (t) => t.symbol === "MARKETPLACE"
+    );
+    if (!hasMarketplace) continue;
+
+    const snapshot = getLatestMarketSnapshot(waypoint.symbol, resetDate);
+    if (!snapshot?.tradeGoods) continue;
+
+    const tradeGood = snapshot.tradeGoods.find(
+      (g) =>
+        g.symbol === tradeSymbol &&
+        (g.type === "EXPORT" || g.type === "EXCHANGE")
+    );
+    if (!tradeGood) continue;
+
+    const purchasePrice = Number(tradeGood.purchasePrice);
+    const tradeVolume = Number(tradeGood.tradeVolume);
+    if (!Number.isFinite(purchasePrice) || purchasePrice <= 0) continue;
+    if (!Number.isFinite(tradeVolume) || tradeVolume <= 0) continue;
+
+    matches.push({
+      waypointSymbol: waypoint.symbol,
+      purchasePrice,
+      tradeVolume,
+      fuelRequired: estimateFuelRequired(ship, waypoint),
+    });
+  }
+
+  return matches.sort((a, b) => {
+    if (a.purchasePrice !== b.purchasePrice) return a.purchasePrice - b.purchasePrice;
+    return a.fuelRequired - b.fuelRequired;
+  });
+}
+
+/**
+ * Find the best (lowest purchase price) market to buy a good from, within
+ * the ship's current system, reachable with current fuel.
+ *
+ * Returns null if no reachable snapshot exists for the good.
+ */
+export function getBestReachableBuyMarket(
+  tradeSymbol: string,
+  ship: Ship,
+  resetDate: Date
+): BuyMarketMatch | null {
+  const all = getBuyMarketsForGood(tradeSymbol, ship, resetDate);
+  // fuel.capacity <= 0 means solar-powered (probe) — always reachable
+  const fuelBudget = ship.fuel.capacity <= 0 ? Infinity : ship.fuel.current;
+  return all.find((m) => m.fuelRequired <= fuelBudget) ?? null;
+}

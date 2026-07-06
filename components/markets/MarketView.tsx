@@ -1,8 +1,10 @@
 import { Suspense } from "react";
 import Link from "next/link";
-import { getMarket, getMyShips } from "@/lib/dal";
+import { getMarket, getAllMyShips } from "@/lib/dal";
 import { getServerResetDate } from "@/lib/api/queries/server-status";
 import { getLatestMarketPricingSnapshot } from "@/lib/db/market";
+import { getProbeAssignmentForWaypoint } from "@/lib/db/probe-assignments";
+import { deriveProbeStatus } from "@/lib/probe-status";
 import TradePanel from "./TradePanel";
 import ShipRoutingSection from "@/components/shared/ShipRoutingSection";
 import type { components } from "@/lib/api/types";
@@ -315,9 +317,9 @@ export default async function MarketView({
 }) {
   const systemSymbol = waypointSymbol.split("-").slice(0, 2).join("-");
 
-  const [market, { data: ships }, { resetDate }] = await Promise.all([
+  const [market, ships, { resetDate }] = await Promise.all([
     getMarket(waypointSymbol),
-    getMyShips(),
+    getAllMyShips(),
     getServerResetDate(),
   ]);
 
@@ -325,6 +327,12 @@ export default async function MarketView({
     waypointSymbol,
     resetDate
   );
+
+  // Probe assigned to this waypoint (if any) and its current nav status
+  const probeAssignment = getProbeAssignmentForWaypoint(waypointSymbol);
+  const probeStatus = probeAssignment
+    ? deriveProbeStatus(probeAssignment.probeSymbol, ships)
+    : null;
 
   // Ships that are DOCKED at this exact waypoint — can buy/sell
   const dockedShips: DockedShip[] = ships
@@ -375,6 +383,17 @@ export default async function MarketView({
             </Link>
           </div>
           <div className="flex flex-col items-end gap-1.5">
+            {probeStatus && (
+              probeStatus.navStatus === "IN_TRANSIT" ? (
+                <span className="font-mono text-xs text-amber-400 bg-amber-400/10 border border-amber-400/20 px-2 py-0.5 rounded">
+                  Probe in transit
+                </span>
+              ) : (
+                <span className="font-mono text-xs text-cyan-400 bg-cyan-400/10 border border-cyan-400/20 px-2 py-0.5 rounded">
+                  Probe on station
+                </span>
+              )
+            )}
             {hasKnownPrices && pricingSnapshotAt !== null && (
               <span className="font-mono text-xs text-zinc-500 text-right max-w-xs">
                 Last refreshed at {new Date(pricingSnapshotAt).toLocaleString()}

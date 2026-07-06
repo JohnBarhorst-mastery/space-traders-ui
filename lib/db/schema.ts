@@ -241,7 +241,7 @@ export const creditEvents = sqliteTable("credit_events", {
   id:             integer("id").primaryKey({ autoIncrement: true }),
   resetDate:      text("reset_date").notNull(),
   shipSymbol:     text("ship_symbol").notNull(),
-  /** One of: SELL, MINE, SIPHON, CONTRACT, PURCHASE, REFUEL, REPAIR */
+  /** One of: SELL, MINE, SIPHON, CONTRACT, PURCHASE, REFUEL, REPAIR, BUY, TRADE */
   eventType:      text("event_type").notNull(),
   tradeSymbol:    text("trade_symbol"),
   units:          integer("units"),
@@ -250,4 +250,23 @@ export const creditEvents = sqliteTable("credit_events", {
   creditsAfter:   integer("credits_after").notNull(),
   waypointSymbol: text("waypoint_symbol"),
   recordedAt:     integer("recorded_at").notNull(),
+});
+
+/**
+ * Probe sentinel assignments.
+ *
+ * Tracks which SHIP_PROBE is permanently stationed at which MARKETPLACE
+ * waypoint for continuous price intelligence. One row per probe; a probe
+ * can only cover one market at a time.
+ */
+export const probeAssignments = sqliteTable("probe_assignments", {
+  id:             integer("id").primaryKey({ autoIncrement: true }),
+  /** Ship symbol of the assigned probe (e.g. "AGENT-2") */
+  probeSymbol:    text("probe_symbol").notNull().unique(),
+  /** Waypoint symbol the probe is stationed at (MARKETPLACE) */
+  waypointSymbol: text("waypoint_symbol").notNull(),
+  /** System the waypoint belongs to (for system-scoped queries) */
+  systemSymbol:   text("system_symbol").notNull(),
+  /** Unix timestamp ms when assignment was created */
+  assignedAt:     integer("assigned_at").notNull(),
 });

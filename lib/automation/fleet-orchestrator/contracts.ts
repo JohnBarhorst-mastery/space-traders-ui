@@ -1,5 +1,4 @@
 import type { TickContext } from "@/lib/automation/types";
-import { CONTRACT_CACHE_TTL_MS } from "@/lib/automation/fleet-config";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import { rankMinableGoods, shouldAcceptContract } from "@/lib/automation/trade-valuation";
 import { createApiClient } from "@/lib/api/client";
@@ -23,7 +22,8 @@ export function markContractCacheDirty(ctx: TickContext): void {
 export async function getContractsSnapshot(ctx: TickContext): Promise<ContractSnapshot> {
   const now = Date.now();
   const cache = getContractSnapshotCache();
-  const isStale = now - cache.fetchedAt >= CONTRACT_CACHE_TTL_MS;
+  const contractCacheTtlMs = 30 * 60 * 1000; // 30 minutes — not user-tunable
+  const isStale = now - cache.fetchedAt >= contractCacheTtlMs;
 
   if (!cache.dirty && !isStale) {
     return cache.data;
@@ -110,7 +110,7 @@ export async function evaluateContracts(ctx: TickContext, ships: Ship[]): Promis
   if (valuations.length === 0) return;
 
   for (const contract of offeredContracts) {
-    if (!shouldAcceptContract(contract, valuations)) continue;
+    if (!shouldAcceptContract(contract, valuations, ctx.settings.credits.contractProfitMultiplier)) continue;
 
     const { error: acceptError } = await client.POST(
       "/my/contracts/{contractId}/accept",

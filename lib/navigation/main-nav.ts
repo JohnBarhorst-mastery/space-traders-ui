@@ -4,6 +4,7 @@ export const DASHBOARD_TABS = [
   "fleet",
   "revenue",
   "systems",
+  "settings",
 ] as const;
 
 export type DashboardTab = (typeof DASHBOARD_TABS)[number];
@@ -24,6 +25,7 @@ export const MAIN_NAV_ITEMS: MainNavItem[] = [
   { id: "systems", label: "Systems", href: "/?tab=systems" },
   { id: "markets", label: "Markets", href: "/markets" },
   { id: "shipyards", label: "Shipyards", href: "/shipyards" },
+  { id: "settings", label: "Settings", href: "/?tab=settings" },
 ];
 
 export function resolveDashboardTab(

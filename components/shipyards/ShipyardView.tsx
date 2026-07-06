@@ -2,12 +2,14 @@ import { Suspense } from "react";
 import Link from "next/link";
 import {
   getShipyard,
-  getMyShips,
+  getAllMyShips,
   getRepairCost,
   getScrapValue,
 } from "@/lib/dal";
 import { getServerResetDate } from "@/lib/api/queries/server-status";
 import { getLatestShipyardPricingSnapshot } from "@/lib/db/shipyard";
+import { getProbeAssignmentForWaypoint } from "@/lib/db/probe-assignments";
+import { deriveProbeStatus } from "@/lib/probe-status";
 import ShipPurchasePanel from "./ShipPurchasePanel";
 import ShipMaintenancePanel from "./ShipMaintenancePanel";
 import ShipRoutingSection from "@/components/shared/ShipRoutingSection";
@@ -161,9 +163,9 @@ export default async function ShipyardView({
   const systemSymbol = waypointSymbol.split("-").slice(0, 2).join("-");
 
   // Parallel data fetch: shipyard data + fleet list
-  const [shipyard, { data: ships }, { resetDate }] = await Promise.all([
+  const [shipyard, ships, { resetDate }] = await Promise.all([
     getShipyard(waypointSymbol),
-    getMyShips(),
+    getAllMyShips(),
     getServerResetDate(),
   ]);
 
@@ -171,6 +173,12 @@ export default async function ShipyardView({
     waypointSymbol,
     resetDate
   );
+
+  // Probe assigned to this waypoint (if any) and its current nav status
+  const probeAssignment = getProbeAssignmentForWaypoint(waypointSymbol);
+  const probeStatus = probeAssignment
+    ? deriveProbeStatus(probeAssignment.probeSymbol, ships)
+    : null;
   const fallbackPricingShipyard =
     (shipyard.ships?.length ?? 0) > 0
       ? shipyard
@@ -233,14 +241,27 @@ export default async function ShipyardView({
             </span>
           )}
         </div>
-        {isRich && modificationsFee > 0 && (
-          <span className="font-mono text-xs text-zinc-500 text-right">
-            Modification fee<br />
-            <span className="text-zinc-300">
-              {modificationsFee.toLocaleString()} cr / slot
+        <div className="flex flex-col items-end gap-1.5">
+          {probeStatus && (
+            probeStatus.navStatus === "IN_TRANSIT" ? (
+              <span className="font-mono text-xs text-amber-400 bg-amber-400/10 border border-amber-400/20 px-2 py-0.5 rounded">
+                Probe in transit
+              </span>
+            ) : (
+              <span className="font-mono text-xs text-cyan-400 bg-cyan-400/10 border border-cyan-400/20 px-2 py-0.5 rounded">
+                Probe on station
+              </span>
+            )
+          )}
+          {isRich && modificationsFee > 0 && (
+            <span className="font-mono text-xs text-zinc-500 text-right">
+              Modification fee<br />
+              <span className="text-zinc-300">
+                {modificationsFee.toLocaleString()} cr / slot
+              </span>
             </span>
-          </span>
-        )}
+          )}
+        </div>
       </div>
 
       {/* ── Available Ships ── */}

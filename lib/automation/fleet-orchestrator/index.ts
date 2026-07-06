@@ -26,6 +26,7 @@ import { createAutomationLogger } from "@/lib/automation/logger";
 import {
   createFleetTask,
   getFleetTask,
+  getFleetTasksForShip,
   assignFleetTask,
   failFleetTask,
   getShipRoleRow,
@@ -45,6 +46,8 @@ import {
   hasGasSiphon,
   hasMiningLaser,
   hasSurveyor,
+  isTraderEligible,
+  isProbe,
 } from "@/lib/ship-capabilities";
 import { calcDistance, calcFuelCost } from "@/lib/nav-estimates";
 import {
@@ -83,12 +86,17 @@ import {
   prewarmWaypointCaches as prewarmWaypointCachesFlow,
 } from "@/lib/automation/fleet-orchestrator/waypoint-cache";
 import {
-  assignPricingDataToScouts as assignPricingDataToScoutsFlow,
   assignScoutFallbackTask as assignScoutFallbackTaskFlow,
 } from "@/lib/automation/fleet-orchestrator/scout-assignment";
 import {
   tryPurchaseNextShip as tryPurchaseNextShipFlow,
 } from "@/lib/automation/fleet-orchestrator/purchase";
+import {
+  deployProbesWithWaypoints,
+} from "@/lib/automation/fleet-orchestrator/probe-deployment";
+import {
+  assignTradeRoutes,
+} from "@/lib/automation/fleet-orchestrator/trader-assignment";
 import {
   createAndAssignDeliverContractTask as createAndAssignDeliverContractTaskFlow,
   createAndAssignJettisonTask as createAndAssignJettisonTaskFlow,
@@ -497,7 +505,8 @@ export class FleetOrchestrator {
     const phase = detectPhase(
       ships,
       automatedSymbols,
-      commandShip?.symbol ?? null
+      commandShip?.symbol ?? null,
+      this.ctx
     );
 
     if (phase === "BOOTSTRAP") {
@@ -521,8 +530,15 @@ export class FleetOrchestrator {
       commandShip,
       "GROWTH"
     );
+
+    // Deploy probes to uncovered markets.
+    this.deployProbes(ships);
+
     await this.assignIdleShips(ships);
     await this.coordinateHaulers(ships);
+
+    // Assign trade routes to idle TRADER-eligible ships.
+    this.assignTradeRoutes(ships, automatedSymbols);
 
     const evalTickCounter = incrementEvalTickCounter();
     if (evalTickCounter % CONTRACT_EVAL_INTERVAL === 0) {
@@ -784,8 +800,8 @@ export class FleetOrchestrator {
     // Bootstrap aggressively evaluates contracts each tick.
     await this.evaluateContracts(ships);
 
-    // Keep scouts/probes continuously collecting pricing intel.
-    await this.assignPricingDataToScouts(ships, automatedSymbols);
+    // Deploy probes to uncovered markets/shipyards as permanent sentinels.
+    this.deployProbes(ships);
 
     // Normal maintenance + task progression.
     await this.checkMaintenance(ships);
@@ -801,17 +817,9 @@ export class FleetOrchestrator {
 
     await this.assignIdleShips(ships);
     await this.coordinateHaulers(ships);
-  }
 
-  private async assignPricingDataToScouts(
-    ships: Ship[],
-    automatedSymbols: Set<string>
-  ): Promise<void> {
-    await assignPricingDataToScoutsFlow({
-      ctx: this.ctx,
-      ships,
-      automatedSymbols,
-    });
+    // Assign trade routes to idle TRADER-eligible ships.
+    this.assignTradeRoutes(ships, automatedSymbols);
   }
 
   private async tryPurchaseNextShip(
@@ -827,6 +835,107 @@ export class FleetOrchestrator {
       commandShip,
       phase,
       getRoleForAssignment: this.getRoleForAssignment.bind(this),
+    });
+  }
+
+  // ─── deployProbes ──────────────────────────────────────────────────────────
+
+  /**
+   * Assign undeployed SHIP_PROBE ships to uncovered marketplace waypoints.
+   * Only runs when traderTeamsEnabled is true.
+   */
+  private deployProbes(ships: Ship[]): void {
+    if (!this.ctx.settings.fleet.traderTeamsEnabled) return;
+
+    const commandShip = ships.find((s) => {
+      const r = getShipRoleRow(s.symbol);
+      return r?.role === "COMMAND";
+    });
+    const systemSymbol =
+      commandShip?.nav.systemSymbol ??
+      ships[0]?.nav.systemSymbol;
+    if (!systemSymbol) return;
+
+    const waypoints = getCachedSystemWaypoints(systemSymbol, this.ctx.resetDate);
+    if (!waypoints) return;
+
+    deployProbesWithWaypoints({
+      ctx: this.ctx,
+      ships,
+      waypoints,
+      systemSymbol,
+    });
+  }
+
+  // ─── assignTradeRoutes ────────────────────────────────────────────────────
+
+  /**
+   * Assign TRADE tasks to idle TRADER-eligible ships.
+   * Only runs when traderTeamsEnabled is true.
+   *
+   * COMMAND ship priority order (each tier preempts the next):
+   *   1. PURCHASE — buying ships, via tryPurchaseNextShip (preempts HAUL,
+   *      ACQUIRE_PRICING_DATA, SCAN_MARKET; see isPreemptableCommandTaskType).
+   *      Once probes are stationed at shipyards, PURCHASE is delegated to them
+   *      so COMMAND is never interrupted.
+   *   2. ACQUIRE_PRICING_DATA — shipyard intel tour (only when no probe covers
+   *      a shipyard and resolvePurchaseTargetFromKnownShipyards returns null).
+   *   3. TRADE — fallback assigned here; loops indefinitely.
+   *
+   * To add a new COMMAND priority above TRADE in the future:
+   *   - Add its task type to isPreemptableCommandTaskType in purchase.ts so
+   *     tryPurchaseNextShip can preempt TRADE if needed, or
+   *   - Insert a new assignment step before this method in the tick order.
+   */
+  private assignTradeRoutes(ships: Ship[], automatedSymbols: Set<string>): void {
+    if (!this.ctx.settings.fleet.traderTeamsEnabled) return;
+    if (this.ctx.settings.trading.maxTraderShips <= 0) return;
+
+    const commandShip = ships.find((s) => {
+      const r = getShipRoleRow(s.symbol);
+      return r?.role === "COMMAND";
+    });
+    const systemSymbol =
+      commandShip?.nav.systemSymbol ??
+      ships.find((s) => automatedSymbols.has(s.symbol))?.nav.systemSymbol;
+    if (!systemSymbol) return;
+
+    const waypoints = getCachedSystemWaypoints(systemSymbol, this.ctx.resetDate);
+    if (!waypoints) return;
+
+    // Collect idle TRADER-eligible ships (no current task, not a probe).
+    // The COMMAND ship is included even if it carries a mining laser — it uses
+    // weaponry-exempt eligibility so it can trade as its fallback role.
+    const idleTraderShips = ships.filter((ship) => {
+      if (!automatedSymbols.has(ship.symbol)) return false;
+      if (isProbe(ship)) return false;
+      const roleRow = getShipRoleRow(ship.symbol);
+      const isCommandShipForTrading = roleRow?.role === "COMMAND";
+      if (!isTraderEligible(ship, { ignoreWeaponry: isCommandShipForTrading })) return false;
+      return roleRow?.currentTaskId == null;
+    });
+
+    if (idleTraderShips.length === 0) return;
+
+    // Collect active TRADE task metadata for exclusivity checking
+    const activeTradeTasks: Array<{ metadata: string }> = [];
+    for (const ship of ships) {
+      if (!automatedSymbols.has(ship.symbol)) continue;
+      const roleRow = getShipRoleRow(ship.symbol);
+      if (!roleRow?.currentTaskId) continue;
+      const task = getFleetTask(roleRow.currentTaskId);
+      if (task?.type === "TRADE") {
+        activeTradeTasks.push({ metadata: task.metadata });
+      }
+    }
+
+    assignTradeRoutes({
+      ctx: this.ctx,
+      ships,
+      waypoints,
+      systemSymbol,
+      idleTraderShips,
+      activeTradeTasks,
     });
   }
 
@@ -1016,7 +1125,15 @@ export class FleetOrchestrator {
         }
       } else if (hasMiningLaser(ship)) {
         if (isCommandShip) {
-          await this.handleIdleShip(ship, prevIdleTicks, "NO_ASSIGNMENT");
+          // COMMAND is trader-eligible despite the mining laser (weaponry is
+          // ignored for COMMAND). If we reach here it means assignTradeRoutes
+          // ran upstream this tick but found no viable routes yet (probe
+          // coverage is still warming up). Stay idle; routes will appear once
+          // probes have collected fresh snapshots.
+          const reason = this.ctx.settings.fleet.traderTeamsEnabled
+            ? "WAITING_FOR_TRADE_ROUTES"
+            : "NO_ASSIGNMENT";
+          await this.handleIdleShip(ship, prevIdleTicks, reason);
           continue;
         }
 

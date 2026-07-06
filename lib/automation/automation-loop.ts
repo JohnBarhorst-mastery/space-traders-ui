@@ -15,6 +15,7 @@ import type { components } from "@/lib/api/types";
 import { createApiClient } from "@/lib/api/client";
 import { formatApiError } from "@/lib/api/error";
 import { getServerResetDate } from "@/lib/api/queries/server-status";
+import { getSettings } from "@/lib/settings";
 
 const globalForAutomationLoop = globalThis as unknown as {
   _automationLoopRunning: boolean | undefined;
@@ -109,9 +110,13 @@ export async function runAutomationLoop(): Promise<void> {
 
       // Reset date is cached on globalThis after the first network fetch.
       const { resetDate } = await getServerResetDate();
+      // Settings are read from SQLite once per tick so changes take effect
+      // on the next iteration without restarting the server.
+      const settings = getSettings();
       const ctx: TickContext = {
         token,
         resetDate,
+        settings,
         onContractStateChanged: bumpContractsStateVersion,
       };
 

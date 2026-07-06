@@ -1,4 +1,4 @@
-import { getSystemWaypoints, getMyShips, getMyContracts } from "@/lib/dal";
+import { getSystemWaypoints, getAllMyShips, getMyContracts } from "@/lib/dal";
 import SystemMapClient from "./SystemMapClient";
 import type { ShipsByWaypoint, ContractsByWaypoint } from "./types";
 
@@ -14,15 +14,15 @@ export default async function SystemView({
 }) {
   // All three queries run in parallel.
   // getSystemWaypoints → SQLite (free after first load, no API call).
-  // getMyShips / getMyContracts → 'use cache'; free if warm, otherwise 2 queued
+  // getAllMyShips / getMyContracts → 'use cache'; free if warm, otherwise queued
   // API calls serialised by the rate-limit queue.
   const [
     { data: waypoints, meta },
-    { data: ships },
+    ships,
     { data: contracts },
   ] = await Promise.all([
     getSystemWaypoints(systemSymbol),
-    getMyShips(),
+    getAllMyShips(),
     getMyContracts(),
   ]);
 

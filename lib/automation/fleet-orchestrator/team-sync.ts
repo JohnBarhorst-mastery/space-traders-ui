@@ -2,7 +2,6 @@ import type { TickContext } from "@/lib/automation/types";
 import {
   DEDICATED_HAULER_MIN_CARGO_CAPACITY,
   DEDICATED_HAULER_MIN_FUEL_CAPACITY,
-  PRODUCERS_PER_TEAM_TARGET,
 } from "@/lib/automation/fleet-config";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import {
@@ -19,6 +18,7 @@ import {
 } from "@/lib/db/fleet";
 import {
   createFleetTeam,
+  getAllFleetTeamNames,
   getFleetTeamMembers,
   getFleetTeamMembersByShips,
   getFleetTeamsBySystem,
@@ -46,12 +46,17 @@ function hasSiphonCapabilities(ship: Ship): boolean {
   return hasGasSiphon(ship) && hasGasProcessor(ship);
 }
 
-function isDedicatedHaulerShip(ship: Ship, roleHint?: string): boolean {
+function isDedicatedHaulerShip(
+  ship: Ship,
+  roleHint: string | undefined,
+  minCargoCapacity: number,
+  minFuelCapacity: number
+): boolean {
   if (roleHint === "HAULER") return true;
   if (hasMiningLaser(ship) || hasGasSiphon(ship)) return false;
   return (
-    ship.cargo.capacity >= DEDICATED_HAULER_MIN_CARGO_CAPACITY &&
-    ship.fuel.capacity >= DEDICATED_HAULER_MIN_FUEL_CAPACITY
+    ship.cargo.capacity >= minCargoCapacity &&
+    ship.fuel.capacity >= minFuelCapacity
   );
 }
 
@@ -99,6 +104,9 @@ export async function syncMinerTeams({
   commandShipSymbol,
   getContractsSnapshot,
 }: SyncTeamParams): Promise<void> {
+  // Respect strategy toggle — skip entirely when miner teams are disabled.
+  if (!ctx.settings.fleet.minerTeamsEnabled) return;
+
   const automatedShips = ships.filter((ship) => automatedSymbols.has(ship.symbol));
   if (automatedShips.length === 0) return;
 
@@ -111,6 +119,13 @@ export async function syncMinerTeams({
 
   const contractDestinationsBySystem = buildContractDestinationsBySystem(contracts);
   const shipsBySystem = groupShipsBySystem(automatedShips);
+
+  // Collect ALL existing MINER team names globally before the per-system loop.
+  // fleet_teams.name has a global UNIQUE constraint (not scoped per-system), so
+  // name generation must be aware of every name in the DB — not just the names
+  // in the current system — to avoid constraint violations when ships exist in
+  // multiple systems simultaneously.
+  const globalMinerTeamNames = getAllFleetTeamNames("MINER");
 
   for (const [systemSymbol, systemShips] of shipsBySystem.entries()) {
     const waypoints = getCachedSystemWaypoints(systemSymbol, ctx.resetDate);
@@ -133,7 +148,9 @@ export async function syncMinerTeams({
     if (minerShips.length === 0) continue;
 
     const existingTeams = getFleetTeamsBySystem(systemSymbol, "MINER");
-    const existingNames = existingTeams.map((team) => team.name);
+    // Seed from global names so generated names never collide with teams in
+    // other systems. The push() inside the creation loop handles in-tick dedup.
+    const existingNames = [...globalMinerTeamNames];
     const existingMembers = getFleetTeamMembersByShips(
       systemShips
         .filter((ship) => ship.symbol !== commandShipSymbol)
@@ -147,7 +164,7 @@ export async function syncMinerTeams({
       ),
       existingTeams,
       members: existingMembers,
-      producersPerTeamTarget: PRODUCERS_PER_TEAM_TARGET,
+      producersPerTeamTarget: ctx.settings.fleet.producersPerTeamTarget,
       totalProducerShips: minerShips.length,
     });
 
@@ -206,7 +223,7 @@ export async function syncMinerTeams({
 
       const bestTeam = teams
         // Only consider teams that still have capacity.
-        .filter((team) => (runningProducerCount.get(team.id) ?? 0) < PRODUCERS_PER_TEAM_TARGET)
+        .filter((team) => (runningProducerCount.get(team.id) ?? 0) < ctx.settings.fleet.producersPerTeamTarget)
         .map((team) => {
           const miningWaypoint = waypointBySymbol.get(team.primaryMiningWaypoint);
           if (!miningWaypoint) return null;
@@ -246,7 +263,14 @@ export async function syncMinerTeams({
     const haulerCandidates = systemShips
       .filter((ship) => ship.symbol !== commandShipSymbol)
       .filter((ship) => !hasMiningLaser(ship) && !hasSiphonCapabilities(ship))
-      .filter((ship) => isDedicatedHaulerShip(ship, getShipRoleRow(ship.symbol)?.role))
+      .filter((ship) =>
+        isDedicatedHaulerShip(
+          ship,
+          getShipRoleRow(ship.symbol)?.role,
+          DEDICATED_HAULER_MIN_CARGO_CAPACITY,
+          DEDICATED_HAULER_MIN_FUEL_CAPACITY
+        )
+      )
       .sort((a, b) => a.symbol.localeCompare(b.symbol));
 
     const currentMemberships = getFleetTeamMembersByShips(
@@ -344,6 +368,9 @@ export async function syncSiphonTeams({
   commandShipSymbol,
   getContractsSnapshot,
 }: SyncTeamParams): Promise<void> {
+  // Respect strategy toggle — skip entirely when siphon teams are disabled.
+  if (!ctx.settings.fleet.siphonTeamsEnabled) return;
+
   const automatedShips = ships.filter((ship) => automatedSymbols.has(ship.symbol));
   if (automatedShips.length === 0) return;
 
@@ -356,6 +383,9 @@ export async function syncSiphonTeams({
 
   const contractDestinationsBySystem = buildContractDestinationsBySystem(contracts);
   const shipsBySystem = groupShipsBySystem(automatedShips);
+
+  // Same global-names fix as syncMinerTeams — see comment there.
+  const globalSiphonTeamNames = getAllFleetTeamNames("SIPHON");
 
   for (const [systemSymbol, systemShips] of shipsBySystem.entries()) {
     const waypoints = getCachedSystemWaypoints(systemSymbol, ctx.resetDate);
@@ -377,7 +407,8 @@ export async function syncSiphonTeams({
     if (siphonShips.length === 0) continue;
 
     const existingTeams = getFleetTeamsBySystem(systemSymbol, "SIPHON");
-    const existingNames = existingTeams.map((team) => team.name);
+    // Seed from global names — same cross-system collision fix as syncMinerTeams.
+    const existingNames = [...globalSiphonTeamNames];
     const existingMembers = getFleetTeamMembersByShips(
       systemShips
         .filter((ship) => ship.symbol !== commandShipSymbol)
@@ -391,7 +422,7 @@ export async function syncSiphonTeams({
       ),
       existingTeams,
       members: existingMembers,
-      producersPerTeamTarget: PRODUCERS_PER_TEAM_TARGET,
+      producersPerTeamTarget: ctx.settings.fleet.producersPerTeamTarget,
       totalProducerShips: siphonShips.length,
     });
 
@@ -462,7 +493,14 @@ export async function syncSiphonTeams({
     const haulerCandidates = systemShips
       .filter((ship) => ship.symbol !== commandShipSymbol)
       .filter((ship) => !hasMiningLaser(ship) && !hasSiphonCapabilities(ship))
-      .filter((ship) => isDedicatedHaulerShip(ship, getShipRoleRow(ship.symbol)?.role))
+      .filter((ship) =>
+        isDedicatedHaulerShip(
+          ship,
+          getShipRoleRow(ship.symbol)?.role,
+          DEDICATED_HAULER_MIN_CARGO_CAPACITY,
+          DEDICATED_HAULER_MIN_FUEL_CAPACITY
+        )
+      )
       .sort((a, b) => a.symbol.localeCompare(b.symbol));
 
     const currentMemberships = getFleetTeamMembersByShips(

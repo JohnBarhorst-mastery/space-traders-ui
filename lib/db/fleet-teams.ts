@@ -11,6 +11,20 @@ import type {
   FleetTeamType,
 } from "@/lib/automation/types";
 
+/**
+ * Return all team names across every system, optionally filtered by type.
+ *
+ * Used when generating new team names to guarantee global uniqueness — the
+ * UNIQUE constraint on fleet_teams.name is not scoped per-system, so name
+ * generation must be aware of all existing names regardless of system.
+ */
+export function getAllFleetTeamNames(type?: FleetTeamType): string[] {
+  const rows = type !== undefined
+    ? db.select({ name: fleetTeams.name }).from(fleetTeams).where(eq(fleetTeams.type, type)).all()
+    : db.select({ name: fleetTeams.name }).from(fleetTeams).all();
+  return rows.map((r) => r.name);
+}
+
 export function getFleetTeamsBySystem(
   systemSymbol: string,
   type?: FleetTeamType

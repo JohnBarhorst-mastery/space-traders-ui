@@ -5,6 +5,7 @@ import { getCachedWaypointsByTrait } from "@/lib/db/waypoints";
 import { getLatestMarketPricingSnapshotsForWaypoints } from "@/lib/db/market";
 import DiscoveredWaypointCard from "@/components/shared/DiscoveredWaypointCard";
 import type { KnownData } from "@/components/shared/DiscoveredWaypointCard";
+import { getProbeStatusesForWaypoints } from "@/lib/probe-status";
 
 export default async function MarketsOverview() {
   await connection();
@@ -13,10 +14,12 @@ export default async function MarketsOverview() {
   const discoveredMarkets = getCachedWaypointsByTrait("MARKETPLACE", resetDate);
 
   const marketSymbols = discoveredMarkets.map((wp) => wp.symbol);
-  const snapshotsByWaypoint = getLatestMarketPricingSnapshotsForWaypoints(
-    marketSymbols,
-    resetDate
-  );
+  const [snapshotsByWaypoint, probeStatuses] = await Promise.all([
+    Promise.resolve(
+      getLatestMarketPricingSnapshotsForWaypoints(marketSymbols, resetDate)
+    ),
+    getProbeStatusesForWaypoints(marketSymbols),
+  ]);
 
   const cards = discoveredMarkets
     .map((wp) => {
@@ -55,6 +58,7 @@ export default async function MarketsOverview() {
         snapshotAt: snapshot?.snapshotAt ?? null,
         stats,
         knownData,
+        probeStatus: probeStatuses.get(wp.symbol) ?? null,
       };
     })
     .sort((a, b) => {
@@ -91,6 +95,7 @@ export default async function MarketsOverview() {
               snapshotAt={card.snapshotAt}
               stats={card.stats}
               knownData={card.knownData}
+              probeStatus={card.probeStatus}
             />
           ))}
         </div>

@@ -8,13 +8,15 @@ vi.mock("@/lib/db/fleet", () => ({
 
 import { detectPhase } from "@/lib/automation/fleet-orchestrator/phase";
 
+const DEFAULT_THRESHOLDS = { haulerTransitionAt: 5, maturePhaseAt: 12 };
+
 function makeShip(symbol: string) {
   return {
     symbol,
     nav: {
       systemSymbol: "X1-TEST",
     },
-  } as never;
+  } as unknown as Parameters<typeof detectPhase>[0][number];
 }
 
 describe("phase detection", () => {
@@ -23,7 +25,7 @@ describe("phase detection", () => {
   });
 
   it("returns BOOTSTRAP when there are no automated ships", () => {
-    const phase = detectPhase([makeShip("S-1")], new Set<string>(), null);
+    const phase = detectPhase([makeShip("S-1")], new Set<string>(), null, DEFAULT_THRESHOLDS);
     expect(phase).toBe("BOOTSTRAP");
   });
 
@@ -44,7 +46,7 @@ describe("phase detection", () => {
     ];
     const automated = new Set(ships.map((ship) => ship.symbol));
 
-    const phase = detectPhase(ships, automated, "C-1");
+    const phase = detectPhase(ships, automated, "C-1", DEFAULT_THRESHOLDS);
     expect(phase).toBe("GROWTH");
   });
 
@@ -64,7 +66,7 @@ describe("phase detection", () => {
     ];
     const automated = new Set(ships.map((ship) => ship.symbol));
 
-    const phase = detectPhase(ships, automated, "C-1");
+    const phase = detectPhase(ships, automated, "C-1", DEFAULT_THRESHOLDS);
     expect(phase).toBe("BOOTSTRAP");
   });
 });

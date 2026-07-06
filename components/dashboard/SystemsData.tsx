@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { getMyAgent, getMyShips } from "@/lib/dal";
+import { getMyAgent, getAllMyShips } from "@/lib/dal";
 
 /**
  * Extracts the system symbol from a waypoint symbol.
@@ -17,9 +17,9 @@ interface SystemEntry {
 }
 
 export default async function SystemsData() {
-  const [agent, { data: ships }] = await Promise.all([
+  const [agent, ships] = await Promise.all([
     getMyAgent(),
-    getMyShips(),
+    getAllMyShips(),
   ]);
 
   const hqSystem = waypointToSystem(agent.headquarters);

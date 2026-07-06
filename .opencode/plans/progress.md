@@ -532,6 +532,48 @@ app/ships/[shipSymbol]/error.tsx       ← last resort: full page
   - `NavigatePicker` receives `currentX/Y` (from `waypoints.find(w => w.symbol === ship.nav.waypointSymbol)`), `engineSpeed` (`ship.engine.speed`), `flightMode` (`selectedFlightMode`)
   - Each `<option>` label: `SYMBOL — TYPE | ~1m 15s | ~234 fuel`
 
+### 50. Settings page — sectioned, DB-persisted automation settings
+
+**Goal:** Replace hard-coded `fleet-config.ts` constants with runtime-configurable settings persisted in SQLite `app_meta`. Added a Settings tab to the dashboard.
+
+**New files:**
+- `lib/settings/sections/fleet.ts` — `FleetSettings` type + defaults (strategy toggles, team caps, producers per team)
+- `lib/settings/sections/purchase.ts` — `PurchaseSettings` type + defaults (ordered priority list, phase thresholds); `expandPurchasePriority` helper to flatten `PurchaseEntry[]` to `string[]`
+- `lib/settings/sections/credits.ts` — `CreditSettings` type + defaults (credit reserve, bootstrap floor, contract multiplier)
+- `lib/settings/sections/maintenance.ts` — `MaintenanceSettings` type + defaults (fuel/condition thresholds, miner handoff)
+- `lib/settings/sections/trading.ts` — `TradingSettings` type + defaults (placeholder for future trading system)
+- `lib/settings/types.ts` — `AutomationSettings` top-level interface; re-exports all section types
+- `lib/settings/index.ts` — `getSettings()` / `updateSettings()` / `resetSettings()`; reads/writes JSON blob to `app_meta["automation_settings"]`; deep-merge with section defaults; version field + migration hook
+- `lib/actions/settings.ts` — `getSettingsAction`, `updateSettingsAction`, `resetSettingsAction`, `updatePurchasePriorityAction`
+- `components/dashboard/SettingsData.tsx` — async server component (fetches settings, passes to form)
+- `components/dashboard/SettingsPanel.tsx` — server wrapper with Suspense + PanelErrorBoundary
+- `components/dashboard/SettingsForm.tsx` — `'use client'` form with 5 sections: Fleet Strategies, Purchase Priority, Credit Management, Maintenance Thresholds, Trading (placeholder)
+
+**Modified files:**
+- `lib/automation/types.ts` — added `settings: AutomationSettings` to `TickContext`
+- `lib/automation/automation-loop.ts` — calls `getSettings()` once per tick, attaches to `TickContext`
+- `lib/automation/fleet-orchestrator/phase.ts` — `detectPhase` accepts `TickContext | {haulerTransitionAt, maturePhaseAt}` (backward-compat for tests)
+- `lib/automation/fleet-orchestrator/maintenance.ts` — reads `ctx.settings.maintenance` thresholds instead of module-level constants
+- `lib/automation/fleet-orchestrator/contracts.ts` — removed `CONTRACT_CACHE_TTL_MS` import (inlined); wires `ctx.settings.credits.contractProfitMultiplier` into `shouldAcceptContract`
+- `lib/automation/fleet-orchestrator/purchase.ts` — reads `ctx.settings.fleet` (team enables, caps) and `ctx.settings.credits` (reserves); `resolveFallbackShipType` uses settings priority; `canAffordShipPurchase` has optional params with defaults
+- `lib/automation/fleet-orchestrator/team-sync.ts` — reads `ctx.settings.fleet` (enables, producersPerTeamTarget); early-return guards honor strategy toggles
+- `lib/automation/tasks/mine-policy.ts` — `decideMineStep` accepts optional `handoffThreshold` param (defaults to fleet-config constant)
+- `lib/automation/ship-state-machine/tasks/mine.ts` — passes `ctx.settings.maintenance.minerHandoffThreshold` to `decideMineStep`
+- `lib/automation/trade-valuation.ts` — `shouldAcceptContract` now accepts `profitMultiplier` param (default 1.0)
+- `lib/navigation/main-nav.ts` — added "settings" tab
+- `app/page.tsx` — renders `<SettingsPanel />` for `tab=settings`
+- `__tests__/lib/automation/phase.test.ts` — updated to pass 4th arg `DEFAULT_THRESHOLDS`
+
+**Architecture:**
+- Settings stored as single JSON blob in `app_meta["automation_settings"]`
+- Sectioned shape: `{ _version, fleet, purchase, credits, maintenance, trading }` — new sections just add a key
+- Deep-merge on read means new fields always fall back to defaults without migration
+- `_version` field enables forward migrations when shape changes
+- `fleet-config.ts` becomes defaults-only (constants remain, just no longer the runtime source)
+- All automation reads settings from `ctx.settings` (loaded once per tick) — no per-call DB reads in the hot path
+
+**Validation:** `npx tsc --noEmit` ✅, `npx vitest run` ✅ (198 tests pass)
+
 ## Next steps (prioritized)
 
 - [x] P2 — Market view + buy/sell cargo ✓

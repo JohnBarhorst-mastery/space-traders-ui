@@ -8,6 +8,7 @@ import {
   SendShipToggle,
   useSendShip,
 } from "@/components/systems/WaypointSendShip";
+import type { ProbeStatus } from "@/lib/probe-status";
 
 type CardStat = {
   label: string;
@@ -217,6 +218,21 @@ function KnownDataPanel({
   );
 }
 
+function ProbeStatusBadge({ status }: { status: ProbeStatus }) {
+  if (status.navStatus === "IN_TRANSIT") {
+    return (
+      <span className="font-mono text-xs text-amber-400 bg-amber-400/10 border border-amber-400/20 px-2 py-0.5 rounded whitespace-nowrap">
+        Probe in transit
+      </span>
+    );
+  }
+  return (
+    <span className="font-mono text-xs text-cyan-400 bg-cyan-400/10 border border-cyan-400/20 px-2 py-0.5 rounded whitespace-nowrap">
+      Probe on station
+    </span>
+  );
+}
+
 export default function DiscoveredWaypointCard({
   waypointSymbol,
   systemSymbol,
@@ -225,6 +241,7 @@ export default function DiscoveredWaypointCard({
   snapshotAt,
   stats,
   knownData,
+  probeStatus,
 }: {
   waypointSymbol: string;
   systemSymbol: string;
@@ -233,6 +250,7 @@ export default function DiscoveredWaypointCard({
   snapshotAt: number | null;
   stats: CardStat[];
   knownData: KnownData | null;
+  probeStatus?: ProbeStatus | null;
 }) {
   const { state, toggle } = useSendShip(waypointSymbol);
   const [dataOpen, setDataOpen] = useState(false);
@@ -249,6 +267,7 @@ export default function DiscoveredWaypointCard({
           </span>
         </div>
         <div className="flex flex-col items-end gap-0.5">
+          {probeStatus && <ProbeStatusBadge status={probeStatus} />}
           <span className="font-mono text-[10px] tracking-wider uppercase text-zinc-600">
             Last refreshed at
           </span>

@@ -1,0 +1,796 @@
+"use client";
+
+import { useState, useTransition } from "react";
+import type { AutomationSettings, PurchaseEntry } from "@/lib/settings";
+import {
+  updateSettingsAction,
+  resetSettingsAction,
+} from "@/lib/actions/settings";
+
+// ─── Known ship types ──────────────────────────────────────────────────────────
+
+const KNOWN_SHIP_TYPES = [
+  "SHIP_MINING_DRONE",
+  "SHIP_SIPHON_DRONE",
+  "SHIP_LIGHT_HAULER",
+  "SHIP_SURVEYOR",
+  "SHIP_COMMAND_FRIGATE",
+  "SHIP_EXPLORER",
+  "SHIP_PROBE",
+];
+
+// ─── Sub-components ────────────────────────────────────────────────────────────
+
+function SectionCard({
+  title,
+  description,
+  children,
+  onSave,
+  dirty,
+  saving,
+}: {
+  title: string;
+  description: string;
+  children: React.ReactNode;
+  onSave: () => void;
+  dirty: boolean;
+  saving: boolean;
+}) {
+  return (
+    <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-5 flex flex-col gap-4">
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h2 className="font-mono text-xs tracking-widest uppercase text-green-400">
+            {title}
+          </h2>
+          <p className="font-mono text-xs text-zinc-500 mt-1">{description}</p>
+        </div>
+        <button
+          onClick={onSave}
+          disabled={!dirty || saving}
+          className="shrink-0 font-mono text-xs px-3 py-1.5 rounded border transition-colors disabled:opacity-40 disabled:cursor-not-allowed border-green-500/40 text-green-400 hover:bg-green-500/10 disabled:hover:bg-transparent"
+        >
+          {saving ? "Saving…" : "Save"}
+        </button>
+      </div>
+      <div className="flex flex-col gap-3">{children}</div>
+    </div>
+  );
+}
+
+function FieldRow({
+  label,
+  hint,
+  children,
+}: {
+  label: string;
+  hint?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <div className="flex flex-col gap-1">
+      <label className="font-mono text-xs text-zinc-400 uppercase tracking-wide">
+        {label}
+      </label>
+      {hint && (
+        <p className="font-mono text-xs text-zinc-600">{hint}</p>
+      )}
+      {children}
+    </div>
+  );
+}
+
+function NumberInput({
+  value,
+  onChange,
+  min,
+  max,
+  step = 1,
+}: {
+  value: number;
+  onChange: (v: number) => void;
+  min?: number;
+  max?: number;
+  step?: number;
+}) {
+  return (
+    <input
+      type="number"
+      value={value}
+      min={min}
+      max={max}
+      step={step}
+      onChange={(e) => {
+        const v = parseFloat(e.target.value);
+        if (!Number.isNaN(v)) onChange(v);
+      }}
+      className="w-36 font-mono text-sm bg-zinc-800 border border-zinc-700 rounded px-3 py-1.5 text-zinc-100 focus:outline-none focus:border-green-500/60"
+    />
+  );
+}
+
+function NullableNumberInput({
+  value,
+  onChange,
+  min,
+  nullLabel = "No cap",
+}: {
+  value: number | null;
+  onChange: (v: number | null) => void;
+  min?: number;
+  nullLabel?: string;
+}) {
+  return (
+    <div className="flex items-center gap-3">
+      <label className="flex items-center gap-2 font-mono text-xs text-zinc-400 cursor-pointer">
+        <input
+          type="checkbox"
+          checked={value === null}
+          onChange={(e) => onChange(e.target.checked ? null : (min ?? 0))}
+          className="accent-green-500"
+        />
+        {nullLabel}
+      </label>
+      {value !== null && (
+        <NumberInput value={value} onChange={onChange} min={min} />
+      )}
+    </div>
+  );
+}
+
+function Toggle({
+  checked,
+  onChange,
+  label,
+  savedValue,
+}: {
+  checked: boolean;
+  onChange: (v: boolean) => void;
+  label: string;
+  savedValue: boolean;
+}) {
+  const isPending = checked !== savedValue;
+  return (
+    <label className="flex items-center gap-3 cursor-pointer font-mono text-sm text-zinc-300">
+      <button
+        type="button"
+        role="switch"
+        aria-checked={checked}
+        title={checked ? "Click to disable" : "Click to enable"}
+        onClick={() => onChange(!checked)}
+        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${
+          checked ? "bg-green-500" : "bg-zinc-700"
+        } ${isPending ? "ring-2 ring-yellow-400/60 ring-offset-1 ring-offset-zinc-900" : ""}`}
+      >
+        <span
+          className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+            checked ? "translate-x-4" : "translate-x-1"
+          }`}
+        />
+      </button>
+      <span className="flex-1">{label}</span>
+      <span
+        className={`text-xs font-mono font-semibold tracking-wider ${
+          checked ? "text-green-400" : "text-zinc-500"
+        }`}
+      >
+        {checked ? "On" : "Off"}
+      </span>
+    </label>
+  );
+}
+
+// ─── Purchase Priority Editor ─────────────────────────────────────────────────
+
+function PurchasePriorityEditor({
+  priority,
+  onChange,
+}: {
+  priority: PurchaseEntry[];
+  onChange: (p: PurchaseEntry[]) => void;
+}) {
+  function updateEntry(i: number, field: keyof PurchaseEntry, val: string | number) {
+    const next = priority.map((entry, idx) =>
+      idx === i ? { ...entry, [field]: val } : entry
+    );
+    onChange(next);
+  }
+
+  function removeEntry(i: number) {
+    onChange(priority.filter((_, idx) => idx !== i));
+  }
+
+  function addEntry() {
+    onChange([...priority, { shipType: "SHIP_MINING_DRONE", count: 1 }]);
+  }
+
+  function moveEntry(i: number, dir: -1 | 1) {
+    const j = i + dir;
+    if (j < 0 || j >= priority.length) return;
+    const next = [...priority];
+    [next[i], next[j]] = [next[j], next[i]];
+    onChange(next);
+  }
+
+  return (
+    <div className="flex flex-col gap-2">
+      {priority.map((entry, i) => (
+        <div
+          key={i}
+          className="flex items-center gap-2 font-mono text-sm"
+        >
+          <span className="text-zinc-600 w-5 text-right shrink-0">{i + 1}.</span>
+          <select
+            value={entry.shipType}
+            onChange={(e) => updateEntry(i, "shipType", e.target.value)}
+            className="flex-1 bg-zinc-800 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 text-xs focus:outline-none focus:border-green-500/60"
+          >
+            {KNOWN_SHIP_TYPES.map((type) => (
+              <option key={type} value={type}>
+                {type
+                  .replace("SHIP_", "")
+                  .replace(/_/g, " ")
+                  .toLowerCase()
+                  .replace(/\b\w/g, (c) => c.toUpperCase())}
+              </option>
+            ))}
+            {!KNOWN_SHIP_TYPES.includes(entry.shipType) && (
+              <option value={entry.shipType}>{entry.shipType}</option>
+            )}
+          </select>
+          <span className="text-zinc-500 text-xs">×</span>
+          <input
+            type="number"
+            min={1}
+            max={99}
+            value={entry.count}
+            onChange={(e) => {
+              const v = parseInt(e.target.value, 10);
+              if (!Number.isNaN(v) && v >= 1) updateEntry(i, "count", v);
+            }}
+            className="w-14 bg-zinc-800 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 text-xs text-center focus:outline-none focus:border-green-500/60"
+          />
+          <button
+            type="button"
+            onClick={() => moveEntry(i, -1)}
+            disabled={i === 0}
+            className="text-zinc-600 hover:text-zinc-300 disabled:opacity-30 px-1"
+            title="Move up"
+          >
+            ↑
+          </button>
+          <button
+            type="button"
+            onClick={() => moveEntry(i, 1)}
+            disabled={i === priority.length - 1}
+            className="text-zinc-600 hover:text-zinc-300 disabled:opacity-30 px-1"
+            title="Move down"
+          >
+            ↓
+          </button>
+          <button
+            type="button"
+            onClick={() => removeEntry(i)}
+            className="text-zinc-600 hover:text-red-400 px-1"
+            title="Remove"
+          >
+            ✕
+          </button>
+        </div>
+      ))}
+      <button
+        type="button"
+        onClick={addEntry}
+        className="mt-1 self-start font-mono text-xs px-3 py-1.5 rounded border border-zinc-600 text-zinc-400 hover:text-zinc-200 hover:border-zinc-500 transition-colors"
+      >
+        + Add entry
+      </button>
+    </div>
+  );
+}
+
+// ─── Status banner ─────────────────────────────────────────────────────────────
+
+function StatusBanner({ message, kind }: { message: string; kind: "success" | "error" }) {
+  return (
+    <div
+      className={`font-mono text-xs px-4 py-2 rounded border ${
+        kind === "success"
+          ? "bg-green-500/10 border-green-500/30 text-green-400"
+          : "bg-red-500/10 border-red-500/30 text-red-400"
+      }`}
+    >
+      {message}
+    </div>
+  );
+}
+
+// ─── Main component ────────────────────────────────────────────────────────────
+
+export default function SettingsForm({
+  initialSettings,
+}: {
+  initialSettings: AutomationSettings;
+}) {
+  const [settings, setSettings] = useState(initialSettings);
+  const [savedSettings, setSavedSettings] = useState(initialSettings);
+  const [status, setStatus] = useState<{ message: string; kind: "success" | "error" } | null>(null);
+  const [isPending, startTransition] = useTransition();
+
+  // Per-section dirty tracking
+  const [dirtyFleet, setDirtyFleet] = useState(false);
+  const [dirtyPurchase, setDirtyPurchase] = useState(false);
+  const [dirtyCredits, setDirtyCredits] = useState(false);
+  const [dirtyMaintenance, setDirtyMaintenance] = useState(false);
+  const [dirtyTrading, setDirtyTrading] = useState(false);
+
+  // Per-section saving tracking
+  const [savingSection, setSavingSection] = useState<string | null>(null);
+
+  function patchSettings<K extends keyof AutomationSettings>(
+    section: K,
+    value: AutomationSettings[K],
+    markDirty: () => void
+  ) {
+    setSettings((prev) => ({ ...prev, [section]: value }));
+    markDirty();
+    setStatus(null);
+  }
+
+  async function saveSection<K extends keyof AutomationSettings>(
+    section: K,
+    markClean: () => void
+  ) {
+    setSavingSection(section);
+    startTransition(async () => {
+      const result = await updateSettingsAction({ [section]: settings[section] });
+      setSavingSection(null);
+      if (result.success) {
+        setSettings(result.settings);
+        setSavedSettings(result.settings);
+        markClean();
+        setStatus({ message: `${String(section)} settings saved.`, kind: "success" });
+      } else {
+        setStatus({ message: result.error, kind: "error" });
+      }
+      setTimeout(() => setStatus(null), 3000);
+    });
+  }
+
+  async function handleReset() {
+    startTransition(async () => {
+      const result = await resetSettingsAction();
+      if (result.success) {
+        setSettings(result.settings);
+        setSavedSettings(result.settings);
+        setDirtyFleet(false);
+        setDirtyPurchase(false);
+        setDirtyCredits(false);
+        setDirtyMaintenance(false);
+        setDirtyTrading(false);
+        setStatus({ message: "All settings reset to defaults.", kind: "success" });
+      } else {
+        setStatus({ message: result.error, kind: "error" });
+      }
+      setTimeout(() => setStatus(null), 3000);
+    });
+  }
+
+  return (
+    <div className="flex flex-col gap-5">
+      {/* Header */}
+      <div className="flex items-center justify-between">
+        <div>
+          <h1 className="font-mono text-sm tracking-widest uppercase text-zinc-100">
+            Automation Settings
+          </h1>
+          <p className="font-mono text-xs text-zinc-500 mt-1">
+            Changes take effect on the next automation tick.
+          </p>
+        </div>
+        <button
+          onClick={handleReset}
+          disabled={isPending}
+          className="font-mono text-xs px-3 py-1.5 rounded border border-zinc-700 text-zinc-500 hover:text-zinc-300 hover:border-zinc-500 disabled:opacity-40 transition-colors"
+        >
+          Reset to defaults
+        </button>
+      </div>
+
+      {status && <StatusBanner message={status.message} kind={status.kind} />}
+
+      {/* ── Section 1: Fleet Strategies ───────────────────────────────────── */}
+      <SectionCard
+        title="Fleet Strategies"
+        description="Master toggles for each team type. Disabling a strategy prevents new teams and ships from being assigned to it."
+        onSave={() => saveSection("fleet", () => setDirtyFleet(false))}
+        dirty={dirtyFleet}
+        saving={savingSection === "fleet"}
+      >
+        <div className="grid gap-3 sm:grid-cols-2">
+          <Toggle
+            checked={settings.fleet.minerTeamsEnabled}
+            savedValue={savedSettings.fleet.minerTeamsEnabled}
+            onChange={(v) =>
+              patchSettings(
+                "fleet",
+                { ...settings.fleet, minerTeamsEnabled: v },
+                () => setDirtyFleet(true)
+              )
+            }
+            label="Enable Mining Teams"
+          />
+          <Toggle
+            checked={settings.fleet.siphonTeamsEnabled}
+            savedValue={savedSettings.fleet.siphonTeamsEnabled}
+            onChange={(v) =>
+              patchSettings(
+                "fleet",
+                { ...settings.fleet, siphonTeamsEnabled: v },
+                () => setDirtyFleet(true)
+              )
+            }
+            label="Enable Siphon Teams"
+          />
+          <Toggle
+            checked={settings.fleet.traderTeamsEnabled}
+            savedValue={savedSettings.fleet.traderTeamsEnabled}
+            onChange={(v) =>
+              patchSettings(
+                "fleet",
+                { ...settings.fleet, traderTeamsEnabled: v },
+                () => setDirtyFleet(true)
+              )
+            }
+            label="Enable Trader Teams"
+          />
+        </div>
+
+        <div className="border-t border-zinc-800 pt-3 grid gap-4 sm:grid-cols-2">
+          <FieldRow
+            label="Max Miner Teams"
+            hint="null = limited only by geography (asteroid fields + markets)"
+          >
+            <NullableNumberInput
+              value={settings.fleet.maxMinerTeams}
+              onChange={(v) =>
+                patchSettings(
+                  "fleet",
+                  { ...settings.fleet, maxMinerTeams: v },
+                  () => setDirtyFleet(true)
+                )
+              }
+              min={0}
+              nullLabel="Geography cap"
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Max Siphon Teams (Early Phase)"
+            hint="Cap applied during BOOTSTRAP and GROWTH. 0 = no siphon expansion until MATURE."
+          >
+            <NumberInput
+              value={settings.fleet.maxSiphonTeamsEarlyPhase}
+              onChange={(v) =>
+                patchSettings(
+                  "fleet",
+                  { ...settings.fleet, maxSiphonTeamsEarlyPhase: v },
+                  () => setDirtyFleet(true)
+                )
+              }
+              min={0}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Max Siphon Teams (Overall)"
+            hint="null = limited only by geography (gas giants + markets)"
+          >
+            <NullableNumberInput
+              value={settings.fleet.maxSiphonTeams}
+              onChange={(v) =>
+                patchSettings(
+                  "fleet",
+                  { ...settings.fleet, maxSiphonTeams: v },
+                  () => setDirtyFleet(true)
+                )
+              }
+              min={0}
+              nullLabel="Geography cap"
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Max Trader Teams"
+            hint="Reserved — not yet consumed by automation."
+          >
+            <NumberInput
+              value={settings.fleet.maxTraderTeams}
+              onChange={(v) =>
+                patchSettings(
+                  "fleet",
+                  { ...settings.fleet, maxTraderTeams: v },
+                  () => setDirtyFleet(true)
+                )
+              }
+              min={0}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Producers Per Team Target"
+            hint="Miners or siphoners per team before a new team is started."
+          >
+            <NumberInput
+              value={settings.fleet.producersPerTeamTarget}
+              onChange={(v) =>
+                patchSettings(
+                  "fleet",
+                  { ...settings.fleet, producersPerTeamTarget: v },
+                  () => setDirtyFleet(true)
+                )
+              }
+              min={1}
+              max={20}
+            />
+          </FieldRow>
+        </div>
+      </SectionCard>
+
+      {/* ── Section 2: Purchase Priority ──────────────────────────────────── */}
+      <SectionCard
+        title="Ship Purchase Priority"
+        description="Ordered list of ship types to acquire. Ships are purchased in sequence — buy all of one entry before moving to the next."
+        onSave={() => saveSection("purchase", () => setDirtyPurchase(false))}
+        dirty={dirtyPurchase}
+        saving={savingSection === "purchase"}
+      >
+        <PurchasePriorityEditor
+          priority={settings.purchase.priority}
+          onChange={(p) =>
+            patchSettings(
+              "purchase",
+              { ...settings.purchase, priority: p },
+              () => setDirtyPurchase(true)
+            )
+          }
+        />
+
+        <div className="border-t border-zinc-800 pt-3 grid gap-4 sm:grid-cols-2">
+          <FieldRow
+            label="Hauler Transition At"
+            hint="Dedicated producers (excluding COMMAND) before leaving BOOTSTRAP phase."
+          >
+            <NumberInput
+              value={settings.purchase.haulerTransitionAt}
+              onChange={(v) =>
+                patchSettings(
+                  "purchase",
+                  { ...settings.purchase, haulerTransitionAt: v },
+                  () => setDirtyPurchase(true)
+                )
+              }
+              min={1}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Mature Phase At (ships)"
+            hint="Total fleet size to transition from GROWTH to MATURE phase."
+          >
+            <NumberInput
+              value={settings.purchase.maturePhaseAt}
+              onChange={(v) =>
+                patchSettings(
+                  "purchase",
+                  { ...settings.purchase, maturePhaseAt: v },
+                  () => setDirtyPurchase(true)
+                )
+              }
+              min={1}
+            />
+          </FieldRow>
+        </div>
+      </SectionCard>
+
+      {/* ── Section 3: Credit Management ──────────────────────────────────── */}
+      <SectionCard
+        title="Credit Management"
+        description="Spending floors and contract acceptance thresholds."
+        onSave={() => saveSection("credits", () => setDirtyCredits(false))}
+        dirty={dirtyCredits}
+        saving={savingSection === "credits"}
+      >
+        <div className="grid gap-4 sm:grid-cols-2">
+          <FieldRow
+            label="Ship Purchase Floor"
+            hint="Minimum balance to maintain after buying a ship. Purchases blocked if they would drop credits below this."
+          >
+            <NumberInput
+              value={settings.credits.shipPurchaseCreditFloor}
+              onChange={(v) =>
+                patchSettings(
+                  "credits",
+                  { ...settings.credits, shipPurchaseCreditFloor: v },
+                  () => setDirtyCredits(true)
+                )
+              }
+              min={0}
+              step={1000}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Trade Credit Floor"
+            hint="Minimum balance to maintain when buying trade goods. Buy orders are capped to stay above this."
+          >
+            <NumberInput
+              value={settings.credits.tradeCreditFloor}
+              onChange={(v) =>
+                patchSettings(
+                  "credits",
+                  { ...settings.credits, tradeCreditFloor: v },
+                  () => setDirtyCredits(true)
+                )
+              }
+              min={0}
+              step={1000}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Contract Profit Multiplier"
+            hint="Minimum ratio of contract payout to free-market value. 1.0 = accept at break-even; 1.2 = require 20% premium."
+          >
+            <NumberInput
+              value={settings.credits.contractProfitMultiplier}
+              onChange={(v) =>
+                patchSettings(
+                  "credits",
+                  { ...settings.credits, contractProfitMultiplier: v },
+                  () => setDirtyCredits(true)
+                )
+              }
+              min={0}
+              max={5}
+              step={0.05}
+            />
+          </FieldRow>
+        </div>
+      </SectionCard>
+
+      {/* ── Section 4: Maintenance ────────────────────────────────────────── */}
+      <SectionCard
+        title="Maintenance Thresholds"
+        description="Controls when ships are pulled from work for refueling, repairs, or hauler handoff."
+        onSave={() => saveSection("maintenance", () => setDirtyMaintenance(false))}
+        dirty={dirtyMaintenance}
+        saving={savingSection === "maintenance"}
+      >
+        <div className="grid gap-4 sm:grid-cols-3">
+          <FieldRow
+            label="Fuel Low Threshold"
+            hint="Fuel fraction (0–1) below which a REFUEL task preempts work. Default 0.2."
+          >
+            <NumberInput
+              value={settings.maintenance.fuelLowThreshold}
+              onChange={(v) =>
+                patchSettings(
+                  "maintenance",
+                  { ...settings.maintenance, fuelLowThreshold: v },
+                  () => setDirtyMaintenance(true)
+                )
+              }
+              min={0}
+              max={1}
+              step={0.05}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Condition Low Threshold"
+            hint="Component condition (0–1) below which a REPAIR is scheduled. Default 0.5."
+          >
+            <NumberInput
+              value={settings.maintenance.conditionLowThreshold}
+              onChange={(v) =>
+                patchSettings(
+                  "maintenance",
+                  { ...settings.maintenance, conditionLowThreshold: v },
+                  () => setDirtyMaintenance(true)
+                )
+              }
+              min={0}
+              max={1}
+              step={0.05}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Miner Handoff Threshold"
+            hint="Cargo fill fraction (0–1) at which a miner signals its hauler. Default 0.9."
+          >
+            <NumberInput
+              value={settings.maintenance.minerHandoffThreshold}
+              onChange={(v) =>
+                patchSettings(
+                  "maintenance",
+                  { ...settings.maintenance, minerHandoffThreshold: v },
+                  () => setDirtyMaintenance(true)
+                )
+              }
+              min={0}
+              max={1}
+              step={0.05}
+            />
+          </FieldRow>
+        </div>
+      </SectionCard>
+
+      {/* ── Section 5: Trading ────────────────────────────────────────────── */}
+      <SectionCard
+        title="Trading Strategy"
+        description="Controls trade route scoring, supplemental cargo fills, probe sentinels, and fleet scaling."
+        onSave={() => saveSection("trading", () => setDirtyTrading(false))}
+        dirty={dirtyTrading}
+        saving={savingSection === "trading"}
+      >
+        <div className="grid gap-4 sm:grid-cols-2">
+          <FieldRow
+            label="Min Profit Margin %"
+            hint="Minimum spread between buy and sell price to consider a route viable."
+          >
+            <NumberInput
+              value={settings.trading.minProfitMarginPercent}
+              onChange={(v) =>
+                patchSettings(
+                  "trading",
+                  { ...settings.trading, minProfitMarginPercent: v },
+                  () => setDirtyTrading(true)
+                )
+              }
+              min={0}
+              max={100}
+              step={5}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Max Capital Per Trade"
+            hint="null = no cap (limited only by cargo space and fleet credits)"
+          >
+            <NullableNumberInput
+              value={settings.trading.maxCapitalPerTrade}
+              onChange={(v) =>
+                patchSettings(
+                  "trading",
+                  { ...settings.trading, maxCapitalPerTrade: v },
+                  () => setDirtyTrading(true)
+                )
+              }
+              min={0}
+              nullLabel="No cap"
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Max Trader Ships"
+            hint="Maximum ships receiving TRADE tasks. 0 = trading disabled."
+          >
+            <NumberInput
+              value={settings.trading.maxTraderShips}
+              onChange={(v) =>
+                patchSettings(
+                  "trading",
+                  { ...settings.trading, maxTraderShips: v },
+                  () => setDirtyTrading(true)
+                )
+              }
+              min={0}
+            />
+          </FieldRow>
+        </div>
+      </SectionCard>
+    </div>
+  );
+}

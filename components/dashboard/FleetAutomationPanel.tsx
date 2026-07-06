@@ -11,6 +11,8 @@ import {
 } from "@/lib/actions/automation";
 import type { DaemonState, ShipRole, FleetTask } from "@/lib/automation/types";
 
+const SHIP_PAGE_SIZE = 20;
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 interface AutomationShipEntry {
@@ -183,6 +185,7 @@ const ROLE_STYLES: Record<ShipRole, string> = {
   HAULER:   "text-purple-400 bg-purple-400/10 border border-purple-400/20",
   SURVEYOR: "text-cyan-400   bg-cyan-400/10   border border-cyan-400/20",
   SCOUT:    "text-teal-400   bg-teal-400/10   border border-teal-400/20",
+  TRADER:   "text-green-400  bg-green-400/10  border border-green-400/20",
   IDLE:     "text-zinc-400   bg-zinc-800      border border-zinc-700/50",
 };
 
@@ -286,6 +289,7 @@ export default function FleetAutomationPanel({
   const [daemonPending, startDaemonTransition] = useTransition();
   const [togglePending, setTogglePending] = useState<string | null>(null);
   const [fleetActionPending, startFleetTransition] = useTransition();
+  const [shipPage, setShipPage] = useState(1);
 
   // Map for quick lookup: shipSymbol → AutomationShipEntry
   const statusMap = new Map(status.ships.map((s) => [s.shipSymbol, s]));
@@ -295,6 +299,16 @@ export default function FleetAutomationPanel({
   ).length;
   const teamCapacity = status.teamCapacity;
   const teamSummaries = status.teamSummaries ?? [];
+
+  // Pagination for ship rows
+  const totalShipPages = Math.max(1, Math.ceil(allShipSymbols.length / SHIP_PAGE_SIZE));
+  const safeShipPage = Math.min(shipPage, totalShipPages);
+  const pageSymbols = allShipSymbols.slice(
+    (safeShipPage - 1) * SHIP_PAGE_SIZE,
+    safeShipPage * SHIP_PAGE_SIZE
+  );
+  const shipRangeStart = allShipSymbols.length === 0 ? 0 : (safeShipPage - 1) * SHIP_PAGE_SIZE + 1;
+  const shipRangeEnd = Math.min(safeShipPage * SHIP_PAGE_SIZE, allShipSymbols.length);
 
   // ── Polling ───────────────────────────────────────────────────────────────
   const mountedRef = useRef(true);
@@ -496,7 +510,7 @@ export default function FleetAutomationPanel({
         </p>
       ) : (
         <div className="flex flex-col gap-2">
-          {allShipSymbols.map((sym) => (
+          {pageSymbols.map((sym) => (
             <ShipAutomationRow
               key={sym}
               shipSymbol={sym}
@@ -505,6 +519,33 @@ export default function FleetAutomationPanel({
               togglePending={togglePending === sym}
             />
           ))}
+        </div>
+      )}
+
+      {totalShipPages > 1 && (
+        <div className="flex items-center justify-between gap-3 pt-1">
+          <span className="font-mono text-xs text-zinc-500">
+            {shipRangeStart}–{shipRangeEnd} of {allShipSymbols.length}
+          </span>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setShipPage((p) => Math.max(1, p - 1))}
+              disabled={safeShipPage === 1}
+              className="font-mono text-xs px-2.5 py-1 rounded bg-zinc-800 text-zinc-300 border border-zinc-700 hover:bg-zinc-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              ← Prev
+            </button>
+            <span className="font-mono text-xs text-zinc-500">
+              {safeShipPage} / {totalShipPages}
+            </span>
+            <button
+              onClick={() => setShipPage((p) => Math.min(totalShipPages, p + 1))}
+              disabled={safeShipPage === totalShipPages}
+              className="font-mono text-xs px-2.5 py-1 rounded bg-zinc-800 text-zinc-300 border border-zinc-700 hover:bg-zinc-700 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              Next →
+            </button>
+          </div>
         </div>
       )}
     </div>

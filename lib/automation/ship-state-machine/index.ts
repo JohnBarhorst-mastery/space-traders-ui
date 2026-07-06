@@ -16,6 +16,7 @@ import {
 import { tickJettison } from "./tasks/jettison";
 import { tickPurchase } from "./tasks/purchase";
 import { tickRepair } from "./tasks/repair";
+import { tickScrap } from "./tasks/scrap";
 import { tickDeliverContract } from "./tasks/deliver-contract";
 import { tickRefuel } from "./tasks/refuel";
 import { tickSurvey } from "./tasks/survey";
@@ -24,6 +25,7 @@ import { tickSell } from "./tasks/sell";
 import { tickSiphon } from "./tasks/siphon";
 import { tickHaul } from "./tasks/haul";
 import { tickMine } from "./tasks/mine";
+import { tickTrade } from "./tasks/trade";
 import type { Ship } from "./types";
 
 const tickShipLogger = createAutomationLogger("tickShip");
@@ -66,11 +68,15 @@ export async function tickShip(
         return await tickRefuel({ ship, task, ctx });
       case "REPAIR":
         return await tickRepair({ ship, task, ctx });
+      case "SCRAP":
+        return await tickScrap({ ship, task, ctx });
       case "ACQUIRE_PRICING_DATA":
       case "SCAN_MARKET":
         return await tickAcquirePricingData({ ship, task, ctx });
       case "PURCHASE":
         return await tickPurchase({ ship, task, ctx });
+      case "TRADE":
+        return await tickTrade({ ship, task, ctx });
       default: {
         const exhaustiveCheck: never = task.type;
         tickShipLogger.error("Unknown task type", {

@@ -1,12 +1,10 @@
 import type { TickContext, ShipRole } from "@/lib/automation/types";
 import {
-  BOOTSTRAP_CREDIT_FLOOR,
-  CREDIT_RESERVE,
-  MAX_SIPHON_TEAMS_EARLY_PHASE,
-  PRODUCERS_PER_TEAM_TARGET,
-  PURCHASE_PRIORITY,
+  SHIP_PURCHASE_CREDIT_FLOOR,
+  PURCHASE_PRIORITY as DEFAULT_PURCHASE_PRIORITY,
 } from "@/lib/automation/fleet-config";
 import { createAutomationLogger } from "@/lib/automation/logger";
+import { expandPurchasePriority } from "@/lib/settings";
 import { getNearestShipyard } from "@/lib/automation/market-intelligence";
 import {
   evaluateTeamFillStatuses,
@@ -28,8 +26,12 @@ import {
   isShipTaskInBackoff,
   upsertShipRole,
 } from "@/lib/db/fleet";
+import {
+  getCoveredWaypointCountInSystem,
+} from "@/lib/db/probe-assignments";
 import { getLatestShipyardPricingSnapshotsForWaypoints } from "@/lib/db/shipyard";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
+import { isProbe } from "@/lib/ship-capabilities";
 
 import { buildPurchaseFailureKey } from "@/lib/automation/fleet-orchestrator/helpers";
 import type {
@@ -224,12 +226,15 @@ function buildPreferredShipTypesForExpansion(params: {
   return [...new Set(preferred)];
 }
 
-function resolveFallbackShipType(automatedShipCount: number): string {
-  const indexed = PURCHASE_PRIORITY[automatedShipCount - 1];
+function resolveFallbackShipType(
+  automatedShipCount: number,
+  purchasePriority: string[] = DEFAULT_PURCHASE_PRIORITY
+): string {
+  const indexed = purchasePriority[automatedShipCount - 1];
   if (indexed) return indexed;
 
   return (
-    PURCHASE_PRIORITY[PURCHASE_PRIORITY.length - 1] ?? MINER_PRODUCER_SHIP_TYPE
+    purchasePriority[purchasePriority.length - 1] ?? MINER_PRODUCER_SHIP_TYPE
   );
 }
 
@@ -372,14 +377,16 @@ function assignCommandShipyardIntelTask(params: {
 }
 
 function canAffordShipPurchase(params: {
-  phase: GamePhase;
   credits: number;
   purchasePrice: number;
+  shipPurchaseCreditFloor?: number;
 }): boolean {
-  const { phase, credits, purchasePrice } = params;
-  return phase === "BOOTSTRAP"
-    ? credits - purchasePrice >= BOOTSTRAP_CREDIT_FLOOR
-    : credits - purchasePrice >= CREDIT_RESERVE;
+  const {
+    credits,
+    purchasePrice,
+    shipPurchaseCreditFloor = SHIP_PURCHASE_CREDIT_FLOOR,
+  } = params;
+  return credits - purchasePrice >= shipPurchaseCreditFloor;
 }
 
 export async function tryPurchaseNextShip({
@@ -398,7 +405,8 @@ export async function tryPurchaseNextShip({
       ? commandShip
       : automatedShips.reduce((a, b) => (a.symbol < b.symbol ? a : b));
 
-  const fallbackShipType = resolveFallbackShipType(automatedShips.length);
+  const purchasePriority = expandPurchasePriority(ctx.settings.purchase.priority);
+  const fallbackShipType = resolveFallbackShipType(automatedShips.length, purchasePriority);
 
   const roleRow = getShipRoleRow(commandFrigate.symbol);
   const currentTask =
@@ -424,33 +432,47 @@ export async function tryPurchaseNextShip({
   const minerFillStatuses = evaluateTeamFillStatuses({
     teams: minerTeams,
     members: minerTeamMembers,
-    producersPerTeamTarget: PRODUCERS_PER_TEAM_TARGET,
+    producersPerTeamTarget: ctx.settings.fleet.producersPerTeamTarget,
   });
   const siphonFillStatuses = evaluateTeamFillStatuses({
     teams: siphonTeams,
     members: siphonTeamMembers,
-    producersPerTeamTarget: PRODUCERS_PER_TEAM_TARGET,
+    producersPerTeamTarget: ctx.settings.fleet.producersPerTeamTarget,
   });
 
-  const maxMinerTeams = countMinerTeamBaseSlots(waypoints);
+  const geographicMinerMax = countMinerTeamBaseSlots(waypoints);
+  const configuredMinerMax = ctx.settings.fleet.maxMinerTeams;
+  const maxMinerTeams =
+    configuredMinerMax !== null
+      ? Math.min(configuredMinerMax, geographicMinerMax)
+      : geographicMinerMax;
+
   const geographicSiphonMax = rankSiphonTeamBaseCandidates({
     waypoints,
     resetDate: ctx.resetDate,
     contractDestinationWaypoints: new Set<string>(),
   }).length;
+  const configuredSiphonMax = ctx.settings.fleet.maxSiphonTeams;
+  const earlyPhaseCap = ctx.settings.fleet.maxSiphonTeamsEarlyPhase;
   const maxSiphonTeams =
     phase === "MATURE"
-      ? geographicSiphonMax
-      : Math.min(MAX_SIPHON_TEAMS_EARLY_PHASE, geographicSiphonMax);
+      ? (configuredSiphonMax !== null
+          ? Math.min(configuredSiphonMax, geographicSiphonMax)
+          : geographicSiphonMax)
+      : Math.min(earlyPhaseCap, geographicSiphonMax);
+
+  // Respect master strategy toggles.
+  const effectiveMinerMax = ctx.settings.fleet.minerTeamsEnabled ? maxMinerTeams : 0;
+  const effectiveSiphonMax = ctx.settings.fleet.siphonTeamsEnabled ? maxSiphonTeams : 0;
 
   const minerExpansionStatus = summarizeTeamExpansionStatus({
     teamType: "MINER",
-    maxTeams: maxMinerTeams,
+    maxTeams: effectiveMinerMax,
     fillStatuses: minerFillStatuses,
   });
   const siphonExpansionStatus = summarizeTeamExpansionStatus({
     teamType: "SIPHON",
-    maxTeams: maxSiphonTeams,
+    maxTeams: effectiveSiphonMax,
     fillStatuses: siphonFillStatuses,
   });
 
@@ -470,6 +492,16 @@ export async function tryPurchaseNextShip({
         fallbackShipType,
       })
     : [fallbackShipType];
+
+  // Trade-mode purchase priority: when trading is enabled and mining is off,
+  // prefer SHIP_PROBE (until all markets are covered) then SHIP_LIGHT_HAULER.
+  const tradeModePreferred = buildTradeModePreferredShipTypes({
+    ctx,
+    waypoints,
+    systemSymbol: commandFrigate.nav.systemSymbol,
+    fallbackShipType,
+  });
+  const effectivePreferredShipTypes = tradeModePreferred ?? preferredShipTypes;
 
   const client = createApiClient(ctx.token);
   const { data: agentData, error: agentErr } = await client.GET("/my/agent");
@@ -504,7 +536,7 @@ export async function tryPurchaseNextShip({
   }
 
   const resolvedPurchase = resolvePurchaseTargetFromKnownShipyards({
-    preferredShipTypes,
+    preferredShipTypes: effectivePreferredShipTypes,
     shipyardWaypoints,
     listingsByWaypoint,
     shipX: commandFrigate.nav.route.destination.x,
@@ -523,9 +555,9 @@ export async function tryPurchaseNextShip({
 
   if (
     !canAffordShipPurchase({
-      phase,
       credits,
       purchasePrice: resolvedPurchase.purchasePrice,
+      shipPurchaseCreditFloor: ctx.settings.credits.shipPurchaseCreditFloor,
     })
   ) {
     return;
@@ -539,6 +571,61 @@ export async function tryPurchaseNextShip({
     meta.targetShipyard,
     meta.shipType
   );
+
+  // ── Prefer a stationed probe over COMMAND ──────────────────────────────────
+  //
+  // If a probe is already docked/orbiting at the target shipyard, delegate the
+  // purchase to it. This keeps COMMAND on TRADE tasks without interruption once
+  // probes have full shipyard coverage.
+  //
+  // COMMAND priority order (for future extensibility — add new task types to
+  // isPreemptableCommandTaskType when a higher-priority role is needed):
+  //   1. PURCHASE (ship buying)  ← handled here or delegated to probe
+  //   2. ACQUIRE_PRICING_DATA    ← shipyard intel (only when no probe coverage)
+  //   3. TRADE                   ← fallback (NOT in isPreemptableCommandTaskType;
+  //      completes naturally before any new priority takes effect)
+  const stationedProbe = findShipyardStationedProbe({
+    ships,
+    automatedSymbols,
+    targetShipyard: resolvedPurchase.targetShipyard,
+  });
+
+  if (stationedProbe && !isShipTaskInBackoff(stationedProbe.symbol, purchaseFailureKey)) {
+    const probeRoleRow = getShipRoleRow(stationedProbe.symbol);
+    const probeCurrentTask =
+      probeRoleRow?.currentTaskId != null
+        ? getFleetTask(probeRoleRow.currentTaskId)
+        : null;
+
+    if (probeCurrentTask) {
+      preemptCommandTask({
+        taskId: probeCurrentTask.id,
+        shipSymbol: stationedProbe.symbol,
+        taskType: probeCurrentTask.type,
+      });
+    }
+
+    const task = createFleetTask({ type: "PURCHASE", metadata: meta, priority: 8 });
+    assignFleetTask(task.id, stationedProbe.symbol);
+    upsertShipRole(stationedProbe.symbol, {
+      role: "SCOUT", // Probes retain SCOUT role
+      currentTaskId: task.id,
+    });
+
+    orchestratorLogger.info("Assigned PURCHASE task to stationed probe", {
+      shipSymbol: stationedProbe.symbol,
+      taskId: task.id,
+      taskType: "PURCHASE",
+      shipType: resolvedPurchase.shipType,
+      targetWaypoint: resolvedPurchase.targetShipyard,
+      expansionTarget: nextExpansionType ?? "FALLBACK_PRIORITY",
+      preferredShipTypes: effectivePreferredShipTypes,
+      purchasePrice: resolvedPurchase.purchasePrice,
+    });
+    return;
+  }
+
+  // ── Fall back to COMMAND ───────────────────────────────────────────────────
   if (isShipTaskInBackoff(commandFrigate.symbol, purchaseFailureKey)) return;
 
   if (currentTask && isPreemptableCommandTaskType(currentTask.type)) {
@@ -563,7 +650,7 @@ export async function tryPurchaseNextShip({
     shipType: resolvedPurchase.shipType,
     targetWaypoint: resolvedPurchase.targetShipyard,
     expansionTarget: nextExpansionType ?? "FALLBACK_PRIORITY",
-    preferredShipTypes,
+    preferredShipTypes: effectivePreferredShipTypes,
     purchasePrice: resolvedPurchase.purchasePrice,
   });
 }
@@ -581,3 +668,83 @@ export const __test_only = {
   resolvePurchaseTargetFromKnownShipyards,
   canAffordShipPurchase,
 };
+
+// ─── Stationed-probe purchase executor ────────────────────────────────────────
+
+/**
+ * Find a probe that is already docked or orbiting at the target shipyard
+ * waypoint and is available (idle or running ACQUIRE_PRICING_DATA).
+ *
+ * When found, the probe can execute the PURCHASE task without traveling,
+ * which keeps the COMMAND ship free for TRADE tasks indefinitely.
+ */
+function findShipyardStationedProbe(params: {
+  ships: Ship[];
+  automatedSymbols: Set<string>;
+  targetShipyard: string;
+}): Ship | null {
+  const { ships, automatedSymbols, targetShipyard } = params;
+
+  for (const ship of ships) {
+    if (!automatedSymbols.has(ship.symbol)) continue;
+    if (!isProbe(ship)) continue;
+    if (ship.nav.status === "IN_TRANSIT") continue;
+    if (ship.nav.waypointSymbol !== targetShipyard) continue;
+
+    const roleRow = getShipRoleRow(ship.symbol);
+    const currentTask =
+      roleRow?.currentTaskId != null ? getFleetTask(roleRow.currentTaskId) : null;
+
+    // Available if idle or running ACQUIRE_PRICING_DATA (sentinel loop).
+    // ACQUIRE_PRICING_DATA is always safe to preempt for a purchase.
+    if (currentTask == null || currentTask.type === "ACQUIRE_PRICING_DATA") {
+      return ship;
+    }
+  }
+
+  return null;
+}
+
+// ─── Trade-mode purchase priority ─────────────────────────────────────────────
+
+const TRADE_PROBE_SHIP_TYPE = "SHIP_PROBE";
+const TRADE_HAULER_SHIP_TYPE = "SHIP_LIGHT_HAULER";
+
+/**
+ * When trade mode is active (traderTeamsEnabled && !minerTeamsEnabled), return
+ * a purchase priority list that puts probes first (until all market and
+ * shipyard waypoints are covered) then haulers.
+ *
+ * Probe saturation includes both MARKETPLACE and SHIPYARD waypoints so that
+ * the COMMAND ship never needs to leave a TRADE task to gather shipyard intel
+ * once full probe coverage is achieved.
+ *
+ * Returns null when trade mode is not active so the caller can fall back to
+ * the normal expansion priority.
+ */
+function buildTradeModePreferredShipTypes(params: {
+  ctx: TickContext;
+  waypoints: Waypoint[];
+  systemSymbol: string;
+  fallbackShipType: string;
+}): string[] | null {
+  const { ctx, waypoints, systemSymbol, fallbackShipType } = params;
+
+  if (!ctx.settings.fleet.traderTeamsEnabled) return null;
+  if (ctx.settings.fleet.minerTeamsEnabled) return null;
+
+  // Count all waypoints that need a probe: marketplaces for trade route
+  // scoring, and shipyards (even without a marketplace) for purchase intel.
+  const probeTargetCount = waypoints.filter((wp) =>
+    wp.traits.some((t) => t.symbol === "MARKETPLACE" || t.symbol === "SHIPYARD")
+  ).length;
+
+  const assignedProbeCount = getCoveredWaypointCountInSystem(systemSymbol);
+  const probesSaturated = probeTargetCount > 0 && assignedProbeCount >= probeTargetCount;
+
+  if (!probesSaturated) {
+    return [TRADE_PROBE_SHIP_TYPE, TRADE_HAULER_SHIP_TYPE, fallbackShipType];
+  }
+
+  return [TRADE_HAULER_SHIP_TYPE, fallbackShipType];
+}

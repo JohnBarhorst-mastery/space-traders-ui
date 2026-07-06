@@ -28,6 +28,7 @@ Team intent references:
 - Role layer (strategic):
   - Persistent `ShipRole` intent (`COMMAND`, `MINER`, `HAULER`, `SURVEYOR`, `SCOUT`, `IDLE`)
   - Determines default task families and fallback priorities.
+  - `SCOUT` role is used exclusively by SHIP_PROBE sentinels (set by `deployProbesWithWaypoints`).
 - Task layer (operational):
   - `FleetTaskType` objective (`MINE`, `HAUL`, `SELL`, `REFUEL`, `ACQUIRE_PRICING_DATA`, etc.)
   - Stored in `fleet_tasks` with metadata and lifecycle status.
@@ -85,9 +86,14 @@ Target organization for future work:
 - `REPAIR`
   - Navigates and repairs at reachable shipyards.
 - `ACQUIRE_PRICING_DATA`
-  - Scout/probe deterministic route loop for in-system pricing intel.
-  - Collects both market and shipyard snapshots at dual-trait waypoints.
-  - Supports route partitioning across multiple scouts in a system.
+  - SHIP_PROBE satellites are permanently stationed one-per-waypoint as market/shipyard sentinels.
+  - Each probe loops a single waypoint forever, keeping pricing data fresh without travel overhead.
+  - Probes stationed at shipyards can be preempted to execute PURCHASE tasks, keeping COMMAND free to trade.
+  - `deployProbesWithWaypoints` handles assignment in both BOOTSTRAP and GROWTH phases (requires `traderTeamsEnabled`).
+  - Probes are prioritised to market waypoints first (by trade volume), then shipyard-only waypoints.
+  - One-per-waypoint safeguard is enforced by the `probe_assignments` DB table (unique constraint on probe_symbol; guarded insert on waypoint/system pair).
+  - Excess probes (more probes than uncovered waypoints) are sent to the nearest shipyard to be scrapped.
+  - Non-probe ships with no better work can still receive a full-system roving ACQUIRE_PRICING_DATA task via `assignScoutFallbackTask` as a last-resort fallback.
 - `PURCHASE`
   - Automated shipyard purchasing in bootstrap/growth flows.
 - `JETTISON`

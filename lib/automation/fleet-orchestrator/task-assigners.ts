@@ -3,6 +3,7 @@ import type {
   JettisonTaskMeta,
   MineTaskMeta,
   RefuelTaskMeta,
+  ScrapTaskMeta,
   SellTaskMeta,
   SurveyTaskMeta,
   SiphonTaskMeta,
@@ -643,5 +644,32 @@ export async function createAndAssignJettisonTask(
     taskType: "JETTISON",
     tradeSymbols: jettisonSymbols,
     keepSymbols,
+  });
+}
+
+/**
+ * Assign a SCRAP task to a ship, sending it to the given shipyard to be
+ * permanently scrapped and receive credits in return.
+ *
+ * Used by the probe deployment logic when a probe has no uncovered waypoints
+ * to monitor (excess probe purchased due to tick ordering lag).
+ */
+export function createAndAssignScrapTask(
+  ship: Ship,
+  targetShipyard: string
+): void {
+  const meta: ScrapTaskMeta = { targetWaypoint: targetShipyard };
+  const task = createFleetTask({ type: "SCRAP", metadata: meta });
+  assignFleetTask(task.id, ship.symbol);
+  upsertShipRole(ship.symbol, {
+    role: "SCOUT",
+    currentTaskId: task.id,
+  });
+
+  orchestratorLogger.info("Assigned SCRAP task", {
+    shipSymbol: ship.symbol,
+    taskId: task.id,
+    taskType: "SCRAP",
+    targetShipyard,
   });
 }

@@ -5,6 +5,7 @@ import ContractsPanel from "@/components/dashboard/ContractsPanel";
 import FleetPanel from "@/components/dashboard/FleetPanel";
 import RevenuePanel from "@/components/dashboard/RevenuePanel";
 import SystemsPanel from "@/components/dashboard/SystemsPanel";
+import SettingsPanel from "@/components/dashboard/SettingsPanel";
 import {
   resolveDashboardTab,
 } from "@/lib/navigation/main-nav";
@@ -28,6 +29,7 @@ async function DashboardContent({
     fleet: <FleetPanel />,
     revenue: <RevenuePanel />,
     systems: <SystemsPanel />,
+    settings: <SettingsPanel />,
   }[activeTab];
 
   return <Dashboard>{panel}</Dashboard>;

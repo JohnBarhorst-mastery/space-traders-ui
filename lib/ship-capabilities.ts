@@ -244,3 +244,41 @@ export function hasFuelRefinery(ship: Ship): boolean {
 export function getCooldownRemaining(ship: Ship): number {
   return ship.cooldown.remainingSeconds ?? 0;
 }
+
+// ─── Trading ──────────────────────────────────────────────────────────────────
+
+/**
+ * Ship is eligible to be assigned TRADE tasks.
+ *
+ * Requirements:
+ *   - No mining laser mounts (dedicated extraction ships are not traders)
+ *   - No gas siphon mounts (siphoners are not traders)
+ *   - Cargo capacity ≥ 40 units (minimum useful trade lot size)
+ *   - Fuel capacity ≥ 120 units (enough for round trips between nearby markets)
+ *
+ * @param ignoreWeaponry - When true, skip the mining-laser and gas-siphon
+ *   checks. Used for the COMMAND ship, which may carry a mining laser from
+ *   early game but should still be assigned TRADE tasks as its fallback.
+ */
+export function isTraderEligible(
+  ship: Ship,
+  { ignoreWeaponry = false }: { ignoreWeaponry?: boolean } = {}
+): boolean {
+  if (!ignoreWeaponry) {
+    if (hasMount(ship, "MOUNT_MINING_LASER")) return false;
+    if (hasMount(ship, "MOUNT_GAS_SIPHON")) return false;
+  }
+  if (ship.cargo.capacity < 40) return false;
+  if (ship.fuel.capacity > 0 && ship.fuel.capacity < 120) return false;
+  return true;
+}
+
+/**
+ * Ship is a SHIP_PROBE (Frame Probe with no fuel capacity).
+ *
+ * Probes are solar-powered and can navigate despite having zero fuel capacity.
+ * They are used as permanent market sentinel stations.
+ */
+export function isProbe(ship: Ship): boolean {
+  return ship.frame.symbol === "FRAME_PROBE";
+}

@@ -62,17 +62,17 @@ export const CONDITION_LOW_THRESHOLD = 0.5;
 // ─── Credits ──────────────────────────────────────────────────────────────────
 
 /**
- * Minimum credits to keep in reserve at all times.
+ * Minimum credits to keep in reserve after purchasing a ship.
  * The expansion logic will not trigger a purchase that would drop
  * the credit balance below this amount.
  */
-export const CREDIT_RESERVE = 50_000;
+export const SHIP_PURCHASE_CREDIT_FLOOR = 100_000;
 
 /**
- * During BOOTSTRAP we allow more aggressive spending to accelerate fleet growth,
- * but keep a small operating floor for fuel and emergency recovery.
+ * Minimum credits to keep in reserve when purchasing trade goods.
+ * Buy orders are capped so the balance never falls below this amount.
  */
-export const BOOTSTRAP_CREDIT_FLOOR = 10_000;
+export const TRADE_CREDIT_FLOOR = 10_000;
 
 /**
  * Target dedicated producer ships per team before starting another new team.

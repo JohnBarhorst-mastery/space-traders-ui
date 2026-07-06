@@ -18,8 +18,6 @@ import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 import type { RefuelTaskMeta, RepairTaskMeta } from "@/lib/automation/types";
 import type { Ship } from "@/lib/automation/fleet-orchestrator/types";
 
-const FUEL_LOW_THRESHOLD = 0.2;
-const CONDITION_LOW_THRESHOLD = 0.5;
 const REFUEL_PRIORITY = 10;
 const REPAIR_PRIORITY = 5;
 
@@ -46,7 +44,7 @@ export async function checkMaintenance(
     const fuelFraction =
       ship.fuel.capacity > 0 ? ship.fuel.current / ship.fuel.capacity : 1;
 
-    if (fuelFraction < FUEL_LOW_THRESHOLD) {
+    if (fuelFraction < ctx.settings.maintenance.fuelLowThreshold) {
       if (!systemWaypoints) continue;
 
       const fuelSource = getNearestReachableFuelSource(
@@ -95,7 +93,7 @@ export async function checkMaintenance(
       ship.engine.condition
     );
 
-    if (minCondition < CONDITION_LOW_THRESHOLD) {
+    if (minCondition < ctx.settings.maintenance.conditionLowThreshold) {
       if (!systemWaypoints) continue;
 
       const shipyard = getNearestShipyard(systemWaypoints, shipX, shipY);

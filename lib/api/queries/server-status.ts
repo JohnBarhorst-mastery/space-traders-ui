@@ -118,8 +118,10 @@ export async function getServerResetDate(): Promise<ServerResetInfo> {
   // Detect a new reset: compare fetched resetDate with what we had stored.
   // A mismatch means a reset occurred since the last time we checked.
   if (storedResetDate && storedResetDate !== freshResetDate) {
-    // Purge all stale SQLite data (waypoints, systems, jump_gates,
-    // market_snapshots, app_meta — including old reset date keys).
+    // Purge all stale SQLite data: geographic/market cache tables and all
+    // fleet/automation tables (fleet_teams, fleet_team_members, ship_roles,
+    // fleet_tasks, mining_jobs, surveys, probe_assignments, plus waypoints,
+    // systems, jump_gates, market_snapshots, shipyard_snapshots, app_meta).
     purgeStaleCache();
   }
 

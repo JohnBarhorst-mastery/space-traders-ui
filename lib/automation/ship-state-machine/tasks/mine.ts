@@ -130,6 +130,7 @@ export async function tickMine(params: {
     cooldownRemaining: getCooldownRemaining(ship),
     hasBestSurvey: Boolean(bestSurvey),
     canSurveyAtWaypoint: Boolean(currentWaypoint && canSurvey(ship, currentWaypoint)),
+    handoffThreshold: ctx.settings.maintenance.minerHandoffThreshold,
   });
 
   switch (decision.kind) {

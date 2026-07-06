@@ -7,7 +7,7 @@ import {
   getMyAccount as queryGetMyAccount,
 } from "./api/queries/agent";
 import { getMyContracts as queryGetMyContracts } from "./api/queries/contracts";
-import { getMyShips as queryGetMyShips } from "./api/queries/fleet";
+import { getMyShips as queryGetMyShips, getAllMyShips as queryGetAllMyShips } from "./api/queries/fleet";
 import {
   getMyShip as queryGetMyShip,
 } from "./api/queries/ships";
@@ -87,6 +87,20 @@ export const getMyShips = cache(
     return queryGetMyShips(getToken(), opts);
   }
 );
+
+/**
+ * Fetch all ships across every page and return a single flat array.
+ *
+ * Prefer this over getMyShips for any use case that needs the complete fleet
+ * (routing, probes, docked ship detection, system overlays, etc.). The result
+ * is Next.js-cached for minutes and tagged "my-ships" so it is invalidated
+ * together with getMyShips whenever a ship mutation fires updateTag("my-ships").
+ *
+ * React.cache deduplicates concurrent RSC calls within a single render pass.
+ */
+export const getAllMyShips = cache(async () => {
+  return queryGetAllMyShips(getToken());
+});
 
 /**
  * Get a single ship by symbol.

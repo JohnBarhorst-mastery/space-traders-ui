@@ -195,6 +195,16 @@ function createDb(): BetterSQLite3Database<typeof schema> {
     );
     CREATE INDEX IF NOT EXISTS idx_credit_events_reset_date
       ON credit_events (reset_date, recorded_at);
+
+    CREATE TABLE IF NOT EXISTS probe_assignments (
+      id              INTEGER PRIMARY KEY AUTOINCREMENT,
+      probe_symbol    TEXT    NOT NULL UNIQUE,
+      waypoint_symbol TEXT    NOT NULL,
+      system_symbol   TEXT    NOT NULL,
+      assigned_at     INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_probe_assignments_system
+      ON probe_assignments (system_symbol);
   `);
 
   // Idempotent column migration: add target_waypoint to mining_jobs if absent.
@@ -261,6 +271,30 @@ function createDb(): BetterSQLite3Database<typeof schema> {
     sqlite.exec(`ALTER TABLE ship_roles ADD COLUMN failure_backoff_until INTEGER`);
   } catch {
     // Column already exists — safe to ignore.
+  }
+
+  // Idempotent index migration: add unique constraint on (waypoint_symbol,
+  // system_symbol) in probe_assignments. Prevents two probes from silently
+  // being assigned to the same waypoint.
+  //
+  // Must deduplicate existing rows first — CREATE UNIQUE INDEX fails if the
+  // table already has duplicate (waypoint_symbol, system_symbol) pairs. We
+  // keep the most recently assigned probe for each waypoint and delete extras.
+  try {
+    sqlite.exec(`
+      DELETE FROM probe_assignments
+      WHERE id NOT IN (
+        SELECT MAX(id)
+        FROM probe_assignments
+        GROUP BY waypoint_symbol, system_symbol
+      )
+    `);
+    sqlite.exec(
+      `CREATE UNIQUE INDEX IF NOT EXISTS uq_probe_assignments_waypoint
+       ON probe_assignments (waypoint_symbol, system_symbol)`
+    );
+  } catch {
+    // Table may not exist yet on a fresh DB — safe to ignore.
   }
 
   return db;

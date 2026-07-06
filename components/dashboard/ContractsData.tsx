@@ -1,10 +1,10 @@
-import { getMyContracts, getMyShips } from "@/lib/dal";
+import { getMyContracts, getAllMyShips } from "@/lib/dal";
 import ContractsList from "./ContractsList";
 
 export default async function ContractsData() {
-  const [{ data, meta }, { data: ships }] = await Promise.all([
+  const [{ data, meta }, ships] = await Promise.all([
     getMyContracts({ page: 1, limit: 20 }),
-    getMyShips({ page: 1, limit: 20 }),
+    getAllMyShips(),
   ]);
 
   return (
