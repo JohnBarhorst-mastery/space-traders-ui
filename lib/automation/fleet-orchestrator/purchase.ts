@@ -4,19 +4,9 @@ import {
   PURCHASE_PRIORITY as DEFAULT_PURCHASE_PRIORITY,
 } from "@/lib/automation/fleet-config";
 import { createAutomationLogger } from "@/lib/automation/logger";
-import { expandPurchasePriority } from "@/lib/settings";
+import { expandPurchasePriority, getEffectiveSettings } from "@/lib/settings";
 import { getNearestShipyard } from "@/lib/automation/market-intelligence";
-import {
-  evaluateTeamFillStatuses,
-  rankMinerTeamBaseCandidates,
-  rankSiphonTeamBaseCandidates,
-  countMinerTeamBaseSlots,
-} from "@/lib/automation/tasks/miner-team-policy";
 import { createApiClient } from "@/lib/api/client";
-import {
-  getFleetTeamMembers,
-  getFleetTeamsBySystem,
-} from "@/lib/db/fleet-teams";
 import {
   assignFleetTask,
   createFleetTask,
@@ -31,7 +21,7 @@ import {
 } from "@/lib/db/probe-assignments";
 import { getLatestShipyardPricingSnapshotsForWaypoints } from "@/lib/db/shipyard";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
-import { isProbe } from "@/lib/ship-capabilities";
+import { isProbe, isTraderEligible } from "@/lib/ship-capabilities";
 
 import { buildPurchaseFailureKey } from "@/lib/automation/fleet-orchestrator/helpers";
 import type {
@@ -46,23 +36,6 @@ import type {
 } from "@/lib/automation/types";
 
 const orchestratorLogger = createAutomationLogger("orchestrator");
-
-const MINER_PRODUCER_SHIP_TYPE = "SHIP_MINING_DRONE";
-const SIPHON_PRODUCER_SHIP_TYPE = "SHIP_SIPHON_DRONE";
-const TEAM_HAULER_SHIP_TYPE = "SHIP_LIGHT_HAULER";
-
-type TeamExpansionType = "MINER" | "SIPHON";
-
-type TeamExpansionStatus = {
-  teamType: TeamExpansionType;
-  maxTeams: number;
-  teamCount: number;
-  fullTeamCount: number;
-  unfilledTeamCount: number;
-  missingProducers: number;
-  missingHaulers: number;
-  saturated: boolean;
-};
 
 interface TryPurchaseNextShipParams {
   ctx: TickContext;
@@ -148,85 +121,6 @@ function isCommandShipyardIntelTask(task: ReturnType<typeof getFleetTask> | null
   }
 }
 
-function summarizeTeamExpansionStatus(params: {
-  teamType: TeamExpansionType;
-  maxTeams: number;
-  fillStatuses: ReturnType<typeof evaluateTeamFillStatuses>;
-}): TeamExpansionStatus {
-  const { teamType, maxTeams, fillStatuses } = params;
-
-  const teamCount = fillStatuses.length;
-  const fullTeamCount = fillStatuses.filter((status) => status.isFull).length;
-  const unfilledTeamCount = Math.max(0, teamCount - fullTeamCount);
-  const missingProducers = fillStatuses.reduce(
-    (sum, status) => sum + status.missingProducers,
-    0
-  );
-  const missingHaulers = fillStatuses.reduce(
-    (sum, status) => sum + (status.missingHauler ? 1 : 0),
-    0
-  );
-
-  return {
-    teamType,
-    maxTeams,
-    teamCount,
-    fullTeamCount,
-    unfilledTeamCount,
-    missingProducers,
-    missingHaulers,
-    saturated: maxTeams > 0 ? teamCount >= maxTeams : true,
-  };
-}
-
-function isExpansionActionable(status: TeamExpansionStatus): boolean {
-  if (status.maxTeams <= 0) return false;
-  return status.unfilledTeamCount > 0 || !status.saturated;
-}
-
-function chooseNextExpansionTeamType(params: {
-  miner: TeamExpansionStatus;
-  siphon: TeamExpansionStatus;
-}): TeamExpansionType | null {
-  const { miner, siphon } = params;
-
-  const minerActionable = isExpansionActionable(miner);
-  const siphonActionable = isExpansionActionable(siphon);
-
-  if (!minerActionable && !siphonActionable) return null;
-  if (minerActionable && !siphonActionable) return "MINER";
-  if (!minerActionable && siphonActionable) return "SIPHON";
-
-  return miner.fullTeamCount <= siphon.fullTeamCount ? "MINER" : "SIPHON";
-}
-
-function buildPreferredShipTypesForExpansion(params: {
-  status: TeamExpansionStatus;
-  fallbackShipType: string;
-}): string[] {
-  const { status, fallbackShipType } = params;
-  const producerShipType =
-    status.teamType === "MINER"
-      ? MINER_PRODUCER_SHIP_TYPE
-      : SIPHON_PRODUCER_SHIP_TYPE;
-
-  const preferred: string[] = [];
-
-  if (status.unfilledTeamCount > 0) {
-    if (status.missingProducers > 0) {
-      preferred.push(producerShipType);
-    }
-    if (status.missingHaulers > 0) {
-      preferred.push(TEAM_HAULER_SHIP_TYPE);
-    }
-  } else if (!status.saturated) {
-    preferred.push(producerShipType);
-  }
-
-  preferred.push(fallbackShipType);
-  return [...new Set(preferred)];
-}
-
 function resolveFallbackShipType(
   automatedShipCount: number,
   purchasePriority: string[] = DEFAULT_PURCHASE_PRIORITY
@@ -235,7 +129,7 @@ function resolveFallbackShipType(
   if (indexed) return indexed;
 
   return (
-    purchasePriority[purchasePriority.length - 1] ?? MINER_PRODUCER_SHIP_TYPE
+    purchasePriority[purchasePriority.length - 1] ?? "SHIP_MINING_DRONE"
   );
 }
 
@@ -424,78 +318,8 @@ export async function tryPurchaseNextShip({
 
   const shipyardIntelRoute = buildShipyardIntelRoute(shipyardWaypoints);
 
-  const minerTeams = getFleetTeamsBySystem(commandFrigate.nav.systemSymbol, "MINER");
-  const siphonTeams = getFleetTeamsBySystem(commandFrigate.nav.systemSymbol, "SIPHON");
-
-  const minerTeamMembers = minerTeams.flatMap((team) => getFleetTeamMembers(team.id));
-  const siphonTeamMembers = siphonTeams.flatMap((team) => getFleetTeamMembers(team.id));
-
-  const minerFillStatuses = evaluateTeamFillStatuses({
-    teams: minerTeams,
-    members: minerTeamMembers,
-    producersPerTeamTarget: ctx.settings.fleet.producersPerTeamTarget,
-  });
-  const siphonFillStatuses = evaluateTeamFillStatuses({
-    teams: siphonTeams,
-    members: siphonTeamMembers,
-    producersPerTeamTarget: ctx.settings.fleet.producersPerTeamTarget,
-  });
-
-  const geographicMinerMax = countMinerTeamBaseSlots(waypoints);
-  const configuredMinerMax = ctx.settings.fleet.maxMinerTeams;
-  const maxMinerTeams =
-    configuredMinerMax !== null
-      ? Math.min(configuredMinerMax, geographicMinerMax)
-      : geographicMinerMax;
-
-  const geographicSiphonMax = rankSiphonTeamBaseCandidates({
-    waypoints,
-    resetDate: ctx.resetDate,
-    contractDestinationWaypoints: new Set<string>(),
-  }).length;
-  const configuredSiphonMax = ctx.settings.fleet.maxSiphonTeams;
-  const earlyPhaseCap = ctx.settings.fleet.maxSiphonTeamsEarlyPhase;
-  const maxSiphonTeams =
-    phase === "MATURE"
-      ? (configuredSiphonMax !== null
-          ? Math.min(configuredSiphonMax, geographicSiphonMax)
-          : geographicSiphonMax)
-      : Math.min(earlyPhaseCap, geographicSiphonMax);
-
-  // Respect master strategy toggles.
-  const effectiveMinerMax = ctx.settings.fleet.minerTeamsEnabled ? maxMinerTeams : 0;
-  const effectiveSiphonMax = ctx.settings.fleet.siphonTeamsEnabled ? maxSiphonTeams : 0;
-
-  const minerExpansionStatus = summarizeTeamExpansionStatus({
-    teamType: "MINER",
-    maxTeams: effectiveMinerMax,
-    fillStatuses: minerFillStatuses,
-  });
-  const siphonExpansionStatus = summarizeTeamExpansionStatus({
-    teamType: "SIPHON",
-    maxTeams: effectiveSiphonMax,
-    fillStatuses: siphonFillStatuses,
-  });
-
-  const nextExpansionType = chooseNextExpansionTeamType({
-    miner: minerExpansionStatus,
-    siphon: siphonExpansionStatus,
-  });
-  const targetedExpansionStatus =
-    nextExpansionType === "MINER"
-      ? minerExpansionStatus
-      : nextExpansionType === "SIPHON"
-      ? siphonExpansionStatus
-      : null;
-  const preferredShipTypes = targetedExpansionStatus
-    ? buildPreferredShipTypesForExpansion({
-        status: targetedExpansionStatus,
-        fallbackShipType,
-      })
-    : [fallbackShipType];
-
-  // Trade-mode purchase priority: when trading is enabled and mining is off,
-  // prefer SHIP_PROBE (until all markets are covered) then SHIP_LIGHT_HAULER.
+  // Trade-mode purchase priority: when trading is enabled, prefer SHIP_PROBE
+  // (until all markets are covered) then SHIP_LIGHT_HAULER.
   const tradeModePreferred = buildTradeModePreferredShipTypes({
     ctx,
     waypoints,
@@ -503,7 +327,53 @@ export async function tryPurchaseNextShip({
     fallbackShipType,
     automatedShips,
   });
-  const effectivePreferredShipTypes = tradeModePreferred ?? preferredShipTypes;
+  const effectivePreferredShipTypes = tradeModePreferred ?? [fallbackShipType];
+
+  // ── Per-system trader cap ─────────────────────────────────────────────────
+  // Only enforced in trade mode (traderTeamsEnabled).
+  // maxTraderShips specifically governs trading fleets.
+  //
+  // "Trader" = any trader-eligible ship in COMMAND's current system, excluding
+  // COMMAND itself. Counts both SHUTTLEs and HAULERs already purchased.
+  // When at cap: strip all trader-type ships from the candidate list and keep
+  // only SHIP_PROBE purchases so sentinel coverage stays current.
+  // When the filtered list is empty (probes also saturated): bail out entirely.
+  const inTradeMode = tradeModePreferred !== null;
+  let resolvedPreferredShipTypes = effectivePreferredShipTypes;
+
+  if (inTradeMode) {
+    const systemSymbol = commandFrigate.nav.systemSymbol;
+    const sysSettings = getEffectiveSettings(ctx.settings, systemSymbol);
+    const traderCap = sysSettings.trading.maxTraderShips;
+
+    const tradersInSystem = ships.filter(
+      (s) =>
+        automatedSymbols.has(s.symbol) &&
+        s.nav.systemSymbol === systemSymbol &&
+        s.symbol !== commandFrigate.symbol &&
+        isTraderEligible(s)
+    ).length;
+
+    if (tradersInSystem >= traderCap) {
+      // At cap — probe purchases still allowed, all trader types removed
+      resolvedPreferredShipTypes = effectivePreferredShipTypes.filter(
+        (type) => type === "SHIP_PROBE"
+      );
+
+      orchestratorLogger.info("Trader cap reached — restricting purchases to probes only", {
+        shipSymbol: commandFrigate.symbol,
+        systemSymbol,
+        tradersInSystem,
+        traderCap,
+        probeTypesRemaining: resolvedPreferredShipTypes.length,
+      });
+
+      if (resolvedPreferredShipTypes.length === 0) {
+        // Probes also saturated — nothing to buy this tick
+        return;
+      }
+    }
+  }
 
   const client = createApiClient(ctx.token);
   const { data: agentData, error: agentErr } = await client.GET("/my/agent");
@@ -538,7 +408,7 @@ export async function tryPurchaseNextShip({
   }
 
   const resolvedPurchase = resolvePurchaseTargetFromKnownShipyards({
-    preferredShipTypes: effectivePreferredShipTypes,
+    preferredShipTypes: resolvedPreferredShipTypes,
     shipyardWaypoints,
     listingsByWaypoint,
     shipX: commandFrigate.nav.route.destination.x,
@@ -620,7 +490,6 @@ export async function tryPurchaseNextShip({
       taskType: "PURCHASE",
       shipType: resolvedPurchase.shipType,
       targetWaypoint: resolvedPurchase.targetShipyard,
-      expansionTarget: nextExpansionType ?? "FALLBACK_PRIORITY",
       preferredShipTypes: effectivePreferredShipTypes,
       purchasePrice: resolvedPurchase.purchasePrice,
     });
@@ -651,7 +520,6 @@ export async function tryPurchaseNextShip({
     taskType: "PURCHASE",
     shipType: resolvedPurchase.shipType,
     targetWaypoint: resolvedPurchase.targetShipyard,
-    expansionTarget: nextExpansionType ?? "FALLBACK_PRIORITY",
     preferredShipTypes: effectivePreferredShipTypes,
     purchasePrice: resolvedPurchase.purchasePrice,
   });
@@ -662,9 +530,6 @@ export const __test_only = {
   buildShipyardIntelRoute,
   shouldAssignCommandShipyardIntel,
   isCommandShipyardIntelTask,
-  summarizeTeamExpansionStatus,
-  chooseNextExpansionTeamType,
-  buildPreferredShipTypesForExpansion,
   resolveFallbackShipType,
   resolvePurchaseTargetWithPrice,
   resolvePurchaseTargetFromKnownShipyards,
@@ -715,21 +580,10 @@ const TRADE_SHUTTLE_SHIP_TYPE = "SHIP_LIGHT_SHUTTLE";
 const TRADE_HAULER_SHIP_TYPE = "SHIP_LIGHT_HAULER";
 
 /**
- * Number of SHUTTLE traders to buy in trade mode before switching to HAULERs.
- *
- * SHUTTLEs (~72k cr) cost ~1/3 of a LIGHT_HAULER (~244k cr). Three of them get
- * traders on the field fast during early BOOTSTRAP while saving for the first
- * proper HAULER. Once this many SHUTTLEs exist in the fleet, the priority
- * switches to LIGHT_HAULERs. Three also satisfies the expansion trigger threshold
- * (3 SHUTTLEs on TRADE = COMMAND is free to leave).
- */
-const TRADE_MODE_SHUTTLE_TARGET = 3;
-
-/**
- * When trade mode is active (traderTeamsEnabled && !minerTeamsEnabled), return
+ * When trade mode is active (traderTeamsEnabled), return
  * a purchase priority list that:
  *  1. Puts probes first until all market/shipyard waypoints are covered.
- *  2. Buys SHUTTLE traders up to TRADE_MODE_SHUTTLE_TARGET for fast early income.
+ *  2. Buys SHUTTLE traders up to `haulerTransitionAt` for fast early income.
  *  3. Then buys LIGHT_HAULERs for larger cargo runs.
  *
  * Probe saturation includes both MARKETPLACE and SHIPYARD waypoints so that
@@ -749,7 +603,6 @@ function buildTradeModePreferredShipTypes(params: {
   const { ctx, waypoints, systemSymbol, fallbackShipType, automatedShips } = params;
 
   if (!ctx.settings.fleet.traderTeamsEnabled) return null;
-  if (ctx.settings.fleet.minerTeamsEnabled) return null;
 
   // Count all waypoints that need a probe: marketplaces for trade route
   // scoring, and shipyards (even without a marketplace) for purchase intel.
@@ -769,7 +622,7 @@ function buildTradeModePreferredShipTypes(params: {
     (s) => s.registration.role !== "COMMAND" && s.frame.symbol === "FRAME_SHUTTLE"
   ).length;
 
-  if (shuttleCount < TRADE_MODE_SHUTTLE_TARGET) {
+  if (shuttleCount < ctx.settings.purchase.haulerTransitionAt) {
     // Still building the cheap early-trader pool — prefer SHUTTLEs.
     return [TRADE_SHUTTLE_SHIP_TYPE, TRADE_HAULER_SHIP_TYPE, fallbackShipType];
   }

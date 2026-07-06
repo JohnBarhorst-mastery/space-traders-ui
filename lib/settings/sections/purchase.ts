@@ -22,13 +22,21 @@ export interface PurchaseSettings {
    * sequence as credits allow. Each entry is expanded to `count` individual
    * purchases before the next entry is considered.
    *
-   * Example: [{shipType:"SHIP_MINING_DRONE", count:3}, {shipType:"SHIP_LIGHT_HAULER", count:1}]
-   * → buy 3 drones, then 1 hauler, then repeat from the last entry.
+   * In trade mode (traderTeamsEnabled, no miners), this list is overridden
+   * by the dynamic trade-mode priority: probes first, then shuttles up to
+   * haulerTransitionAt, then haulers indefinitely.
+   *
+   * Example: [{shipType:"SHIP_LIGHT_SHUTTLE", count:3}, {shipType:"SHIP_LIGHT_HAULER", count:1}]
    */
   priority: PurchaseEntry[];
   /**
-   * Number of dedicated producer ships (MINER or SIPHONER, excluding COMMAND)
-   * required before leaving BOOTSTRAP phase.
+   * Number of SHUTTLE-class traders (FRAME_SHUTTLE, role TRADER) required before
+   * the orchestrator leaves BOOTSTRAP phase and begins buying haulers.
+   *
+   * This is also the expansion trigger threshold — COMMAND will not depart on
+   * an ESTABLISH_SYSTEM mission until this many shuttles are actively trading.
+   *
+   * Default: 3.
    */
   haulerTransitionAt: number;
   /**
@@ -40,14 +48,10 @@ export interface PurchaseSettings {
 
 export const PURCHASE_DEFAULTS: PurchaseSettings = {
   priority: [
-    { shipType: "SHIP_MINING_DRONE", count: 3 },
-    { shipType: "SHIP_LIGHT_SHUTTLE", count: 3 }, // cheap early traders — revenue before HAULER threshold
+    { shipType: "SHIP_LIGHT_SHUTTLE", count: 3 },
     { shipType: "SHIP_LIGHT_HAULER", count: 1 },
-    { shipType: "SHIP_MINING_DRONE", count: 1 },
-    { shipType: "SHIP_SURVEYOR", count: 1 },
-    { shipType: "SHIP_SIPHON_DRONE", count: 1 },
   ],
-  haulerTransitionAt: 5,
+  haulerTransitionAt: 3,
   maturePhaseAt: 12,
 };
 
@@ -55,7 +59,7 @@ export const PURCHASE_DEFAULTS: PurchaseSettings = {
  * Expand the `PurchaseEntry[]` priority list into a flat `string[]` array
  * compatible with the existing fleet-config `PURCHASE_PRIORITY` contract.
  *
- * Example: [{shipType:"SHIP_MINING_DRONE", count:3}] → ["SHIP_MINING_DRONE","SHIP_MINING_DRONE","SHIP_MINING_DRONE"]
+ * Example: [{shipType:"SHIP_LIGHT_SHUTTLE", count:3}] → ["SHIP_LIGHT_SHUTTLE","SHIP_LIGHT_SHUTTLE","SHIP_LIGHT_SHUTTLE"]
  */
 export function expandPurchasePriority(priority: PurchaseEntry[]): string[] {
   return priority.flatMap((entry) => Array(entry.count).fill(entry.shipType));

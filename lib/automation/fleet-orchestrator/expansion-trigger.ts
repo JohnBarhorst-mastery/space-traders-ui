@@ -53,8 +53,12 @@ export function commandIsAlreadyExpanding(
  * True when the expansion trigger conditions are met:
  *   1. Expansion is enabled in settings.
  *   2. COMMAND is not already expanding.
- *   3. At least `shuttleThreshold` SHUTTLE-frame ships are actively trading
+ *   3. At least `haulerTransitionAt` SHUTTLE-frame ships are actively trading
  *      in the home system (FRAME_SHUTTLE + role TRADER + running TRADE task).
+ *
+ * Uses `purchase.haulerTransitionAt` as the threshold — same value that governs
+ * the BOOTSTRAP → GROWTH phase transition, ensuring expansion fires exactly when
+ * the fleet graduates from bootstrap mode.
  */
 export function isExpansionReady(
   ctx: TickContext,
@@ -64,7 +68,7 @@ export function isExpansionReady(
   if (!ctx.settings.expansion.enabled) return false;
   if (commandIsAlreadyExpanding(ships, automatedSymbols)) return false;
 
-  const threshold = ctx.settings.expansion.shuttleThreshold;
+  const threshold = ctx.settings.purchase.haulerTransitionAt;
 
   // Count SHUTTLE traders actively running a TRADE task
   let activeShuttleTraders = 0;

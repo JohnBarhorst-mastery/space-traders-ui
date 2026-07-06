@@ -17,48 +17,9 @@ import type { AutomationSettings } from "@/lib/settings/types";
  */
 export type ShipRole =
   | "COMMAND"
-  | "MINER"
-  | "SIPHONER"
-  | "HAULER"
-  | "SURVEYOR"
   | "IDLE"
   | "SCOUT"
   | "TRADER";
-
-// ─── Fleet teams ──────────────────────────────────────────────────────────────
-
-export type FleetTeamType = "MINER" | "SIPHON";
-
-export type FleetTeamStatus = "SETUP" | "ACTIVE";
-
-export type FleetTeamMemberRole =
-  | "COMMAND"
-  | "MINER"
-  | "SIPHONER"
-  | "HAULER"
-  | "SCOUT";
-
-export interface FleetTeam {
-  id: number;
-  name: string;
-  type: FleetTeamType;
-  status: FleetTeamStatus;
-  systemSymbol: string;
-  baseMarketWaypoint: string;
-  baseContractWaypoint: string | null;
-  primaryMiningWaypoint: string;
-  createdAt: number;
-  updatedAt: number;
-}
-
-export interface FleetTeamMember {
-  id: number;
-  teamId: number;
-  shipSymbol: string;
-  memberRole: FleetTeamMemberRole;
-  createdAt: number;
-  updatedAt: number;
-}
 
 // ─── Fleet task system ────────────────────────────────────────────────────────
 
@@ -67,10 +28,6 @@ export interface FleetTeamMember {
  * medium-horizon objective chosen by role and fleet policy.
  */
 export type FleetTaskType =
-  | "MINE"
-  | "HAUL"
-  | "SIPHON"
-  | "SURVEY"
   | "SELL"
   | "JETTISON"
   | "DELIVER_CONTRACT"
@@ -82,7 +39,7 @@ export type FleetTaskType =
   | "SCAN_MARKET"
   | "PURCHASE"
   | "TRADE"
-  /** Multi-step mission: jump to a new system, chart it, and establish probes + traders. */
+  /** Multi-step mission: jump to a new system, chart it, and establish probes. */
   | "ESTABLISH_SYSTEM";
 
 /**
@@ -101,11 +58,6 @@ export type FleetActionType =
   | "ACQUIRE_PRICING_DATA"
   | "CHART"
   | "JUMP"
-  | "EXTRACT"
-  | "EXTRACT_WITH_SURVEY"
-  | "SURVEY"
-  | "SIPHON"
-  | "REFINE"
   | "BUY"
   | "SELL"
   | "PRICE_CHECK"
@@ -150,104 +102,9 @@ export type FleetTaskStatus =
 // Each task type carries a structured payload stored as JSON in SQLite.
 // The state machine parses task.metadata and casts to the appropriate shape.
 
-export interface SiphonTaskMeta {
-  /** Gas giant waypoint symbol where siphoning will take place. Same system only. */
-  targetWaypoint: string;
-  /**
-   * Specific gas resource to accumulate (e.g. "HYDROCARBON").
-   * Undefined → siphon whatever comes out.
-   */
-  depositSymbol?: string;
-  /** Owning fleet team row id. */
-  teamId?: number;
-  /** Market waypoint where this team unloads/sells. */
-  teamBaseMarket?: string;
-  /** Optional local contract-delivery waypoint for this team. */
-  teamBaseContractWaypoint?: string;
-  /** Assigned hauler ship symbol for handoff mode. */
-  haulerSymbol?: string;
-  /** True when siphoner is full enough and waiting for hauler pickup. */
-  waitingForHauler?: boolean;
-  /** Optional persisted route plan for siphon support legs (e.g. contract delivery). */
-  routeState?: TaskRouteState;
-}
-
-export interface SurveyTaskMeta {
-  /** Asteroid field waypoint to survey at. Same system only. */
-  targetWaypoint: string;
-  /**
-   * Task type to transition to after the survey completes.
-   * Undefined → orchestrator will decide (typically MINE).
-   */
-  returnToTask?: FleetTaskType;
-}
-
-export interface MineTaskMeta {
-  /** Waypoint symbol where extraction will take place. Same system only. */
-  targetWaypoint: string;
-  /** Owning fleet team row id. */
-  teamId?: number;
-  /** Market waypoint where this team unloads/sells. */
-  teamBaseMarket?: string;
-  /** Optional local contract-delivery waypoint for this team. */
-  teamBaseContractWaypoint?: string;
-  /**
-   * Specific trade symbol to accumulate (e.g. "IRON_ORE").
-   * Undefined → extract whatever comes out (highest-value strategy).
-   */
-  depositSymbol?: string;
-  /** When set, stop mining once the contract delivery term is satisfied. */
-  contractId?: string;
-  /**
-   * When set (alongside contractId), navigate here and deliver after cargo
-   * is full or the contract quantity is reached.
-   */
-  deliverWaypoint?: string;
-  /** Assigned hauler ship symbol for handoff mode. */
-  haulerSymbol?: string;
-  /** True when miner is full enough and waiting for hauler pickup. */
-  waitingForHauler?: boolean;
-}
-
-export interface HaulTaskMeta {
-  /** Asteroid waypoint where assigned miners are extracting. */
-  miningWaypoint: string;
-  /** Market waypoint where hauler sells collected cargo. */
-  sellMarket: string;
-  /** Owning fleet team row id. */
-  teamId?: number;
-  /** Team base market waypoint (same as sellMarket for miner teams). */
-  teamBaseMarket?: string;
-  /** Optional local contract-delivery waypoint for this team. */
-  teamBaseContractWaypoint?: string;
-  /**
-   * When true, this is a finite haul cycle used for COMMAND fallback.
-   * The task completes after pickup + unload so the orchestrator can re-evaluate
-   * higher-priority command goals (purchase/contracts) on the next tick.
-   */
-  singleRun?: boolean;
-  /** Internal state for single-run command haul lifecycle. */
-  singleRunCollectedCargo?: boolean;
-  /** Optional persisted route plan for current destination leg. */
-  routeState?: TaskRouteState;
-  /**
-   * Whether the last PICKUP_FROM_MINERS tick successfully transferred any cargo.
-   * undefined = no pickup attempt made yet this cycle.
-   * true  = last pass transferred at least one unit (keep collecting).
-   * false = last pass found nothing to collect (proceed to sell if cargo present).
-   */
-  lastPickupTransferred?: boolean;
-}
-
 export interface SellTaskMeta {
   /** Market waypoint to sell at. Same system only. */
   targetMarket: string;
-  /** Owning fleet team row id. */
-  teamId?: number;
-  /** Team base market waypoint for team-anchored sell tasks. */
-  teamBaseMarket?: string;
-  /** Optional local contract-delivery waypoint for this team. */
-  teamBaseContractWaypoint?: string;
   /**
    * Specific goods to sell. Undefined → sell everything currently in hold
    * (except FUEL, which is kept for travel).
@@ -333,7 +190,7 @@ export interface LegacyScanMarketTaskMeta {
 export interface PurchaseTaskMeta {
   /** Shipyard waypoint to travel to. */
   targetShipyard: string;
-  /** Ship type to purchase (e.g. "SHIP_MINING_DRONE"). */
+  /** Ship type to purchase (e.g. "SHIP_LIGHT_HAULER"). */
   shipType: string;
   /** Optional persisted route plan to the shipyard. */
   routeState?: TaskRouteState;
@@ -425,21 +282,20 @@ export interface TradeTaskMeta {
 /**
  * Steps in the ESTABLISH_SYSTEM mission state machine.
  *
- * NAVIGATE_TO_GATE     — travel to the origin system's jump gate
- * CHECK_ANTIMATTER     — verify ANTIMATTER is stocked at the gate's market
- * ORBIT_GATE           — ensure IN_ORBIT at the gate waypoint
- * JUMP                 — execute the jump (instant; costs 1 ANTIMATTER)
- * WAIT_COOLDOWN        — wait for jump cooldown to clear
- * FETCH_WAYPOINTS      — fetch + cache all waypoints in the new system
- * EXPLORE_AND_CHART    — navigate to waypoints in distance order, charting
- *                        UNCHARTED ones; stop when SHIPYARD + MARKETPLACE found
- * NAVIGATE_TO_SHIPYARD — travel to the discovered shipyard
- * BUY_PROBES           — purchase probes (one per market/shipyard waypoint)
- * DEPLOY_PROBES        — assign ACQUIRE_PRICING_DATA tasks to purchased probes
- * WAIT_FOR_COVERAGE    — wait until probes have fresh data for all markets
- * BUY_TRADERS          — purchase trade ships per expansion settings
- * COMPLETE             — mark system established, apply per-system settings overrides
- * UNINHABITABLE        — no shipyard or no market found after full system chart; abort
+ * NAVIGATE_TO_GATE  — travel to the origin system's jump gate
+ * CHECK_ANTIMATTER  — verify ANTIMATTER is stocked at the gate's market
+ * ORBIT_GATE        — ensure IN_ORBIT at the gate waypoint
+ * JUMP              — execute the jump (instant; costs 1 ANTIMATTER)
+ * WAIT_COOLDOWN     — wait for jump cooldown to clear
+ * FETCH_WAYPOINTS   — fetch + cache all waypoints in the new system
+ * EXPLORE_AND_CHART — navigate to waypoints in distance order, charting
+ *                     UNCHARTED ones; stop when SHIPYARD + MARKETPLACE found
+ * BUY_PROBES        — purchase probes (one per market/shipyard waypoint);
+ *                     no navigation required — purchases are made via API
+ * DEPLOY_PROBES     — assign ACQUIRE_PRICING_DATA tasks to purchased probes
+ * WAIT_FOR_COVERAGE — wait until probes have fresh data for all markets
+ * COMPLETE          — mark system established, apply per-system settings overrides
+ * UNINHABITABLE     — no shipyard or no market found after full system chart; abort
  */
 export type EstablishSystemStep =
   | "NAVIGATE_TO_GATE"
@@ -449,11 +305,9 @@ export type EstablishSystemStep =
   | "WAIT_COOLDOWN"
   | "FETCH_WAYPOINTS"
   | "EXPLORE_AND_CHART"
-  | "NAVIGATE_TO_SHIPYARD"
   | "BUY_PROBES"
   | "DEPLOY_PROBES"
   | "WAIT_FOR_COVERAGE"
-  | "BUY_TRADERS"
   | "COMPLETE"
   | "UNINHABITABLE";
 
@@ -479,8 +333,6 @@ export interface EstablishSystemTaskMeta {
   hasMarket?: boolean;
   /** Probe ship symbols purchased during BUY_PROBES step. */
   purchasedProbes?: string[];
-  /** Trader ship symbols purchased during BUY_TRADERS step. */
-  purchasedTraders?: string[];
   /** Coverage wait start time (ms) — used to timeout WAIT_FOR_COVERAGE. */
   coverageWaitStartMs?: number;
   /** Persisted route state for the current navigation leg. */
@@ -488,10 +340,6 @@ export interface EstablishSystemTaskMeta {
 }
 
 export type FleetTaskMeta =
-  | MineTaskMeta
-  | HaulTaskMeta
-  | SiphonTaskMeta
-  | SurveyTaskMeta
   | SellTaskMeta
   | JettisonTaskMeta
   | DeliverContractMeta

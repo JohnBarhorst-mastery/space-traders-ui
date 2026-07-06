@@ -103,68 +103,8 @@ describe("purchase orchestrator helpers", () => {
     ).toBe(false);
   });
 
-  it("balances expansion target between miner and siphon progress", () => {
-    const miner = __test_only.summarizeTeamExpansionStatus({
-      teamType: "MINER",
-      maxTeams: 3,
-      fillStatuses: [
-        {
-          teamId: 1,
-          producerCount: 2,
-          haulerCount: 1,
-          missingProducers: 0,
-          missingHauler: false,
-          isFull: true,
-        },
-      ],
-    });
-
-    const siphon = __test_only.summarizeTeamExpansionStatus({
-      teamType: "SIPHON",
-      maxTeams: 3,
-      fillStatuses: [
-        {
-          teamId: 2,
-          producerCount: 1,
-          haulerCount: 1,
-          missingProducers: 1,
-          missingHauler: false,
-          isFull: false,
-        },
-      ],
-    });
-
-    expect(
-      __test_only.chooseNextExpansionTeamType({ miner, siphon })
-    ).toBe("SIPHON");
-  });
-
-  it("prioritizes hauler purchases while unfilled teams are missing haulers", () => {
-    const status = __test_only.summarizeTeamExpansionStatus({
-      teamType: "MINER",
-      maxTeams: 2,
-      fillStatuses: [
-        {
-          teamId: 1,
-          producerCount: 2,
-          haulerCount: 0,
-          missingProducers: 0,
-          missingHauler: true,
-          isFull: false,
-        },
-      ],
-    });
-
-    expect(
-      __test_only.buildPreferredShipTypesForExpansion({
-        status,
-        fallbackShipType: "SHIP_MINING_DRONE",
-      })
-    ).toEqual(["SHIP_LIGHT_HAULER", "SHIP_MINING_DRONE"]);
-  });
-
   it("falls back to final purchase priority when fleet outgrows list", () => {
-    expect(__test_only.resolveFallbackShipType(999)).toBe("SHIP_SIPHON_DRONE");
+    expect(__test_only.resolveFallbackShipType(999)).toBe("SHIP_LIGHT_HAULER");
   });
 
   it("uses live listing price for the first available preferred ship", () => {

@@ -51,10 +51,6 @@ const NAV_STATUS_STYLES: Record<ShipNavStatus, string> = {
 
 const ROLE_STYLES: Record<ShipRole, string> = {
   COMMAND: "text-amber-300 bg-amber-300/10 border border-amber-300/20",
-  MINER: "text-blue-400 bg-blue-400/10 border border-blue-400/20",
-  SIPHONER: "text-indigo-400 bg-indigo-400/10 border border-indigo-400/20",
-  HAULER: "text-purple-400 bg-purple-400/10 border border-purple-400/20",
-  SURVEYOR: "text-cyan-400 bg-cyan-400/10 border border-cyan-400/20",
   SCOUT: "text-teal-400 bg-teal-400/10 border border-teal-400/20",
   TRADER: "text-green-400 bg-green-400/10 border border-green-400/20",
   IDLE: "text-zinc-400 bg-zinc-800 border border-zinc-700/50",
@@ -64,18 +60,10 @@ function describeTask(task: FleetTask): string {
   try {
     const meta = JSON.parse(task.metadata) as Record<string, string>;
     switch (task.type) {
-      case "MINE":
-        return `Task: MINE @ ${meta.targetWaypoint}`;
       case "SELL":
         return `Task: SELL @ ${meta.targetMarket}`;
       case "JETTISON":
         return "Task: JETTISON cargo";
-      case "HAUL":
-        return `Task: HAUL ${meta.miningWaypoint} -> ${meta.sellMarket}`;
-      case "SURVEY":
-        return `Task: SURVEY @ ${meta.targetWaypoint}`;
-      case "SIPHON":
-        return `Task: SIPHON @ ${meta.targetWaypoint}`;
       case "ACQUIRE_PRICING_DATA":
       case "SCAN_MARKET":
         return "Task: ACQUIRE_PRICING_DATA";

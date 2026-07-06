@@ -3,32 +3,17 @@ import "server-only";
 import type {
   TickContext,
   ShipRole,
-  MineTaskMeta,
-  SiphonTaskMeta,
-  HaulTaskMeta,
 } from "@/lib/automation/types";
 import {
   IDLE_ESCALATE_TICKS,
   IDLE_ESCALATE_TICKS_SPECIALIZED,
+  IDLE_ESCALATE_TICKS_HAULER_STUCK,
   DEDICATED_HAULER_MIN_CARGO_CAPACITY,
   DEDICATED_HAULER_MIN_FUEL_CAPACITY,
 } from "@/lib/automation/fleet-config";
-import {
-  getBestReachableSellMarket,
-  getKnownSellMarketsForSymbol,
-  isWaypointReachableWithCurrentFuel,
-} from "@/lib/automation/market-intelligence";
-import {
-  canHaulerOperateCruiseLoop,
-  classifyMinerTeamCargo,
-} from "@/lib/automation/tasks/miner-team-policy";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import {
-  createFleetTask,
   getFleetTask,
-  getFleetTasksForShip,
-  assignFleetTask,
-  failFleetTask,
   getShipRoleRow,
   upsertShipRole,
   bumpShipIdleTracking,
@@ -36,27 +21,14 @@ import {
   getAutomatedShips,
   ensureShipRoleDefaults,
   isShipTaskInBackoff,
-  updateFleetTaskMetadata,
 } from "@/lib/db/fleet";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
-import { getSurveysForWaypoint } from "@/lib/db/surveys";
-import { findBestMiningWaypoint } from "@/lib/mining-utils";
 import {
-  hasGasProcessor,
   hasGasSiphon,
   hasMiningLaser,
-  hasSurveyor,
   isTraderEligible,
   isProbe,
 } from "@/lib/ship-capabilities";
-import { calcDistance, calcFuelCost } from "@/lib/nav-estimates";
-import {
-  getFleetTeamById,
-  getFleetTeamMembers,
-  getFleetTeamMembersByShips,
-  getFleetTeamsByIds,
-  updateFleetTeamStatus,
-} from "@/lib/db/fleet-teams";
 import {
   buildPricingDataTargets,
   partitionPricingRoute,
@@ -68,10 +40,6 @@ import {
 import { incrementEvalTickCounter } from "@/lib/automation/fleet-orchestrator/state";
 import { detectPhase } from "@/lib/automation/fleet-orchestrator/phase";
 import {
-  syncMinerTeams,
-  syncSiphonTeams,
-} from "@/lib/automation/fleet-orchestrator/team-sync";
-import {
   checkMaintenance as checkMaintenanceFlow,
 } from "@/lib/automation/fleet-orchestrator/maintenance";
 import {
@@ -79,7 +47,6 @@ import {
 } from "@/lib/automation/fleet-orchestrator/tick-ships";
 import {
   evaluateContracts as evaluateContractsFlow,
-  getContractsSnapshot as getContractsSnapshotFlow,
   getOutstandingContractTermsBySymbol as getOutstandingContractTermsBySymbolFlow,
 } from "@/lib/automation/fleet-orchestrator/contracts";
 import {
@@ -107,21 +74,13 @@ import { getEffectiveSettings } from "@/lib/settings";
 import {
   createAndAssignDeliverContractTask as createAndAssignDeliverContractTaskFlow,
   createAndAssignJettisonTask as createAndAssignJettisonTaskFlow,
-  createAndAssignMineTask as createAndAssignMineTaskFlow,
-  createAndAssignMinerHoldForHaulerTask as createAndAssignMinerHoldForHaulerTaskFlow,
   createAndAssignSellTask as createAndAssignSellTaskFlow,
-  createAndAssignSiphonTask as createAndAssignSiphonTaskFlow,
-  createAndAssignSurveyTask as createAndAssignSurveyTaskFlow,
 } from "@/lib/automation/fleet-orchestrator/task-assigners";
 import type {
-  ContractSnapshot,
   GamePhase,
   IdleReasonCode,
-  MinerCargoDisposition,
-  MinerTeamRoutingContext,
   OutstandingContractTerm,
   Ship,
-  Waypoint,
 } from "@/lib/automation/fleet-orchestrator/types";
 
 export const __test_only = {
@@ -183,10 +142,6 @@ export class FleetOrchestrator {
     return selected;
   }
 
-  private async getContractsSnapshot(): Promise<ContractSnapshot> {
-    return getContractsSnapshotFlow(this.ctx);
-  }
-
   private createTaskAssignerContext() {
     return {
       ctx: this.ctx,
@@ -194,24 +149,7 @@ export class FleetOrchestrator {
     };
   }
 
-  private estimateFuelToWaypoint(ship: Ship, waypoint: Waypoint): number {
-    if (ship.nav.waypointSymbol === waypoint.symbol) return 0;
-    const shipX = ship.nav.route.destination.x;
-    const shipY = ship.nav.route.destination.y;
-    const dist = calcDistance(shipX, shipY, waypoint.x, waypoint.y);
-    return calcFuelCost(dist, ship.nav.flightMode);
-  }
-
-  private canShipReachWaypointWithFuelCapacity(
-    ship: Ship,
-    waypoint: Waypoint,
-    fuelCapacity: number
-  ): boolean {
-    return this.estimateFuelToWaypoint(ship, waypoint) <= fuelCapacity;
-  }
-
   private isDedicatedHaulerShip(ship: Ship, roleHint?: string): boolean {
-    if (roleHint === "HAULER") return true;
     if (hasMiningLaser(ship) || hasGasSiphon(ship)) return false;
     return (
       ship.cargo.capacity >= DEDICATED_HAULER_MIN_CARGO_CAPACITY &&
@@ -219,185 +157,30 @@ export class FleetOrchestrator {
     );
   }
 
-  private hasSiphonCapabilities(ship: Ship): boolean {
-    return hasGasSiphon(ship) && hasGasProcessor(ship);
-  }
-
-  private canShipReachAnyMarketFromWaypoint(
-    ship: Ship,
-    fromWaypointSymbol: string,
-    marketWaypointSymbols: string[]
+  private isTermDeliverableForShip(
+    term: OutstandingContractTerm,
+    ship: Ship
   ): boolean {
-    const waypoints = getCachedSystemWaypoints(ship.nav.systemSymbol, this.ctx.resetDate);
-    if (!waypoints) return false;
-
-    const fromWp = waypoints.find((wp) => wp.symbol === fromWaypointSymbol);
-    if (!fromWp) return false;
-
-    for (const marketSymbol of marketWaypointSymbols) {
-      const marketWp = waypoints.find((wp) => wp.symbol === marketSymbol);
-      if (!marketWp) continue;
-      if (fromWp.symbol === marketWp.symbol) return true;
-
-      const dist = calcDistance(fromWp.x, fromWp.y, marketWp.x, marketWp.y);
-      const fuelRequired = calcFuelCost(dist, ship.nav.flightMode);
-      if (fuelRequired <= ship.fuel.capacity) return true;
-    }
-
-    return false;
+    const destinationSystem = getSystemFromWaypointSymbol(term.destinationWaypoint);
+    return destinationSystem === ship.nav.systemSymbol;
   }
 
-  private hasAssignedOrAssignableDedicatedHaulerForSymbol(
-    miner: Ship,
-    knownMarketWaypoints: string[],
-    ships: Ship[],
-    automatedSymbols: Set<string>
-  ): boolean {
-    for (const candidate of ships) {
-      if (candidate.symbol === miner.symbol) continue;
-      if (!automatedSymbols.has(candidate.symbol)) continue;
-      if (candidate.nav.systemSymbol !== miner.nav.systemSymbol) continue;
-
-      const roleRow = getShipRoleRow(candidate.symbol);
-      if (!roleRow) continue;
-      if (!this.isDedicatedHaulerShip(candidate, roleRow.role)) continue;
-
-      const canSell = this.canShipReachAnyMarketFromWaypoint(
-        candidate,
-        miner.nav.waypointSymbol,
-        knownMarketWaypoints
-      );
-      if (!canSell) continue;
-
-      if (roleRow.currentTaskId == null) return true;
-
-      const task = getFleetTask(roleRow.currentTaskId);
-      if (!task || task.type !== "HAUL") continue;
-
-      const meta = JSON.parse(task.metadata) as HaulTaskMeta;
-      if (meta.miningWaypoint === miner.nav.waypointSymbol) return true;
-    }
-
-    return false;
-  }
-
-  private decideMinerCargoDisposition(
-    miner: Ship,
-    symbols: string[],
-    ships: Ship[],
-    automatedSymbols: Set<string>,
-    localContractTermsBySymbol: Map<string, OutstandingContractTerm[]>,
-    teamContext?: MinerTeamRoutingContext
-  ): MinerCargoDisposition {
-    if (teamContext?.baseMarketWaypoint) {
-      const policy = classifyMinerTeamCargo({
-        tradeSymbols: symbols,
-        baseMarketWaypoint: teamContext.baseMarketWaypoint,
-        localDeliverableTermsBySymbol: localContractTermsBySymbol,
-        resetDate: this.ctx.resetDate,
-      });
-
-      const selfSellSymbols = [
-        ...policy.refineSellSymbols,
-        ...policy.refineThenSellSymbols,
-        ...policy.sellRawSymbols,
-      ];
-
-      const keepForHaulerSymbols: string[] = [];
-      const holdForHauler = [
-        ...policy.deliverLocalSymbols,
-        ...policy.refineSellSymbols,
-        ...policy.refineThenSellSymbols,
-        ...policy.sellRawSymbols,
-      ];
-
-      for (const symbol of holdForHauler) {
-        const teamMarketWaypoints = [teamContext.baseMarketWaypoint];
-        const knownMarkets = getKnownSellMarketsForSymbol(
-          symbol,
-          miner,
-          this.ctx.resetDate
-        );
-
-        const hasHaulerPath = this.hasAssignedOrAssignableDedicatedHaulerForSymbol(
-          miner,
-          knownMarkets.length > 0
-            ? knownMarkets.map((m) => m.waypointSymbol)
-            : teamMarketWaypoints,
-          ships,
-          automatedSymbols
-        );
-
-        if (hasHaulerPath && !keepForHaulerSymbols.includes(symbol)) {
-          keepForHaulerSymbols.push(symbol);
-        }
-      }
-
-      const filteredSelfSell = selfSellSymbols.filter(
-        (symbol) => !keepForHaulerSymbols.includes(symbol)
-      );
-
-      return {
-        selfSellSymbols: filteredSelfSell,
-        keepForHaulerSymbols,
-        jettisonSymbols: policy.jettisonSymbols,
-      };
-    }
-
-    const selfSellSymbols: string[] = [];
-    const keepForHaulerSymbols: string[] = [];
-    const jettisonSymbols: string[] = [];
-
-    for (const symbol of [...new Set(symbols)]) {
-      const knownMarkets = getKnownSellMarketsForSymbol(
-        symbol,
-        miner,
-        this.ctx.resetDate
-      );
-
-      if (knownMarkets.length === 0) {
-        jettisonSymbols.push(symbol);
-        continue;
-      }
-
-      const reachableNow = knownMarkets.some(
-        (m) => m.fuelRequired <= miner.fuel.current
-      );
-      if (reachableNow) {
-        selfSellSymbols.push(symbol);
-        continue;
-      }
-
-      const hasHaulerPath = this.hasAssignedOrAssignableDedicatedHaulerForSymbol(
-        miner,
-        knownMarkets.map((m) => m.waypointSymbol),
-        ships,
-        automatedSymbols
-      );
-
-      if (hasHaulerPath) {
-        keepForHaulerSymbols.push(symbol);
-      } else {
-        jettisonSymbols.push(symbol);
-      }
-    }
-
-    return {
-      selfSellSymbols,
-      keepForHaulerSymbols,
-      jettisonSymbols,
-    };
-  }
-
-  private createAndAssignMinerHoldForHaulerTask(
+  private buildLocalContractTermsForShip(
     ship: Ship,
-    team?: MinerTeamRoutingContext
-  ): void {
-    createAndAssignMinerHoldForHaulerTaskFlow(
-      this.createTaskAssignerContext(),
-      ship,
-      team
-    );
+    allTermsBySymbol: Map<string, OutstandingContractTerm[]>
+  ): Map<string, OutstandingContractTerm[]> {
+    const local = new Map<string, OutstandingContractTerm[]>();
+
+    for (const [symbol, terms] of allTermsBySymbol.entries()) {
+      const deliverable = terms.filter((term) =>
+        this.isTermDeliverableForShip(term, ship)
+      );
+      if (deliverable.length > 0) {
+        local.set(symbol, deliverable);
+      }
+    }
+
+    return local;
   }
 
   /**
@@ -414,100 +197,12 @@ export class FleetOrchestrator {
     await prewarmWaypointCachesFlow(this.ctx, ships, automatedSymbols);
   }
 
-  private getMinerTeamContextByShip(
-    shipSymbols: string[]
-  ): Map<string, MinerTeamRoutingContext> {
-    const memberships = getFleetTeamMembersByShips(shipSymbols);
-    const teamIds = [...new Set(memberships.map((m) => m.teamId))];
-    const teams = getFleetTeamsByIds(teamIds).filter(
-      (t) => t.type === "MINER" || t.type === "SIPHON"
-    );
-    const teamById = new Map(teams.map((t) => [t.id, t]));
-
-    const byShip = new Map<string, MinerTeamRoutingContext>();
-    for (const member of memberships) {
-      const team = teamById.get(member.teamId);
-      if (!team) continue;
-
-      byShip.set(member.shipSymbol, {
-        teamId: team.id,
-        teamName: team.name,
-        teamType: team.type,
-        teamStatus: team.status,
-        baseMarketWaypoint: team.baseMarketWaypoint,
-        baseContractWaypoint: team.baseContractWaypoint,
-        primaryMiningWaypoint: team.primaryMiningWaypoint,
-      });
-    }
-
-    return byShip;
-  }
-
-  private isTermDeliverableForShip(
-    term: OutstandingContractTerm,
-    ship: Ship,
-    team: MinerTeamRoutingContext | undefined
-  ): boolean {
-    if (team?.baseContractWaypoint) {
-      return term.destinationWaypoint === team.baseContractWaypoint;
-    }
-
-    const destinationSystem = getSystemFromWaypointSymbol(term.destinationWaypoint);
-    return destinationSystem === ship.nav.systemSymbol;
-  }
-
-  private buildLocalContractTermsForShip(
-    ship: Ship,
-    team: MinerTeamRoutingContext | undefined,
-    allTermsBySymbol: Map<string, OutstandingContractTerm[]>
-  ): Map<string, OutstandingContractTerm[]> {
-    const local = new Map<string, OutstandingContractTerm[]>();
-
-    for (const [symbol, terms] of allTermsBySymbol.entries()) {
-      const deliverable = terms.filter((term) =>
-        this.isTermDeliverableForShip(term, ship, team)
-      );
-      if (deliverable.length > 0) {
-        local.set(symbol, deliverable);
-      }
-    }
-
-    return local;
-  }
-
-  /**
-   * Default hauler eligibility:
-   * - automated
-   * - no current task
-   * - no mining laser
-   * - cargo capacity > 0
-   */
-  private isIdleHaulerCandidate(ship: Ship): boolean {
-    if (hasMiningLaser(ship) || this.hasSiphonCapabilities(ship)) return false;
-    return this.isDedicatedHaulerShip(ship);
-  }
-
   async tick(ships: Ship[]): Promise<void> {
     ensureShipRoleDefaults(ships.map((ship) => ship.symbol));
     const automatedSymbols = new Set(getAutomatedShips());
     await this.prewarmWaypointCaches(ships, automatedSymbols);
 
     const commandShip = this.electCommandShip(ships, automatedSymbols);
-
-    await syncMinerTeams({
-      ctx: this.ctx,
-      ships,
-      automatedSymbols,
-      commandShipSymbol: commandShip?.symbol ?? null,
-      getContractsSnapshot: this.getContractsSnapshot.bind(this),
-    });
-    await syncSiphonTeams({
-      ctx: this.ctx,
-      ships,
-      automatedSymbols,
-      commandShipSymbol: commandShip?.symbol ?? null,
-      getContractsSnapshot: this.getContractsSnapshot.bind(this),
-    });
 
     const phase = detectPhase(
       ships,
@@ -542,7 +237,6 @@ export class FleetOrchestrator {
     this.deployProbes(ships);
 
     await this.assignIdleShips(ships);
-    await this.coordinateHaulers(ships);
 
     // Assign trade routes to idle TRADER-eligible ships.
     this.assignTradeRoutes(ships, automatedSymbols);
@@ -561,252 +255,6 @@ export class FleetOrchestrator {
     const evalTickCounter = incrementEvalTickCounter();
     if (evalTickCounter % CONTRACT_EVAL_INTERVAL === 0) {
       await this.evaluateContracts(ships);
-    }
-  }
-
-  /**
-   * Group miners by waypoint and assign one HAUL task per group when possible.
-   * Also annotates miner MINE task metadata with the assigned hauler symbol.
-   */
-  private async coordinateHaulers(ships: Ship[]): Promise<void> {
-    const automatedSymbols = new Set(getAutomatedShips());
-    const shipBySymbol = new Map(ships.map((s) => [s.symbol, s]));
-
-    type ProducerEntry = {
-      ship: Ship;
-      taskId: number;
-      meta: MineTaskMeta | SiphonTaskMeta;
-    };
-    const producersByWaypoint = new Map<string, ProducerEntry[]>();
-
-    // Collect active MINE/SIPHON tasks by target waypoint.
-    for (const ship of ships) {
-      if (!automatedSymbols.has(ship.symbol)) continue;
-
-      const roleRow = getShipRoleRow(ship.symbol);
-      if (
-        (roleRow?.role !== "MINER" && roleRow?.role !== "SIPHONER") ||
-        roleRow.currentTaskId == null
-      ) {
-        continue;
-      }
-
-      const task = getFleetTask(roleRow.currentTaskId);
-      if (!task || (task.type !== "MINE" && task.type !== "SIPHON")) continue;
-
-      const meta = JSON.parse(task.metadata) as MineTaskMeta | SiphonTaskMeta;
-      const list = producersByWaypoint.get(meta.targetWaypoint) ?? [];
-      list.push({ ship, taskId: task.id, meta });
-      producersByWaypoint.set(meta.targetWaypoint, list);
-    }
-
-    if (producersByWaypoint.size === 0) return;
-
-    // Track haulers already on HAUL tasks by mining waypoint.
-    const haulingByWaypoint = new Map<string, string>();
-    const idleHaulers: Ship[] = [];
-
-    const popIdleHauler = (
-      predicate?: (ship: Ship) => boolean
-    ): Ship | undefined => {
-      if (idleHaulers.length === 0) return undefined;
-      const index = predicate
-        ? idleHaulers.findIndex((candidate) => predicate(candidate))
-        : 0;
-      if (index < 0) return undefined;
-      const [selected] = idleHaulers.splice(index, 1);
-      return selected;
-    };
-
-    for (const ship of ships) {
-      if (!automatedSymbols.has(ship.symbol)) continue;
-
-      const roleRow = getShipRoleRow(ship.symbol);
-      if (!roleRow) continue;
-
-      if (roleRow.currentTaskId == null) {
-        if (
-          roleRow.role === "COMMAND" ||
-          roleRow.role === "HAULER" ||
-          this.isIdleHaulerCandidate(ship)
-        ) {
-          idleHaulers.push(ship);
-        }
-        continue;
-      }
-
-      if (roleRow.role !== "HAULER" && roleRow.role !== "COMMAND") continue;
-
-      const task = getFleetTask(roleRow.currentTaskId);
-      if (!task || task.type !== "HAUL") continue;
-
-      const meta = JSON.parse(task.metadata) as HaulTaskMeta;
-      haulingByWaypoint.set(meta.miningWaypoint, ship.symbol);
-    }
-
-    for (const [miningWaypoint, producers] of producersByWaypoint.entries()) {
-      let assignedHauler = haulingByWaypoint.get(miningWaypoint);
-      const producerType =
-        producers.find((entry) => hasGasSiphon(entry.ship)) !== undefined
-          ? "SIPHON"
-          : "MINE";
-
-      const teamForWaypoint = producers
-        .map((entry) => entry.meta.teamId)
-        .find((teamId): teamId is number => typeof teamId === "number");
-      const team =
-        teamForWaypoint !== undefined ? getFleetTeamById(teamForWaypoint) : null;
-      const teamHaulerSymbols = new Set(
-        team
-          ? getFleetTeamMembers(team.id)
-              .filter((member) => member.memberRole === "HAULER")
-              .map((member) => member.shipSymbol)
-          : []
-      );
-      const teamHasPermanentHauler = teamHaulerSymbols.size > 0;
-
-      if (assignedHauler && teamHasPermanentHauler) {
-        const assignedRole = getShipRoleRow(assignedHauler)?.role;
-        if (assignedRole === "COMMAND") {
-          const commandRole = getShipRoleRow(assignedHauler);
-          const commandTask =
-            commandRole?.currentTaskId != null
-              ? getFleetTask(commandRole.currentTaskId)
-              : undefined;
-
-          if (commandTask?.type === "HAUL") {
-            const commandMeta = JSON.parse(commandTask.metadata) as HaulTaskMeta;
-            if (commandMeta.miningWaypoint === miningWaypoint) {
-              const releasedCommandShip = assignedHauler;
-              failFleetTask(commandTask.id);
-              upsertShipRole(assignedHauler, { currentTaskId: null });
-              haulingByWaypoint.delete(miningWaypoint);
-              assignedHauler = undefined;
-
-              orchestratorLogger.info("Released COMMAND haul for team-owned hauler", {
-                shipSymbol: releasedCommandShip,
-                taskId: commandTask.id,
-                taskType: commandTask.type,
-                teamId: team?.id,
-                waypointSymbol: miningWaypoint,
-              });
-            }
-          }
-        }
-      }
-
-      if (!assignedHauler) {
-        const hauler = teamHasPermanentHauler
-          ? popIdleHauler((candidate) => teamHaulerSymbols.has(candidate.symbol))
-          : popIdleHauler(
-              (candidate) => getShipRoleRow(candidate.symbol)?.role !== "COMMAND"
-            ) ?? (producerType !== "SIPHON" ? popIdleHauler() : undefined);
-
-        if (hauler) {
-          const waypoints =
-            getCachedSystemWaypoints(hauler.nav.systemSymbol, this.ctx.resetDate) ?? [];
-
-          const preferredDeposit = producers.find((m) => m.meta.depositSymbol)?.meta
-            .depositSymbol;
-          const bestMarket = preferredDeposit
-            ? getBestReachableSellMarket(preferredDeposit, hauler, this.ctx.resetDate)
-            : null;
-
-          const fallbackMarket = waypoints.find(
-            (wp) =>
-              wp.traits.some((t) => t.symbol === "MARKETPLACE") &&
-              isWaypointReachableWithCurrentFuel(hauler, wp)
-          );
-
-          if (team) {
-            const teamHasCruiseLoop = canHaulerOperateCruiseLoop({
-              hauler,
-              waypoints,
-              baseMarketWaypoint: team.baseMarketWaypoint,
-              miningWaypoint,
-            });
-
-            if (team.status === "ACTIVE" && !teamHasCruiseLoop) {
-              updateFleetTeamStatus(team.id, "SETUP");
-              continue;
-            }
-          }
-
-          const sellMarket =
-            (team?.baseMarketWaypoint ?? null) ??
-            bestMarket?.waypointSymbol ??
-            fallbackMarket?.symbol;
-
-          if (sellMarket) {
-            const haulerCanCruiseLoop = canHaulerOperateCruiseLoop({
-              hauler,
-              waypoints,
-              baseMarketWaypoint: sellMarket,
-              miningWaypoint,
-            });
-
-            if (!haulerCanCruiseLoop && team?.status === "ACTIVE") {
-              continue;
-            }
-
-            const isCommandShip = getShipRoleRow(hauler.symbol)?.role === "COMMAND";
-            const haulMeta: HaulTaskMeta = {
-              miningWaypoint,
-              sellMarket,
-              teamId: team?.id,
-              teamBaseMarket: sellMarket,
-              teamBaseContractWaypoint: team?.baseContractWaypoint ?? undefined,
-              singleRun: isCommandShip,
-            };
-            const haulTask = createFleetTask({
-              type: "HAUL",
-              metadata: haulMeta,
-            });
-            assignFleetTask(haulTask.id, hauler.symbol);
-            upsertShipRole(hauler.symbol, {
-              role: this.getRoleForAssignment(hauler.symbol, "HAULER"),
-              currentTaskId: haulTask.id,
-            });
-
-            assignedHauler = hauler.symbol;
-            haulingByWaypoint.set(miningWaypoint, assignedHauler);
-
-            orchestratorLogger.info("Assigned HAUL task", {
-              shipSymbol: hauler.symbol,
-              taskId: haulTask.id,
-              taskType: "HAUL",
-              producerType,
-              waypointSymbol: miningWaypoint,
-              targetMarket: sellMarket,
-            });
-          }
-        } else if (teamHasPermanentHauler) {
-          continue;
-        }
-      }
-
-      if (!assignedHauler) continue;
-
-      // Annotate producers with assigned hauler for handoff mode.
-      for (const producer of producers) {
-        if (producer.meta.haulerSymbol === assignedHauler) continue;
-
-        updateFleetTaskMetadata(producer.taskId, {
-          ...producer.meta,
-          haulerSymbol: assignedHauler,
-          waitingForHauler: producer.meta.waitingForHauler ?? false,
-        });
-
-        const producerShip = shipBySymbol.get(producer.ship.symbol);
-        if (producerShip) {
-          orchestratorLogger.info("Linked producer to hauler", {
-            shipSymbol: producerShip.symbol,
-            haulerSymbol: assignedHauler,
-            producerType,
-            waypointSymbol: miningWaypoint,
-          });
-        }
-      }
     }
   }
 
@@ -834,7 +282,6 @@ export class FleetOrchestrator {
     );
 
     await this.assignIdleShips(ships);
-    await this.coordinateHaulers(ships);
 
     // Assign trade routes to idle TRADER-eligible ships.
     this.assignTradeRoutes(ships, automatedSymbols);
@@ -1015,15 +462,11 @@ export class FleetOrchestrator {
    * Assignment priority:
    *   1. If ship has contract cargo with outstanding terms → DELIVER_CONTRACT
    *   2. If ship has other cargo → SELL task (fallback to JETTISON when no market)
-   *   3. If ship has empty cargo + mining laser → MINE task (MINER role)
-   *   4. Otherwise → IDLE (no assignment)
+   *   3. Otherwise → IDLE (no assignment)
    */
   private async assignIdleShips(ships: Ship[]): Promise<void> {
     const automatedSymbols = new Set(getAutomatedShips());
     const contractTermsBySymbol = await this.getOutstandingContractTermsBySymbol();
-    const teamContextByShip = this.getMinerTeamContextByShip(
-      ships.map((ship) => ship.symbol)
-    );
 
     for (const ship of ships) {
       if (!automatedSymbols.has(ship.symbol)) continue;
@@ -1032,15 +475,8 @@ export class FleetOrchestrator {
       // Use loose inequality so both null and undefined are treated as "no task".
       if (roleRow?.currentTaskId != null) continue;
 
-      const teamContext = teamContextByShip.get(ship.symbol);
-      const scopedTeamContext =
-        teamContext?.teamType === "MINER" || teamContext?.teamType === "SIPHON"
-          ? teamContext
-          : undefined;
-
       const localContractTermsBySymbol = this.buildLocalContractTermsForShip(
         ship,
-        scopedTeamContext,
         contractTermsBySymbol
       );
 
@@ -1048,11 +484,6 @@ export class FleetOrchestrator {
 
       const prevIdleTicks = roleRow?.idleTicks ?? 0;
       const isCommandShip = roleRow?.role === "COMMAND";
-
-      const systemSymbol = ship.nav.systemSymbol;
-      const shipX = ship.nav.route.destination.x;
-      const shipY = ship.nav.route.destination.y;
-      const waypoints = getCachedSystemWaypoints(systemSymbol, this.ctx.resetDate);
 
       const nonFuelCargo = ship.cargo.inventory.filter(
         (item) => item.symbol !== "FUEL"
@@ -1107,57 +538,6 @@ export class FleetOrchestrator {
       }
 
       if (nonFuelCargo.length > 0) {
-        const isMiner = hasMiningLaser(ship);
-        const isSiphoner = this.hasSiphonCapabilities(ship);
-        if ((isMiner || isSiphoner) && ship.cargo.units >= ship.cargo.capacity) {
-          const disposition = this.decideMinerCargoDisposition(
-            ship,
-            cargoSymbols,
-            ships,
-            automatedSymbols,
-            localContractTermsBySymbol,
-            scopedTeamContext
-          );
-
-          if (disposition.jettisonSymbols.length > 0) {
-            await this.createAndAssignJettisonTask(
-              ship,
-              disposition.jettisonSymbols,
-              localContractTermsBySymbol
-            );
-            clearShipIdleTracking(ship.symbol);
-            continue;
-          }
-
-          if (disposition.selfSellSymbols.length > 0) {
-            const assignmentKey = buildSellFailureKey(disposition.selfSellSymbols);
-            if (isShipTaskInBackoff(ship.symbol, assignmentKey)) {
-              await this.handleIdleShip(ship, prevIdleTicks, "TASK_BACKOFF");
-              continue;
-            }
-
-            const assignedSell = await this.createAndAssignSellTask(
-              ship,
-              disposition.selfSellSymbols,
-              localContractTermsBySymbol
-            );
-            const nowHasTask =
-              assignedSell && getShipRoleRow(ship.symbol)?.currentTaskId != null;
-            if (nowHasTask) {
-              clearShipIdleTracking(ship.symbol);
-            } else {
-              await this.handleIdleShip(ship, prevIdleTicks, "TASK_BACKOFF");
-            }
-            continue;
-          }
-
-          if (disposition.keepForHaulerSymbols.length > 0) {
-            this.createAndAssignMinerHoldForHaulerTask(ship, scopedTeamContext);
-            clearShipIdleTracking(ship.symbol);
-            continue;
-          }
-        }
-
         const assignmentKey = buildSellFailureKey(cargoSymbols);
         if (isShipTaskInBackoff(ship.symbol, assignmentKey)) {
           await this.handleIdleShip(ship, prevIdleTicks, "TASK_BACKOFF");
@@ -1176,108 +556,6 @@ export class FleetOrchestrator {
           clearShipIdleTracking(ship.symbol);
         } else {
           await this.handleIdleShip(ship, prevIdleTicks, "TASK_BACKOFF");
-        }
-      } else if (hasMiningLaser(ship)) {
-        if (isCommandShip) {
-          // COMMAND is trader-eligible despite the mining laser (weaponry is
-          // ignored for COMMAND). If we reach here it means assignTradeRoutes
-          // ran upstream this tick but found no viable routes yet (probe
-          // coverage is still warming up). Stay idle; routes will appear once
-          // probes have collected fresh snapshots.
-          const reason = this.ctx.settings.fleet.traderTeamsEnabled
-            ? "WAITING_FOR_TRADE_ROUTES"
-            : "NO_ASSIGNMENT";
-          await this.handleIdleShip(ship, prevIdleTicks, reason);
-          continue;
-        }
-
-        // Empty hold with a mining laser — go mine (or survey first if needed).
-        if (waypoints) {
-          if (hasSurveyor(ship)) {
-            // If this ship can also survey, check whether the best mining
-            // waypoint has enough live surveys before assigning MINE.
-            const targetWp = findBestMiningWaypoint(waypoints, "", shipX, shipY);
-            if (targetWp) {
-              const liveSurveys = getSurveysForWaypoint(targetWp.symbol);
-              if (liveSurveys.length < 2) {
-                // Fewer than 2 live surveys — do a SURVEY pass first.
-                await this.createAndAssignSurveyTask(ship, targetWp.symbol);
-                clearShipIdleTracking(ship.symbol);
-              } else {
-                  const assigned = await this.createAndAssignMineTask(
-                    ship,
-                    waypoints,
-                    shipX,
-                    shipY,
-                    scopedTeamContext?.teamType === "MINER"
-                      ? scopedTeamContext
-                      : undefined
-                  );
-                if (assigned) {
-                  clearShipIdleTracking(ship.symbol);
-                } else {
-                  await this.handleIdleShip(ship, prevIdleTicks, "NO_MINABLE_WAYPOINT");
-                }
-              }
-            } else {
-              // No extractable waypoint at all — fall through to MINE (will IDLE).
-              const assigned = await this.createAndAssignMineTask(
-                ship,
-                waypoints,
-                shipX,
-                shipY,
-                scopedTeamContext?.teamType === "MINER"
-                  ? scopedTeamContext
-                  : undefined
-              );
-              if (assigned) {
-                clearShipIdleTracking(ship.symbol);
-              } else {
-                await this.handleIdleShip(ship, prevIdleTicks, "NO_MINABLE_WAYPOINT");
-              }
-            }
-          } else {
-            const assigned = await this.createAndAssignMineTask(
-              ship,
-              waypoints,
-              shipX,
-              shipY,
-              scopedTeamContext?.teamType === "MINER"
-                ? scopedTeamContext
-                : undefined
-            );
-            if (assigned) {
-              clearShipIdleTracking(ship.symbol);
-            } else {
-              await this.handleIdleShip(ship, prevIdleTicks, "NO_MINABLE_WAYPOINT");
-            }
-          }
-        } else {
-          await this.handleIdleShip(ship, prevIdleTicks, "NO_WAYPOINT_CACHE");
-        }
-      } else if (this.hasSiphonCapabilities(ship)) {
-        if (isCommandShip) {
-          await this.handleIdleShip(ship, prevIdleTicks, "NO_ASSIGNMENT");
-          continue;
-        }
-
-        if (waypoints) {
-          const assigned = await this.createAndAssignSiphonTask(
-            ship,
-            waypoints,
-            shipX,
-            shipY,
-            scopedTeamContext?.teamType === "SIPHON"
-              ? scopedTeamContext
-              : undefined
-          );
-          if (assigned) {
-            clearShipIdleTracking(ship.symbol);
-          } else {
-            await this.handleIdleShip(ship, prevIdleTicks, "NO_MINABLE_WAYPOINT");
-          }
-        } else {
-          await this.handleIdleShip(ship, prevIdleTicks, "NO_WAYPOINT_CACHE");
         }
       } else {
         if (isCommandShip) {
@@ -1300,8 +578,7 @@ export class FleetOrchestrator {
           continue;
         }
 
-        const isHaulerContext =
-          roleRow?.role === "HAULER" || this.isDedicatedHaulerShip(ship, roleRow?.role);
+        const isHaulerContext = this.isDedicatedHaulerShip(ship, roleRow?.role);
         if (isHaulerContext) {
           await this.handleIdleShip(ship, prevIdleTicks, "HAULER_WAITING_PICKUP");
           continue;
@@ -1311,11 +588,7 @@ export class FleetOrchestrator {
         if (assigned) {
           clearShipIdleTracking(ship.symbol);
         } else {
-          await this.handleIdleShip(
-            ship,
-            prevIdleTicks,
-            isHaulerContext ? "HAULER_WAITING_PICKUP" : "NO_ASSIGNMENT"
-          );
+          await this.handleIdleShip(ship, prevIdleTicks, "NO_ASSIGNMENT");
         }
       }
     }
@@ -1335,10 +608,27 @@ export class FleetOrchestrator {
       ? IDLE_ESCALATE_TICKS_SPECIALIZED
       : IDLE_ESCALATE_TICKS;
     const nextIdleTicks = prevIdleTicks + 1;
-    const isHaulerContext =
-      currentRole === "HAULER" || this.isDedicatedHaulerShip(ship, currentRole);
+    const isHaulerContext = this.isDedicatedHaulerShip(ship, currentRole);
 
     if (!isHaulerContext && currentRole !== "COMMAND" && nextIdleTicks >= threshold) {
+      const assigned = await this.assignScoutFallbackTask(ship, currentRole);
+      if (assigned) {
+        clearShipIdleTracking(ship.symbol);
+        return;
+      }
+    }
+
+    // Stuck-hauler escalation: a large-cargo ship that has found no profitable
+    // trade routes from its current position for an extended period is treated as
+    // stranded. Reposition it via a pricing-data circuit — the nearest-neighbor
+    // route will navigate it toward populated markets where routes exist.
+    // currentRole is "IDLE" by this point so the scout-fallback role guard
+    // won't block it.
+    if (
+      isHaulerContext &&
+      reason === "HAULER_WAITING_PICKUP" &&
+      nextIdleTicks >= IDLE_ESCALATE_TICKS_HAULER_STUCK
+    ) {
       const assigned = await this.assignScoutFallbackTask(ship, currentRole);
       if (assigned) {
         clearShipIdleTracking(ship.symbol);
@@ -1379,61 +669,6 @@ export class FleetOrchestrator {
       ship,
       cargoSymbols,
       contractTermsBySymbol
-    );
-  }
-
-  // ─── Task creation helpers ─────────────────────────────────────────────────
-
-  /**
-   * Create and assign a MINE task for the most valuable known deposit.
-   * Falls back to any asteroid if no market data is available yet.
-   */
-  private async createAndAssignMineTask(
-    ship: Ship,
-    waypoints: Waypoint[],
-    shipX: number,
-    shipY: number,
-    team?: MinerTeamRoutingContext
-  ): Promise<boolean> {
-    return createAndAssignMineTaskFlow(
-      this.createTaskAssignerContext(),
-      ship,
-      waypoints,
-      shipX,
-      shipY,
-      team
-    );
-  }
-
-  private async createAndAssignSiphonTask(
-    ship: Ship,
-    waypoints: Waypoint[],
-    shipX: number,
-    shipY: number,
-    team?: MinerTeamRoutingContext
-  ): Promise<boolean> {
-    return createAndAssignSiphonTaskFlow(
-      this.createTaskAssignerContext(),
-      ship,
-      waypoints,
-      shipX,
-      shipY,
-      team
-    );
-  }
-
-  /**
-   * Create and assign a SURVEY task at the given waypoint.
-   * After the survey completes the state machine transitions back to MINE.
-   */
-  private async createAndAssignSurveyTask(
-    ship: Ship,
-    targetWaypoint: string
-  ): Promise<void> {
-    await createAndAssignSurveyTaskFlow(
-      this.createTaskAssignerContext(),
-      ship,
-      targetWaypoint
     );
   }
 

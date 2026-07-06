@@ -14,14 +14,9 @@ import type { AcquirePricingDataTaskMeta } from "@/lib/automation/types";
 
 const orchestratorLogger = createAutomationLogger("orchestrator");
 
-// Only non-producer roles can be repurposed as scouts. MINER and SIPHONER ships
-// must never be assigned ACQUIRE_PRICING_DATA — they have dedicated mining tasks
-// and falling back to scout work indicates a misconfiguration, not a normal idle.
-const ASSIGNABLE_SCOUT_ROLES: ShipRole[] = [
-  "SURVEYOR",
-  "SCOUT",
-  "COMMAND",
-];
+// Roles that can be repurposed as scouts when no primary work is available.
+// COMMAND ships can do a single-pass pricing circuit between purchases.
+const ASSIGNABLE_SCOUT_ROLES: ShipRole[] = ["SCOUT", "COMMAND"];
 
 interface AssignScoutFallbackTaskParams {
   ctx: TickContext;
@@ -31,32 +26,21 @@ interface AssignScoutFallbackTaskParams {
 
 /**
  * Assign an ACQUIRE_PRICING_DATA task covering the full system route to a
- * single non-producer ship that is idle and has no better work to do.
+ * single non-probe ship that is idle and has no better work to do.
  *
- * This is a last-resort fallback for non-probe ships (e.g. a SURVEYOR with
- * no current assignment). SHIP_PROBE ships are handled exclusively by
+ * This is a last-resort fallback for non-probe ships (e.g. a TRADER with no
+ * current assignment, or a stranded hauler that needs repositioning via the
+ * pricing-data circuit). SHIP_PROBE ships are handled exclusively by
  * deployProbesWithWaypoints — they are permanently stationed one-per-waypoint
  * and should never enter this path.
  *
- * Returns true if a task was assigned, false if the route was empty or the
- * ship is a producer role that must not scout.
+ * Returns true if a task was assigned, false if the route was empty.
  */
 export async function assignScoutFallbackTask({
   ctx,
   ship,
   roleHint,
 }: AssignScoutFallbackTaskParams): Promise<boolean> {
-  // Producers must never fall back to scout work. If a MINER or SIPHONER is
-  // idle it means createAndAssignMineTask / createAndAssignSiphonTask failed —
-  // that should be investigated, not papered over with pricing-data runs.
-  if (
-    roleHint === "HAULER" ||
-    roleHint === "MINER" ||
-    roleHint === "SIPHONER"
-  ) {
-    return false;
-  }
-
   const waypoints = getCachedSystemWaypoints(ship.nav.systemSymbol, ctx.resetDate) ?? [];
   const route = buildPricingDataTargets(waypoints);
 

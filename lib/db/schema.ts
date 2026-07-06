@@ -151,46 +151,6 @@ export const surveys = sqliteTable("surveys", {
 });
 
 /**
- * Fleet teams.
- *
- * Teams model long-lived grouping for orchestrated workflows (starting with
- * MINER teams). A team has a base market and a primary mining waypoint in a
- * single system.
- */
-export const fleetTeams = sqliteTable("fleet_teams", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  /** Human-readable stable name, e.g. MINER_TEAM_1 */
-  name: text("name").notNull(),
-  /** Team kind, currently MINER */
-  type: text("type").notNull(),
-  /** SETUP | ACTIVE */
-  status: text("status").notNull().default("SETUP"),
-  /** Team system scope, e.g. X1-ABCD */
-  systemSymbol: text("system_symbol").notNull(),
-  /** Team base market waypoint */
-  baseMarketWaypoint: text("base_market_waypoint").notNull(),
-  /** Optional local contract-delivery waypoint */
-  baseContractWaypoint: text("base_contract_waypoint"),
-  /** Primary mining waypoint for this team */
-  primaryMiningWaypoint: text("primary_mining_waypoint").notNull(),
-  createdAt: integer("created_at").notNull(),
-  updatedAt: integer("updated_at").notNull(),
-});
-
-/**
- * Team membership map.
- */
-export const fleetTeamMembers = sqliteTable("fleet_team_members", {
-  id: integer("id").primaryKey({ autoIncrement: true }),
-  teamId: integer("team_id").notNull(),
-  shipSymbol: text("ship_symbol").notNull(),
-  /** COMMAND | MINER | HAULER | SCOUT */
-  memberRole: text("member_role").notNull(),
-  createdAt: integer("created_at").notNull(),
-  updatedAt: integer("updated_at").notNull(),
-});
-
-/**
  * Fleet tasks — units of work to be performed by ships.
  *
  * type and status are plain text columns; the CRUD layer always stores valid

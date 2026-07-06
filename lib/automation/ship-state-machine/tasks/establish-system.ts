@@ -44,18 +44,11 @@ import {
   ensureShipStatusAtWaypoint,
   executeTaskRouteStep,
 } from "../shared/navigation";
-import { clearTaskRouteStateIfPresent } from "../shared/route-state";
 import { upsertCachedWaypoint } from "@/lib/db/waypoints";
 
 type Ship = components["schemas"]["Ship"];
-type Waypoint = components["schemas"]["Waypoint"];
 
 const logger = createAutomationLogger("establishSystem");
-
-// ─── Constants ────────────────────────────────────────────────────────────────
-
-/** Max ms to wait for probe market coverage before proceeding anyway. */
-const DEFAULT_COVERAGE_TIMEOUT_MS = 20 * 60 * 1000;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -88,9 +81,13 @@ function persist(
  *
  * State machine overview:
  *   NAVIGATE_TO_GATE → CHECK_ANTIMATTER → ORBIT_GATE → JUMP → WAIT_COOLDOWN
- *   → FETCH_WAYPOINTS → EXPLORE_AND_CHART → NAVIGATE_TO_SHIPYARD
- *   → BUY_PROBES → DEPLOY_PROBES → WAIT_FOR_COVERAGE
- *   → BUY_TRADERS → COMPLETE
+ *   → FETCH_WAYPOINTS → EXPLORE_AND_CHART → BUY_PROBES
+ *   → DEPLOY_PROBES → WAIT_FOR_COVERAGE → COMPLETE
+ *
+ * Probes are purchased directly via the API using the shipyard discovered
+ * during EXPLORE_AND_CHART — COMMAND does not need to be physically present.
+ * Traders in secondary systems are purchased by the home system's purchase
+ * loop once probes are reporting from those shipyards.
  *
  * On viability failure: UNINHABITABLE (task fails gracefully)
  */
@@ -307,7 +304,7 @@ export async function tickEstablishSystem(params: {
           shipyardWaypoint: shipyard?.symbol,
         });
         markSystemEstablishing(meta.targetSystem, shipyard?.symbol);
-        return advance(task.id, meta, "NAVIGATE_TO_SHIPYARD", {
+        return advance(task.id, meta, "BUY_PROBES", {
           shipyardWaypoint: shipyard?.symbol,
           hasMarket: true,
         });
@@ -325,9 +322,9 @@ export async function tickEstablishSystem(params: {
           markSystemUninhabitable(meta.targetSystem);
           return advance(task.id, meta, "UNINHABITABLE");
         }
-        // Viable but somehow didn't early-exit — proceed to shipyard
+        // Viable but somehow didn't early-exit — proceed to buy probes
         const shipyard = pickBestShipyard(allWaypoints);
-        return advance(task.id, meta, "NAVIGATE_TO_SHIPYARD", {
+        return advance(task.id, meta, "BUY_PROBES", {
           shipyardWaypoint: shipyard?.symbol,
           hasMarket: true,
         });
@@ -417,43 +414,15 @@ export async function tickEstablishSystem(params: {
       return "complete";
     }
 
-    // ── NAVIGATE_TO_SHIPYARD ──────────────────────────────────────────────────
-    case "NAVIGATE_TO_SHIPYARD": {
-      const shipyardWp = meta.shipyardWaypoint;
-      if (!shipyardWp) {
-        return { status: "failed", reason: "no shipyard waypoint in task metadata" };
-      }
-
-      if (ship.nav.waypointSymbol === shipyardWp) {
-        return advance(task.id, meta, "BUY_PROBES");
-      }
-
-      const routeStep = await executeTaskRouteStep({
-        ship,
-        client,
-        ctx,
-        taskId: task.id,
-        meta,
-        destinationWaypoint: shipyardWp,
-        taskLabel: "ESTABLISH_SYSTEM:NAVIGATE_TO_SHIPYARD",
-      });
-      if (routeStep === "arrived") {
-        return advance(task.id, meta, "BUY_PROBES");
-      }
-      return routeStep;
-    }
-
     // ── BUY_PROBES ────────────────────────────────────────────────────────────
     case "BUY_PROBES": {
-      // Dock at shipyard
-      if (ship.nav.status !== "DOCKED") {
-        const posture = await ensureShipStatusAtWaypoint({
-          ship, client,
-          targetWaypoint: meta.shipyardWaypoint!,
-          desiredStatus: "DOCKED",
-          taskLabel: "ESTABLISH_SYSTEM:BUY_PROBES",
+      // Ships can be purchased at any shipyard via API without COMMAND being there.
+      if (!meta.shipyardWaypoint) {
+        logger.warn("No shipyard waypoint in meta — skipping probe purchase", {
+          shipSymbol,
+          targetSystem: meta.targetSystem,
         });
-        if (posture !== "arrived") return posture;
+        return advance(task.id, meta, "DEPLOY_PROBES", { purchasedProbes: [] });
       }
 
       // Determine how many probes to buy
@@ -470,63 +439,56 @@ export async function tickEstablishSystem(params: {
           ? probeTargets.length
           : probeCountSetting;
 
-      const purchasedProbes: string[] = [];
-
-      for (let i = 0; i < targetProbeCount; i++) {
-        const { data, error } = await client.POST("/my/ships", {
-          body: {
-            shipType: "SHIP_PROBE",
-            waypointSymbol: meta.shipyardWaypoint!,
-          },
-        });
-
-        if (error) {
-          logger.warn("Failed to buy probe", {
-            shipSymbol,
-            index: i,
-            error: JSON.stringify(error),
-          });
-          break; // Buy as many as we can; proceed with what we have
-        }
-
-        const newShip = data.data.ship;
-        purchasedProbes.push(newShip.symbol);
-
-        // Enable automation for the new probe
-        enableAutomation(newShip.symbol);
-
-        logger.info("Purchased probe", {
-          shipSymbol,
-          newShipSymbol: newShip.symbol,
-          targetSystem: meta.targetSystem,
-          probeIndex: i + 1,
-          totalTarget: targetProbeCount,
-        });
-
-        // Rate limit: avoid buying multiple ships in a single tick
-        break;
-      }
-
-      if (purchasedProbes.length === 0 && (meta.purchasedProbes?.length ?? 0) === 0) {
-        // Can't buy any probes — proceed without them (trade routes will be sparse)
-        logger.warn("Could not purchase any probes — proceeding without probe coverage", {
-          shipSymbol, targetSystem: meta.targetSystem,
-        });
-        return advance(task.id, meta, "BUY_TRADERS");
-      }
-
-      const allProbes = [...(meta.purchasedProbes ?? []), ...purchasedProbes];
+      const allProbes = meta.purchasedProbes ?? [];
       const donebuying =
         probeCountSetting === "all"
           ? allProbes.length >= probeTargets.length
           : allProbes.length >= probeCountSetting;
 
       if (donebuying) {
+        return advance(task.id, meta, "DEPLOY_PROBES");
+      }
+
+      // Purchase one probe per tick directly via API — no navigation required
+      const { data, error } = await client.POST("/my/ships", {
+        body: {
+          shipType: "SHIP_PROBE",
+          waypointSymbol: meta.shipyardWaypoint,
+        },
+      });
+
+      if (error) {
+        logger.warn("Failed to buy probe — proceeding with what was purchased", {
+          shipSymbol,
+          probeIndex: allProbes.length,
+          error: JSON.stringify(error),
+        });
         return advance(task.id, meta, "DEPLOY_PROBES", { purchasedProbes: allProbes });
       }
 
-      // Need more probes — come back next tick for the next purchase
-      return persist(task.id, meta, { purchasedProbes: allProbes });
+      const newShip = data.data.ship;
+      enableAutomation(newShip.symbol);
+
+      logger.info("Purchased probe", {
+        shipSymbol,
+        newShipSymbol: newShip.symbol,
+        targetSystem: meta.targetSystem,
+        probeIndex: allProbes.length + 1,
+        totalTarget: targetProbeCount,
+      });
+
+      const updatedProbes = [...allProbes, newShip.symbol];
+      const nowDone =
+        probeCountSetting === "all"
+          ? updatedProbes.length >= probeTargets.length
+          : updatedProbes.length >= probeCountSetting;
+
+      if (nowDone) {
+        return advance(task.id, meta, "DEPLOY_PROBES", { purchasedProbes: updatedProbes });
+      }
+
+      // Need more probes — persist and come back next tick
+      return persist(task.id, meta, { purchasedProbes: updatedProbes });
     }
 
     // ── DEPLOY_PROBES ─────────────────────────────────────────────────────────
@@ -607,7 +569,7 @@ export async function tickEstablishSystem(params: {
             totalMarkets: marketWaypoints.length,
           });
         }
-        return advance(task.id, meta, "BUY_TRADERS");
+        return advance(task.id, meta, "COMPLETE");
       }
 
       logger.info("Waiting for probe market coverage", {
@@ -620,90 +582,27 @@ export async function tickEstablishSystem(params: {
       return "continue";
     }
 
-    // ── BUY_TRADERS ───────────────────────────────────────────────────────────
-    case "BUY_TRADERS": {
-      if (ship.nav.status !== "DOCKED") {
-        const posture = await ensureShipStatusAtWaypoint({
-          ship, client,
-          targetWaypoint: meta.shipyardWaypoint!,
-          desiredStatus: "DOCKED",
-          taskLabel: "ESTABLISH_SYSTEM:BUY_TRADERS",
-        });
-        if (posture !== "arrived") return posture;
-      }
-
-      const targetTraderCount = ctx.settings.expansion.tradeShipCount;
-      const traderShipType = ctx.settings.expansion.tradeShipType;
-      const purchasedTraders = meta.purchasedTraders ?? [];
-
-      if (purchasedTraders.length >= targetTraderCount) {
-        return advance(task.id, meta, "COMPLETE");
-      }
-
-      const { data, error } = await client.POST("/my/ships", {
-        body: {
-          shipType: traderShipType as components["schemas"]["ShipType"],
-          waypointSymbol: meta.shipyardWaypoint!,
-        },
-      });
-
-      if (error) {
-        logger.warn("Failed to buy trader", {
-          shipSymbol,
-          traderIndex: purchasedTraders.length,
-          traderShipType,
-          error: JSON.stringify(error),
-        });
-        // Proceed with what we have
-        return advance(task.id, meta, "COMPLETE", {
-          purchasedTraders: purchasedTraders,
-        });
-      }
-
-      const newShip = data.data.ship;
-      enableAutomation(newShip.symbol);
-      upsertShipRole(newShip.symbol, { role: "TRADER" });
-
-      logger.info("Purchased trader in new system", {
-        shipSymbol,
-        newShipSymbol: newShip.symbol,
-        targetSystem: meta.targetSystem,
-        traderIndex: purchasedTraders.length + 1,
-        totalTarget: targetTraderCount,
-      });
-
-      const updatedTraders = [...purchasedTraders, newShip.symbol];
-      if (updatedTraders.length >= targetTraderCount) {
-        return advance(task.id, meta, "COMPLETE", { purchasedTraders: updatedTraders });
-      }
-      // Need more traders — persist and come back next tick
-      return persist(task.id, meta, { purchasedTraders: updatedTraders });
-    }
-
     // ── COMPLETE ──────────────────────────────────────────────────────────────
     case "COMPLETE": {
       const probeCount = meta.purchasedProbes?.length ?? 0;
-      const traderCount = meta.purchasedTraders?.length ?? 0;
 
       // Mark in DB
       markSystemEstablished(
         meta.targetSystem,
         meta.shipyardWaypoint ?? "",
         probeCount,
-        traderCount
+        0
       );
 
-      // Apply sensible per-system overrides: trade-only, capped fleet
+      // Apply per-system overrides: probe coverage cap.
+      // maxTraderShips is intentionally omitted so the system inherits the
+      // global setting — traders will be purchased by the home system's
+      // purchase loop once probes are reporting from those shipyards.
       const overrides = {
         ...SYSTEM_OVERRIDE_DEFAULTS,
-        fleetCap: traderCount + probeCount + 2,
-        maxTraderShips: traderCount,
+        fleetCap: probeCount + 2,
         probeCount: probeCount,
         traderTeamsEnabled: true,
-        minerTeamsEnabled: false,
-        purchasePriority: [
-          { shipType: ctx.settings.expansion.tradeShipType, count: traderCount },
-        ],
       };
       updateSettings({
         systemOverrides: {
@@ -715,7 +614,6 @@ export async function tickEstablishSystem(params: {
         shipSymbol,
         targetSystem: meta.targetSystem,
         probeCount,
-        traderCount,
         shipyardWaypoint: meta.shipyardWaypoint,
       });
 

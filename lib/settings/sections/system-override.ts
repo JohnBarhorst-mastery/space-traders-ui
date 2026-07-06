@@ -64,13 +64,6 @@ export interface SystemOverrideSettings {
   traderTeamsEnabled: boolean | null;
 
   /**
-   * Enable or disable miner teams in this system.
-   * null = inherit global fleet.minerTeamsEnabled.
-   * Default: null.
-   */
-  minerTeamsEnabled: boolean | null;
-
-  /**
    * Enable or disable circuit trade mode for this system specifically.
    * null = inherit global trading.circuitModeEnabled.
    * Default: null.
@@ -90,7 +83,6 @@ export const SYSTEM_OVERRIDE_DEFAULTS: SystemOverrideSettings = {
   probeCount: null,
   purchasePriority: null,
   traderTeamsEnabled: null,
-  minerTeamsEnabled: null,
   circuitModeEnabled: null,
 };
 
@@ -123,9 +115,6 @@ export function getEffectiveSettings(
       ...settings.fleet,
       ...(overrides.traderTeamsEnabled !== null
         ? { traderTeamsEnabled: overrides.traderTeamsEnabled }
-        : {}),
-      ...(overrides.minerTeamsEnabled !== null
-        ? { minerTeamsEnabled: overrides.minerTeamsEnabled }
         : {}),
     },
     purchase: {

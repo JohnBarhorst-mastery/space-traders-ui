@@ -10,14 +10,9 @@ import {
   getShipRoleRow,
 } from "@/lib/db/fleet";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
-import type { FleetTask, ShipRole } from "@/lib/automation/types";
+import type { FleetTask } from "@/lib/automation/types";
 import type { components } from "@/lib/api/types";
-import { hasMiningLaser } from "@/lib/ship-capabilities";
 import { ensureAutomationLoopRunning, isAutomationLoopRunning } from "@/lib/automation/automation-loop";
-import {
-  getFleetTeamMembersByShips,
-  getFleetTeamsByIds,
-} from "@/lib/db/fleet-teams";
 
 type Ship = components["schemas"]["Ship"];
 
@@ -87,15 +82,11 @@ function getIdleReason(params: {
     return "idle with cargo (awaiting sell or jettison fallback)";
   }
 
-  if (hasMiningLaser(ship)) {
-    return "idle miner awaiting assignment";
-  }
-
   if (ship.cargo.capacity <= 0) {
-    return "no cargo capacity for hauling";
+    return "no cargo capacity for assignments";
   }
 
-  return "idle hauler candidate awaiting miners";
+  return "idle awaiting trade route assignment";
 }
 
 function describeIdleReasonCode(code: string | null): string | null {
@@ -103,32 +94,15 @@ function describeIdleReasonCode(code: string | null): string | null {
     case "SCOUT_SLEEP":
       return "specialized scout sleep window";
     case "HAULER_WAITING_PICKUP":
-      return "hauler waiting for miner pickup targets";
+      return "large-cargo ship waiting for trade routes";
     case "NO_CARGO_CAPACITY":
       return "no cargo capacity for assignments";
-    case "NO_MINABLE_WAYPOINT":
-      return "no minable waypoint available";
     case "NO_WAYPOINT_CACHE":
       return "waiting for system waypoint cache";
     case "NO_ASSIGNMENT":
       return "no viable assignment this pass";
     case "TASK_BACKOFF":
       return "cooling down after repeated task failures";
-    default:
-      return null;
-  }
-}
-
-function teamMemberRoleToShipRole(
-  memberRole: string | null | undefined
-): ShipRole | null {
-  switch (memberRole) {
-    case "COMMAND":
-    case "MINER":
-    case "SIPHONER":
-    case "HAULER":
-    case "SCOUT":
-      return memberRole;
     default:
       return null;
   }
@@ -157,12 +131,6 @@ export async function GET() {
     ensureShipRoleDefaults(ships.map((ship) => ship.symbol));
     const daemon = getDaemonState();
     const { resetDate } = await getServerResetDate();
-
-    const memberships = getFleetTeamMembersByShips(ships.map((ship) => ship.symbol));
-    const teamIds = [...new Set(memberships.map((m) => m.teamId))];
-    const teams = getFleetTeamsByIds(teamIds);
-    const teamById = new Map(teams.map((team) => [team.id, team]));
-    const memberByShip = new Map(memberships.map((member) => [member.shipSymbol, member]));
 
     const systems = new Set(ships.map((ship) => ship.nav.systemSymbol));
     const hasWaypointCacheBySystem = new Map<string, boolean>();
@@ -199,14 +167,7 @@ export async function GET() {
       const hasWaypointCache =
         hasWaypointCacheBySystem.get(ship.nav.systemSymbol) ?? false;
 
-      const membership = memberByShip.get(ship.symbol);
-      const team = membership ? teamById.get(membership.teamId) : null;
-      const persistedRole = roleRow?.role ?? "IDLE";
-      const memberRole = teamMemberRoleToShipRole(membership?.memberRole ?? null);
-      const automationRole =
-        persistedRole !== "IDLE"
-          ? persistedRole
-          : memberRole ?? persistedRole;
+      const automationRole = roleRow?.role ?? "IDLE";
 
       const computedIdleReason = getIdleReason({
         ship,
@@ -224,14 +185,6 @@ export async function GET() {
         automationEnabled,
         automationRole,
         currentTask,
-        teamId: team?.id ?? null,
-        teamName: team?.name ?? null,
-        teamType: team?.type ?? null,
-        teamStatus: team?.status ?? null,
-        teamMemberRole: membership?.memberRole ?? null,
-        teamBaseMarketWaypoint: team?.baseMarketWaypoint ?? null,
-        teamBaseContractWaypoint: team?.baseContractWaypoint ?? null,
-        teamPrimaryMiningWaypoint: team?.primaryMiningWaypoint ?? null,
         idleTicks,
         idleReasonCode,
         idleSince,

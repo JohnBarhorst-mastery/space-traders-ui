@@ -19,12 +19,8 @@ import { tickRepair } from "./tasks/repair";
 import { tickScrap } from "./tasks/scrap";
 import { tickDeliverContract } from "./tasks/deliver-contract";
 import { tickRefuel } from "./tasks/refuel";
-import { tickSurvey } from "./tasks/survey";
 import { tickAcquirePricingData } from "./tasks/acquire-pricing-data";
 import { tickSell } from "./tasks/sell";
-import { tickSiphon } from "./tasks/siphon";
-import { tickHaul } from "./tasks/haul";
-import { tickMine } from "./tasks/mine";
 import { tickTrade } from "./tasks/trade";
 import { tickEstablishSystem } from "./tasks/establish-system";
 import type { Ship } from "./types";
@@ -51,14 +47,6 @@ export async function tickShip(
 
   try {
     switch (task.type) {
-      case "MINE":
-        return await tickMine({ ship, task, ctx, getCurrentWaypoint });
-      case "HAUL":
-        return await tickHaul({ ship, task, ctx });
-      case "SIPHON":
-        return await tickSiphon({ ship, task, ctx, getCurrentWaypoint });
-      case "SURVEY":
-        return await tickSurvey({ ship, task, ctx, getCurrentWaypoint });
       case "SELL":
         return await tickSell({ ship, task, ctx });
       case "JETTISON":

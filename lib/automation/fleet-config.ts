@@ -4,7 +4,7 @@
  * All tunable parameters for the automation system live here.
  * Adjust between resets without touching orchestrator logic.
  *
- * Ships are referenced by their ShipType string (e.g. "SHIP_MINING_DRONE")
+ * Ships are referenced by their ShipType string (e.g. "SHIP_LIGHT_HAULER")
  * rather than importing the full type union to keep this file lightweight
  * and easy to edit.
  */
@@ -12,41 +12,26 @@
 // ─── Fleet expansion ──────────────────────────────────────────────────────────
 
 /**
- * Ships are purchased in this order. Repeat an entry to buy multiples of
- * a type before moving on. The orchestrator works through this list in
- * sequence as credits allow, skipping entries that aren't available at
- * the current shipyard.
- *
- * Adjust this between resets based on starting system + shipyard stock.
+ * Fallback purchase priority used when no trade-mode dynamic priority applies.
+ * In practice, trade mode (traderTeamsEnabled) always overrides this via
+ * buildTradeModePreferredShipTypes in purchase.ts.
  */
 export const PURCHASE_PRIORITY: string[] = [
-  "SHIP_MINING_DRONE",
-  "SHIP_MINING_DRONE",
-  "SHIP_MINING_DRONE",
-  "SHIP_LIGHT_SHUTTLE", // cheap early trader #1 — gets revenue flowing before HAULER threshold
-  "SHIP_LIGHT_SHUTTLE", // cheap early trader #2
-  "SHIP_LIGHT_SHUTTLE", // cheap early trader #3 — 3 traders before COMMAND expands
+  "SHIP_LIGHT_SHUTTLE",
+  "SHIP_LIGHT_SHUTTLE",
+  "SHIP_LIGHT_SHUTTLE",
   "SHIP_LIGHT_HAULER",
-  "SHIP_MINING_DRONE",
-  "SHIP_SURVEYOR",
-  "SHIP_SIPHON_DRONE",
 ];
-
-/**
- * Maximum SIPHON teams the orchestrator will target during BOOTSTRAP and
- * GROWTH phases. Set to 0 to pause all siphon purchasing while the mining
- * fleet matures. During MATURE phase, the geographic cap from
- * rankSiphonTeamBaseCandidates takes over instead.
- */
-export const MAX_SIPHON_TEAMS_EARLY_PHASE = 0;
 
 // ─── Phase transitions ────────────────────────────────────────────────────────
 
 /**
- * Number of dedicated producer ships (MINER or SIPHONER, excluding COMMAND)
- * required before the orchestrator leaves BOOTSTRAP phase.
+ * Number of SHUTTLE-class traders required before the orchestrator leaves
+ * BOOTSTRAP phase and begins buying haulers + running expansion checks.
+ *
+ * Matches the default for purchase.haulerTransitionAt.
  */
-export const HAULER_TRANSITION_AT = 5;
+export const HAULER_TRANSITION_AT = 3;
 
 /**
  * Total fleet size at which the orchestrator transitions from GROWTH to
@@ -77,18 +62,6 @@ export const SHIP_PURCHASE_CREDIT_FLOOR = 100_000;
  */
 export const TRADE_CREDIT_FLOOR = 10_000;
 
-/**
- * Target dedicated producer ships per team before starting another new team.
- * Applies to both MINER and SIPHON teams (MINER members or SIPHONER members).
- */
-export const PRODUCERS_PER_TEAM_TARGET = 5;
-
-/**
- * @deprecated Use PRODUCERS_PER_TEAM_TARGET. Kept as an alias to minimize
- * churn in in-flight code and logs while team terminology is standardized.
- */
-export const MINERS_PER_TEAM_TARGET = PRODUCERS_PER_TEAM_TARGET;
-
 // ─── Scout pricing intel ─────────────────────────────────────────────────────
 
 /**
@@ -108,14 +81,6 @@ export const SCOUT_ROUTE_EMPTY_SLEEP_MS = 30_000;
  */
 export const CONTRACT_PROFIT_MULTIPLIER = 1.0;
 
-// ─── Hauler-miner coordination ────────────────────────────────────────────────
-
-/**
- * Cargo fill fraction (0–1) at which a miner signals its assigned hauler
- * for a pickup. 0.9 = signal when 90% full.
- */
-export const MINER_HANDOFF_THRESHOLD = 0.9;
-
 // ─── Idle policy ──────────────────────────────────────────────────────────────
 
 /**
@@ -126,9 +91,19 @@ export const IDLE_ESCALATE_TICKS = 3;
 
 /**
  * Idle assignment passes before specialized ships (e.g. haulers waiting for
- * pickups) are force-assigned fallback work.
+ * trade routes) are force-assigned fallback work.
  */
 export const IDLE_ESCALATE_TICKS_SPECIALIZED = 12;
+
+/**
+ * Idle assignment passes before a large-cargo ship (dedicated hauler) that
+ * has found no profitable trade routes from its current position is treated
+ * as stranded and given a pricing-data circuit to reposition toward markets.
+ *
+ * Must be significantly larger than IDLE_ESCALATE_TICKS_SPECIALIZED to avoid
+ * interrupting ships that are legitimately waiting between route opportunities.
+ */
+export const IDLE_ESCALATE_TICKS_HAULER_STUCK = 50;
 
 // ─── Task failure backoff / retention ───────────────────────────────────────
 
@@ -161,13 +136,13 @@ export const CONTRACT_CACHE_TTL_MS = 30 * 60 * 1000;
 // ─── Dedicated hauler classification ─────────────────────────────────────────
 
 /**
- * Non-miner ships meeting this cargo threshold can be treated as dedicated
- * hauler candidates when role is not explicitly HAULER.
+ * Non-probe ships meeting this cargo threshold are classified as dedicated
+ * hauler candidates when no explicit role assignment has been made.
  */
 export const DEDICATED_HAULER_MIN_CARGO_CAPACITY = 40;
 
 /**
- * Non-miner ships meeting this fuel threshold can be treated as dedicated
- * hauler candidates when role is not explicitly HAULER.
+ * Non-probe ships meeting this fuel threshold are classified as dedicated
+ * hauler candidates when no explicit role assignment has been made.
  */
 export const DEDICATED_HAULER_MIN_FUEL_CAPACITY = 120;

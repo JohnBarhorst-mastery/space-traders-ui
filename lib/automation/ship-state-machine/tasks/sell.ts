@@ -1,7 +1,7 @@
 import { jettisonCargo } from "@/lib/actions/ships";
 import { createApiClient } from "@/lib/api/client";
 import { createAutomationLogger } from "@/lib/automation/logger";
-import { classifyMinerTeamCargo } from "@/lib/automation/tasks/miner-team-policy";
+
 import { decideSellStep } from "@/lib/automation/tasks/sell-policy";
 import type {
   FleetTask,
@@ -22,7 +22,6 @@ import {
 import {
   getOutstandingContractDemandByDestinationWaypoint,
   type OutstandingContractDemand,
-  toTeamPolicyContractTermMap,
 } from "../shared/contracts";
 import {
   ensureShipStatusAtWaypoint,
@@ -50,90 +49,14 @@ export async function tickSell(params: {
     .filter((item) => item.symbol !== "FUEL" && item.units > 0)
     .map((item) => item.symbol);
 
-  let contractDemandBySymbol = new Map<string, OutstandingContractDemand[]>();
-  if (meta.teamBaseContractWaypoint && cargoTradeSymbols.length > 0) {
-    const demand = await getOutstandingContractDemandByDestinationWaypoint({
-      client,
-      destinationWaypoint: meta.teamBaseContractWaypoint,
-    });
-    if (demand.error) {
-      tickShipLogger.warn("Failed to fetch contracts for team SELL policy", {
-        shipSymbol,
-        taskType: "SELL",
-        message: demand.error,
-      });
-      return "continue";
-    }
-    contractDemandBySymbol = demand.demandBySymbol;
-  }
-
-  const teamPolicy =
-    meta.teamBaseMarket && cargoTradeSymbols.length > 0
-      ? classifyMinerTeamCargo({
-          tradeSymbols: cargoTradeSymbols,
-          baseMarketWaypoint: meta.teamBaseMarket,
-          localDeliverableTermsBySymbol:
-            toTeamPolicyContractTermMap(contractDemandBySymbol),
-          resetDate: ctx.resetDate,
-        })
-      : null;
-
-  const jettisonTeamCargoSymbol = teamPolicy?.jettisonSymbols.find((symbol) =>
-    ship.cargo.inventory.some((item) => item.symbol === symbol && item.units > 0)
-  );
-  if (jettisonTeamCargoSymbol) {
-    const item = ship.cargo.inventory.find(
-      (cargoItem) =>
-        cargoItem.symbol === jettisonTeamCargoSymbol && cargoItem.units > 0
-    );
-    if (item) {
-      const jettison = await jettisonCargo(shipSymbol, item.symbol, item.units);
-      if (jettison.error) {
-        tickShipLogger.warn("Failed to jettison non-team cargo", {
-          shipSymbol,
-          taskType: "SELL",
-          tradeSymbol: item.symbol,
-          units: item.units,
-          message: jettison.error,
-        });
-      } else {
-        tickShipLogger.info("Jettisoned non-team cargo", {
-          shipSymbol,
-          taskType: "SELL",
-          tradeSymbol: item.symbol,
-          units: item.units,
-        });
-      }
-      return "continue";
-    }
-  }
-
-  let tradeSymbols = meta.tradeSymbols;
-  let teamRefineSymbols: Set<string> | undefined;
-  if (teamPolicy) {
-    const allowedSellSymbols = new Set([
-      ...teamPolicy.refineSellSymbols,
-      ...teamPolicy.sellRawSymbols,
-    ]);
-    const nextTradeSymbols = meta.tradeSymbols ?? [...allowedSellSymbols];
-    tradeSymbols = nextTradeSymbols.filter((symbol) => allowedSellSymbols.has(symbol));
-    teamRefineSymbols = new Set(teamPolicy.refineThenSellSymbols);
-
-    if (
-      tradeSymbols.length === 0 &&
-      teamPolicy.deliverLocalSymbols.length > 0 &&
-      teamPolicy.jettisonSymbols.length === 0
-    ) {
-      return "complete";
-    }
-  }
+  const tradeSymbols = meta.tradeSymbols;
 
   const decision = decideSellStep({
     ship,
     targetMarket: meta.targetMarket,
     tradeSymbols,
     refineProduce: hasOreRefinery(ship) || hasFuelRefinery(ship)
-      ? pickRefineProduceForSymbols(ship, teamRefineSymbols, {
+      ? pickRefineProduceForSymbols(ship, undefined, {
           allowOre: hasOreRefinery(ship),
           allowFuel: hasFuelRefinery(ship),
         })

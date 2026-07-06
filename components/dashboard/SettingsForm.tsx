@@ -434,134 +434,18 @@ export default function SettingsForm({
         dirty={dirtyFleet}
         saving={savingSection === "fleet"}
       >
-        <div className="grid gap-3 sm:grid-cols-2">
-          <Toggle
-            checked={settings.fleet.minerTeamsEnabled}
-            savedValue={savedSettings.fleet.minerTeamsEnabled}
-            onChange={(v) =>
-              patchSettings(
-                "fleet",
-                { ...settings.fleet, minerTeamsEnabled: v },
-                () => setDirtyFleet(true)
-              )
-            }
-            label="Enable Mining Teams"
-          />
-          <Toggle
-            checked={settings.fleet.siphonTeamsEnabled}
-            savedValue={savedSettings.fleet.siphonTeamsEnabled}
-            onChange={(v) =>
-              patchSettings(
-                "fleet",
-                { ...settings.fleet, siphonTeamsEnabled: v },
-                () => setDirtyFleet(true)
-              )
-            }
-            label="Enable Siphon Teams"
-          />
-          <Toggle
-            checked={settings.fleet.traderTeamsEnabled}
-            savedValue={savedSettings.fleet.traderTeamsEnabled}
-            onChange={(v) =>
-              patchSettings(
-                "fleet",
-                { ...settings.fleet, traderTeamsEnabled: v },
-                () => setDirtyFleet(true)
-              )
-            }
-            label="Enable Trader Teams"
-          />
-        </div>
-
-        <div className="border-t border-zinc-800 pt-3 grid gap-4 sm:grid-cols-2">
-          <FieldRow
-            label="Max Miner Teams"
-            hint="null = limited only by geography (asteroid fields + markets)"
-          >
-            <NullableNumberInput
-              value={settings.fleet.maxMinerTeams}
-              onChange={(v) =>
-                patchSettings(
-                  "fleet",
-                  { ...settings.fleet, maxMinerTeams: v },
-                  () => setDirtyFleet(true)
-                )
-              }
-              min={0}
-              nullLabel="Geography cap"
-            />
-          </FieldRow>
-
-          <FieldRow
-            label="Max Siphon Teams (Early Phase)"
-            hint="Cap applied during BOOTSTRAP and GROWTH. 0 = no siphon expansion until MATURE."
-          >
-            <NumberInput
-              value={settings.fleet.maxSiphonTeamsEarlyPhase}
-              onChange={(v) =>
-                patchSettings(
-                  "fleet",
-                  { ...settings.fleet, maxSiphonTeamsEarlyPhase: v },
-                  () => setDirtyFleet(true)
-                )
-              }
-              min={0}
-            />
-          </FieldRow>
-
-          <FieldRow
-            label="Max Siphon Teams (Overall)"
-            hint="null = limited only by geography (gas giants + markets)"
-          >
-            <NullableNumberInput
-              value={settings.fleet.maxSiphonTeams}
-              onChange={(v) =>
-                patchSettings(
-                  "fleet",
-                  { ...settings.fleet, maxSiphonTeams: v },
-                  () => setDirtyFleet(true)
-                )
-              }
-              min={0}
-              nullLabel="Geography cap"
-            />
-          </FieldRow>
-
-          <FieldRow
-            label="Max Trader Teams"
-            hint="Reserved — not yet consumed by automation."
-          >
-            <NumberInput
-              value={settings.fleet.maxTraderTeams}
-              onChange={(v) =>
-                patchSettings(
-                  "fleet",
-                  { ...settings.fleet, maxTraderTeams: v },
-                  () => setDirtyFleet(true)
-                )
-              }
-              min={0}
-            />
-          </FieldRow>
-
-          <FieldRow
-            label="Producers Per Team Target"
-            hint="Miners or siphoners per team before a new team is started."
-          >
-            <NumberInput
-              value={settings.fleet.producersPerTeamTarget}
-              onChange={(v) =>
-                patchSettings(
-                  "fleet",
-                  { ...settings.fleet, producersPerTeamTarget: v },
-                  () => setDirtyFleet(true)
-                )
-              }
-              min={1}
-              max={20}
-            />
-          </FieldRow>
-        </div>
+        <Toggle
+          checked={settings.fleet.traderTeamsEnabled}
+          savedValue={savedSettings.fleet.traderTeamsEnabled}
+          onChange={(v) =>
+            patchSettings(
+              "fleet",
+              { ...settings.fleet, traderTeamsEnabled: v },
+              () => setDirtyFleet(true)
+            )
+          }
+          label="Enable Trader Teams"
+        />
       </SectionCard>
 
       {/* ── Section 2: Purchase Priority ──────────────────────────────────── */}
@@ -585,8 +469,8 @@ export default function SettingsForm({
 
         <div className="border-t border-zinc-800 pt-3 grid gap-4 sm:grid-cols-2">
           <FieldRow
-            label="Hauler Transition At"
-            hint="Dedicated producers (excluding COMMAND) before leaving BOOTSTRAP phase."
+            label="Shuttle Bootstrap Target"
+            hint="Number of shuttle traders needed before the fleet transitions out of BOOTSTRAP and begins buying haulers."
           >
             <NumberInput
               value={settings.purchase.haulerTransitionAt}
@@ -840,7 +724,7 @@ export default function SettingsForm({
       {/* ── Section 6: Expansion ──────────────────────────────────────────── */}
       <SectionCard
         title="Expansion"
-        description="Multi-system expansion mission. When enabled, COMMAND will travel to new systems via jump gates and establish probes + traders there once the shuttle threshold is met."
+        description="Multi-system expansion mission. When enabled, COMMAND will travel to new systems via jump gates and establish probes + traders there once enough shuttle traders are active."
         onSave={() => saveSection("expansion", () => setDirtyExpansion(false))}
         dirty={dirtyExpansion}
         saving={savingSection === "expansion"}
@@ -860,69 +744,8 @@ export default function SettingsForm({
 
         <div className="border-t border-zinc-800 pt-3 grid gap-4 sm:grid-cols-2">
           <FieldRow
-            label="Shuttle Threshold"
-            hint="SHUTTLE traders actively running TRADE tasks in home system before COMMAND departs."
-          >
-            <NumberInput
-              value={settings.expansion.shuttleThreshold}
-              onChange={(v) =>
-                patchSettings(
-                  "expansion",
-                  { ...settings.expansion, shuttleThreshold: v },
-                  () => setDirtyExpansion(true)
-                )
-              }
-              min={1}
-            />
-          </FieldRow>
-
-          <FieldRow
-            label="Traders per New System"
-            hint="Trade ships purchased in each newly established system."
-          >
-            <NumberInput
-              value={settings.expansion.tradeShipCount}
-              onChange={(v) =>
-                patchSettings(
-                  "expansion",
-                  { ...settings.expansion, tradeShipCount: v },
-                  () => setDirtyExpansion(true)
-                )
-              }
-              min={1}
-            />
-          </FieldRow>
-
-          <FieldRow
-            label="Trader Ship Type"
-            hint="Ship type purchased as traders in new systems."
-          >
-            <select
-              value={settings.expansion.tradeShipType}
-              onChange={(e) =>
-                patchSettings(
-                  "expansion",
-                  { ...settings.expansion, tradeShipType: e.target.value },
-                  () => setDirtyExpansion(true)
-                )
-              }
-              className="w-full bg-zinc-800 border border-zinc-700 rounded px-2 py-1.5 text-zinc-100 text-xs focus:outline-none focus:border-green-500/60"
-            >
-              {KNOWN_SHIP_TYPES.filter((t) => t !== "SHIP_PROBE").map((type) => (
-                <option key={type} value={type}>
-                  {type
-                    .replace("SHIP_", "")
-                    .replace(/_/g, " ")
-                    .toLowerCase()
-                    .replace(/\b\w/g, (c) => c.toUpperCase())}
-                </option>
-              ))}
-            </select>
-          </FieldRow>
-
-          <FieldRow
             label="Coverage Timeout (min)"
-            hint="Minutes to wait for probe market coverage before buying traders anyway. Default 20."
+            hint="Minutes to wait for probe market coverage before moving on. Default 20."
           >
             <NumberInput
               value={settings.expansion.coverageTimeoutMinutes}

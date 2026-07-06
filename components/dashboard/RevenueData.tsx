@@ -1,5 +1,9 @@
 import { getServerResetDate } from "@/lib/api/queries/server-status";
 import { getAllCreditEvents } from "@/lib/db/fleet";
+import RevenueChart, {
+  type BalancePoint,
+  type HourlyBucket,
+} from "./RevenueChart";
 
 type CreditEvent = ReturnType<typeof getAllCreditEvents>[number];
 
@@ -207,6 +211,31 @@ export default async function RevenueData() {
     .filter((ev) => ev.creditDelta < 0)
     .reduce((sum, ev) => sum + Math.abs(ev.creditDelta), 0);
 
+  // ── Chart data ──────────────────────────────────────────────────────────────
+
+  // Balance over time: events come newest-first, so reverse to chronological.
+  // Downsample to ≤500 points to keep serialized props small.
+  const chronological = [...events].reverse();
+  const stride = Math.max(1, Math.floor(chronological.length / 500));
+  const balancePoints: BalancePoint[] = chronological
+    .filter((_, i) => i % stride === 0 || i === chronological.length - 1)
+    .map((ev) => ({ t: ev.recordedAt, v: ev.creditsAfter }));
+
+  // Hourly buckets: floor each event's timestamp to the hour, accumulate.
+  const bucketMap = new Map<number, { income: number; expenses: number }>();
+  for (const ev of events) {
+    const hour = Math.floor(ev.recordedAt / 3_600_000) * 3_600_000;
+    const b = bucketMap.get(hour) ?? { income: 0, expenses: 0 };
+    if (ev.creditDelta > 0) b.income += ev.creditDelta;
+    else b.expenses += Math.abs(ev.creditDelta);
+    bucketMap.set(hour, b);
+  }
+  const hourlyBuckets: HourlyBucket[] = Array.from(bucketMap.entries())
+    .sort(([a], [b]) => a - b)
+    .map(([hour, { income, expenses }]) => ({ hour, income, expenses }));
+
+  // ── Render ───────────────────────────────────────────────────────────────────
+
   return (
     <div className="flex flex-col gap-6">
       <div className="flex items-center gap-3">
@@ -270,6 +299,8 @@ export default async function RevenueData() {
           </div>
         </div>
       </div>
+
+      <RevenueChart balancePoints={balancePoints} hourlyBuckets={hourlyBuckets} />
 
       <div className="rounded-lg bg-zinc-900 border border-zinc-700/50 p-4 flex flex-col gap-3">
         <span className="font-mono text-xs tracking-widest uppercase text-green-400">
