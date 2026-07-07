@@ -5,6 +5,8 @@ import { useEffect, useMemo, useState } from "react";
 import type { components } from "@/lib/api/types";
 import type { DaemonState, FleetTask, ShipRole } from "@/lib/automation/types";
 
+type ActiveTab = ShipRole | "ALL";
+
 type Ship = components["schemas"]["Ship"];
 type ShipNavStatus = components["schemas"]["ShipNavStatus"];
 
@@ -246,6 +248,19 @@ function ShipRow({ entry }: { entry: LiveShipEntry }) {
   );
 }
 
+// ─── Role tab active styles ───────────────────────────────────────────────────
+// Filled/bold version of each role's color used when that tab is selected.
+const ROLE_ACTIVE_STYLES: Record<ShipRole, string> = {
+  COMMAND: "bg-amber-300 text-zinc-900 border border-amber-300",
+  SCOUT:   "bg-teal-400 text-zinc-900 border border-teal-400",
+  TRADER:  "bg-green-400 text-zinc-900 border border-green-400",
+  IDLE:    "bg-zinc-300 text-zinc-900 border border-zinc-300",
+};
+
+// Derive tab list from ROLE_STYLES so adding a new ShipRole entry there
+// automatically adds a tab — no manual updates needed here.
+const ROLE_TABS = Object.keys(ROLE_STYLES) as ShipRole[];
+
 export default function FleetLivePanel({
   initialData,
 }: {
@@ -253,6 +268,7 @@ export default function FleetLivePanel({
 }) {
   const [data, setData] = useState<FleetLiveResponse>(initialData);
   const [page, setPage] = useState(1);
+  const [activeRole, setActiveRole] = useState<ActiveTab>("ALL");
 
   useEffect(() => {
     let mounted = true;
@@ -279,20 +295,37 @@ export default function FleetLivePanel({
     [data.ships]
   );
 
-  // Reset to page 1 when the total count changes (ships bought/scrapped)
-  const totalShips = sortedShips.length;
-  useEffect(() => {
-    setPage(1);
-  }, [totalShips]);
+  // Per-role counts for tab badges (always based on full fleet, not filtered view)
+  const roleCounts = useMemo(() => {
+    const counts = {} as Record<ShipRole, number>;
+    for (const role of ROLE_TABS) counts[role] = 0;
+    for (const entry of sortedShips) counts[entry.automationRole] = (counts[entry.automationRole] ?? 0) + 1;
+    return counts;
+  }, [sortedShips]);
 
-  const totalPages = Math.max(1, Math.ceil(totalShips / PAGE_SIZE));
+  const filteredShips = useMemo(
+    () =>
+      activeRole === "ALL"
+        ? sortedShips
+        : sortedShips.filter((e) => e.automationRole === activeRole),
+    [sortedShips, activeRole]
+  );
+
+  // Reset to page 1 when the active tab or total fleet size changes
+  useEffect(() => { setPage(1); }, [activeRole]);
+  const totalShips = sortedShips.length;
+  useEffect(() => { setPage(1); }, [totalShips]);
+
+  const totalFiltered = filteredShips.length;
+  const totalPages = Math.max(1, Math.ceil(totalFiltered / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
-  const pageShips = sortedShips.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
-  const rangeStart = totalShips === 0 ? 0 : (safePage - 1) * PAGE_SIZE + 1;
-  const rangeEnd = Math.min(safePage * PAGE_SIZE, totalShips);
+  const pageShips = filteredShips.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+  const rangeStart = totalFiltered === 0 ? 0 : (safePage - 1) * PAGE_SIZE + 1;
+  const rangeEnd = Math.min(safePage * PAGE_SIZE, totalFiltered);
 
   return (
     <div className="flex flex-col gap-4">
+      {/* Header row */}
       <div className="flex items-center justify-between gap-3 flex-wrap">
         <div className="flex items-center gap-3">
           <span className="font-mono text-xs tracking-widest uppercase text-green-400">
@@ -307,16 +340,71 @@ export default function FleetLivePanel({
         </span>
       </div>
 
-      <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
-        {pageShips.map((entry) => (
-          <ShipRow key={entry.ship.symbol} entry={entry} />
-        ))}
+      {/* Role tabs */}
+      <div className="flex items-center gap-1.5 flex-wrap border-b border-zinc-700/50 pb-3">
+        {/* All tab */}
+        <button
+          onClick={() => setActiveRole("ALL")}
+          className={`font-mono text-[11px] tracking-widest uppercase px-3 py-1 rounded-full transition-colors flex items-center gap-1.5 ${
+            activeRole === "ALL"
+              ? "bg-zinc-100 text-zinc-900 border border-zinc-100"
+              : "text-zinc-400 bg-zinc-800 border border-zinc-700/50 hover:bg-zinc-700 hover:text-zinc-200"
+          }`}
+        >
+          All
+          <span
+            className={`text-[10px] px-1.5 py-0 rounded-full ${
+              activeRole === "ALL" ? "bg-zinc-900/20" : "bg-zinc-700"
+            }`}
+          >
+            {totalShips}
+          </span>
+        </button>
+
+        {/* One tab per role, auto-generated from ROLE_STYLES */}
+        {ROLE_TABS.map((role) => {
+          const isActive = activeRole === role;
+          const count = roleCounts[role];
+          return (
+            <button
+              key={role}
+              onClick={() => setActiveRole(role)}
+              className={`font-mono text-[11px] tracking-widest uppercase px-3 py-1 rounded-full transition-colors flex items-center gap-1.5 ${
+                isActive
+                  ? ROLE_ACTIVE_STYLES[role]
+                  : `${ROLE_STYLES[role]} hover:opacity-80 ${count === 0 ? "opacity-40" : ""}`
+              }`}
+            >
+              {role}
+              <span
+                className={`text-[10px] px-1.5 py-0 rounded-full ${
+                  isActive ? "bg-zinc-900/20" : "bg-zinc-900/40"
+                }`}
+              >
+                {count}
+              </span>
+            </button>
+          );
+        })}
       </div>
+
+      {/* Ship grid */}
+      {totalFiltered === 0 ? (
+        <p className="font-mono text-xs text-zinc-500 py-4 text-center">
+          No ships with role {activeRole}.
+        </p>
+      ) : (
+        <div className="grid grid-cols-1 gap-3 xl:grid-cols-2">
+          {pageShips.map((entry) => (
+            <ShipRow key={entry.ship.symbol} entry={entry} />
+          ))}
+        </div>
+      )}
 
       {totalPages > 1 && (
         <div className="flex items-center justify-between gap-3 pt-1">
           <span className="font-mono text-xs text-zinc-500">
-            {rangeStart}–{rangeEnd} of {totalShips}
+            {rangeStart}–{rangeEnd} of {totalFiltered}
           </span>
           <div className="flex items-center gap-2">
             <button
