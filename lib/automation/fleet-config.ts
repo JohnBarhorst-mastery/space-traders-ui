@@ -62,13 +62,13 @@ export const SHIP_PURCHASE_CREDIT_FLOOR = 100_000;
  */
 export const TRADE_CREDIT_FLOOR = 10_000;
 
-// ─── Scout pricing intel ─────────────────────────────────────────────────────
+// ─── Beacon pricing intel ─────────────────────────────────────────────────────
 
 /**
- * Fallback sleep duration when a scout has no pricing route entries
+ * Fallback sleep duration when a beacon has no pricing route entries
  * (no market or shipyard waypoints discovered in-system yet).
  */
-export const SCOUT_ROUTE_EMPTY_SLEEP_MS = 30_000;
+export const BEACON_ROUTE_EMPTY_SLEEP_MS = 30_000;
 
 // ─── Contract evaluation ──────────────────────────────────────────────────────
 

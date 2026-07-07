@@ -91,8 +91,8 @@ function getIdleReason(params: {
 
 function describeIdleReasonCode(code: string | null): string | null {
   switch (code) {
-    case "SCOUT_SLEEP":
-      return "specialized scout sleep window";
+    case "BEACON_UNASSIGNED":
+      return "beacon waiting for waypoint assignment";
     case "HAULER_WAITING_PICKUP":
       return "large-cargo ship waiting for trade routes";
     case "NO_CARGO_CAPACITY":

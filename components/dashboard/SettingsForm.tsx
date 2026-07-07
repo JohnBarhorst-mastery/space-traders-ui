@@ -326,6 +326,7 @@ export default function SettingsForm({
   const [dirtyMaintenance, setDirtyMaintenance] = useState(false);
   const [dirtyTrading, setDirtyTrading] = useState(false);
   const [dirtyExpansion, setDirtyExpansion] = useState(false);
+  const [dirtyContracts, setDirtyContracts] = useState(false);
 
   // Per-section saving tracking
   const [savingSection, setSavingSection] = useState<string | null>(null);
@@ -373,6 +374,7 @@ export default function SettingsForm({
         setDirtyMaintenance(false);
         setDirtyTrading(false);
         setDirtyExpansion(false);
+        setDirtyContracts(false);
         setStatus({ message: "All settings reset to defaults.", kind: "success" });
       } else {
         setStatus({ message: result.error, kind: "error" });
@@ -759,6 +761,176 @@ export default function SettingsForm({
               min={1}
             />
           </FieldRow>
+        </div>
+      </SectionCard>
+
+      {/* ── Section 7: Contracts ──────────────────────────────────────────── */}
+      <SectionCard
+        title="Contracts"
+        description="Contract automation loop — accept, buy-to-fulfill, deliver, fulfill, and negotiate new contracts. The Phase 1 auto-fulfill safety net always runs regardless of this toggle."
+        onSave={() => saveSection("contracts", () => setDirtyContracts(false))}
+        dirty={dirtyContracts}
+        saving={savingSection === "contracts"}
+      >
+        <Toggle
+          checked={settings.contracts.enabled}
+          savedValue={savedSettings.contracts.enabled}
+          onChange={(v) =>
+            patchSettings(
+              "contracts",
+              { ...settings.contracts, enabled: v },
+              () => setDirtyContracts(true)
+            )
+          }
+          label="Enable contract automation loop"
+        />
+
+        <div className="border-t border-zinc-800 pt-3 flex flex-col gap-3">
+          <Toggle
+            checked={settings.contracts.autoAccept}
+            savedValue={savedSettings.contracts.autoAccept}
+            onChange={(v) =>
+              patchSettings(
+                "contracts",
+                { ...settings.contracts, autoAccept: v },
+                () => setDirtyContracts(true)
+              )
+            }
+            label="Auto-accept profitable offered contracts"
+          />
+          <Toggle
+            checked={settings.contracts.autoNegotiate}
+            savedValue={savedSettings.contracts.autoNegotiate}
+            onChange={(v) =>
+              patchSettings(
+                "contracts",
+                { ...settings.contracts, autoNegotiate: v },
+                () => setDirtyContracts(true)
+              )
+            }
+            label="Auto-negotiate a new contract when none are active"
+          />
+          <Toggle
+            checked={settings.contracts.autoBuyToFulfill}
+            savedValue={savedSettings.contracts.autoBuyToFulfill}
+            onChange={(v) =>
+              patchSettings(
+                "contracts",
+                { ...settings.contracts, autoBuyToFulfill: v },
+                () => setDirtyContracts(true)
+              )
+            }
+            label="Buy contract goods on the open market to fulfill"
+          />
+          <Toggle
+            checked={settings.contracts.includeFuelCostInMargin}
+            savedValue={savedSettings.contracts.includeFuelCostInMargin}
+            onChange={(v) =>
+              patchSettings(
+                "contracts",
+                { ...settings.contracts, includeFuelCostInMargin: v },
+                () => setDirtyContracts(true)
+              )
+            }
+            label="Include fuel cost when checking contract profit margin"
+          />
+        </div>
+
+        <div className="border-t border-zinc-800 pt-3 grid gap-4 sm:grid-cols-2">
+          <FieldRow
+            label="Min Profit Margin"
+            hint="Minimum ratio of net profit to total payout to accept a contract. 0.15 = 15%."
+          >
+            <NumberInput
+              value={settings.contracts.minMargin}
+              onChange={(v) =>
+                patchSettings(
+                  "contracts",
+                  { ...settings.contracts, minMargin: v },
+                  () => setDirtyContracts(true)
+                )
+              }
+              min={0}
+              max={5}
+              step={0.05}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Min Hours Before Deadline"
+            hint="Reject contracts whose deadline is closer than this. Guards against accepting jobs we can't finish in time. Default 12."
+          >
+            <NumberInput
+              value={settings.contracts.minHoursBeforeDeadline}
+              onChange={(v) =>
+                patchSettings(
+                  "contracts",
+                  { ...settings.contracts, minHoursBeforeDeadline: v },
+                  () => setDirtyContracts(true)
+                )
+              }
+              min={0}
+              step={1}
+            />
+          </FieldRow>
+        </div>
+
+        <div className="border-t border-zinc-800 pt-3 flex flex-col gap-3">
+          <Toggle
+            checked={settings.contracts.upfrontOnlyStrategy}
+            savedValue={savedSettings.contracts.upfrontOnlyStrategy}
+            onChange={(v) =>
+              patchSettings(
+                "contracts",
+                { ...settings.contracts, upfrontOnlyStrategy: v },
+                () => setDirtyContracts(true)
+              )
+            }
+            label="Accept unprofitable contracts for the upfront payment"
+          />
+          <p className="font-mono text-xs text-zinc-600 -mt-2">
+            When enabled, contracts we can&apos;t profitably fulfill may still be accepted if the
+            on-accept payment is large and the deadline is short. Contracts just clear on
+            expiration — no reputation penalty — but they occupy the 1-concurrent-contract slot.
+          </p>
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <FieldRow
+              label="Min Upfront Credits"
+              hint="Minimum on-accept payment required for the upfront-only strategy."
+            >
+              <NumberInput
+                value={settings.contracts.upfrontOnlyMinCredits}
+                onChange={(v) =>
+                  patchSettings(
+                    "contracts",
+                    { ...settings.contracts, upfrontOnlyMinCredits: v },
+                    () => setDirtyContracts(true)
+                  )
+                }
+                min={0}
+                step={1_000}
+              />
+            </FieldRow>
+
+            <FieldRow
+              label="Max Deadline Hours (upfront-only)"
+              hint="Only accept-and-walk when the deadline is within this many hours. Frees the contract slot sooner. Default 24."
+            >
+              <NumberInput
+                value={settings.contracts.upfrontOnlyMaxDeadlineHours}
+                onChange={(v) =>
+                  patchSettings(
+                    "contracts",
+                    { ...settings.contracts, upfrontOnlyMaxDeadlineHours: v },
+                    () => setDirtyContracts(true)
+                  )
+                }
+                min={1}
+                step={1}
+              />
+            </FieldRow>
+          </div>
         </div>
       </SectionCard>
     </div>

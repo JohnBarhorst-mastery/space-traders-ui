@@ -53,7 +53,7 @@ const NAV_STATUS_STYLES: Record<ShipNavStatus, string> = {
 
 const ROLE_STYLES: Record<ShipRole, string> = {
   COMMAND: "text-amber-300 bg-amber-300/10 border border-amber-300/20",
-  SCOUT: "text-teal-400 bg-teal-400/10 border border-teal-400/20",
+  BEACON: "text-teal-400 bg-teal-400/10 border border-teal-400/20",
   TRADER: "text-green-400 bg-green-400/10 border border-green-400/20",
   IDLE: "text-zinc-400 bg-zinc-800 border border-zinc-700/50",
 };
@@ -252,7 +252,7 @@ function ShipRow({ entry }: { entry: LiveShipEntry }) {
 // Filled/bold version of each role's color used when that tab is selected.
 const ROLE_ACTIVE_STYLES: Record<ShipRole, string> = {
   COMMAND: "bg-amber-300 text-zinc-900 border border-amber-300",
-  SCOUT:   "bg-teal-400 text-zinc-900 border border-teal-400",
+  BEACON:  "bg-teal-400 text-zinc-900 border border-teal-400",
   TRADER:  "bg-green-400 text-zinc-900 border border-green-400",
   IDLE:    "bg-zinc-300 text-zinc-900 border border-zinc-300",
 };

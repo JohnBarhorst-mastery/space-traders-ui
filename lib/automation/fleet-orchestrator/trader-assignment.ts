@@ -71,6 +71,26 @@ function buildActiveRouteKeys(
   return keys;
 }
 
+// ─── Cost estimation ──────────────────────────────────────────────────────────
+
+/**
+ * Estimate the total credits needed to fund the BUY actions in a planned route.
+ * Sums `units × expectedPrice` for every BUY action across all legs.
+ * Used at assignment time to avoid scheduling more simultaneous purchases
+ * than the available credit budget can support.
+ */
+function estimatePurchaseCost(enriched: EnrichedTradeRoute): number {
+  let total = 0;
+  for (const leg of enriched.legs) {
+    for (const action of leg.actions) {
+      if (action.action === "BUY") {
+        total += action.units * action.expectedPrice;
+      }
+    }
+  }
+  return total;
+}
+
 // ─── Main export ──────────────────────────────────────────────────────────────
 
 /**
@@ -97,12 +117,21 @@ export function assignTradeRoutes(params: {
   systemSymbol: string;
   idleTraderShips: Ship[];
   activeTradeTasks: Array<{ metadata: string }>;
+  /**
+   * Mutable credit budget shared across all system assignments in a single tick.
+   * `remaining` starts at `(currentCredits - tradeCreditFloor)` and is decremented
+   * by each route's estimated purchase cost before the task is created. Ships are
+   * skipped when the remaining budget can't cover their estimated purchase cost,
+   * preventing more simultaneous BUYs than available capital can support.
+   */
+  creditBudget: { remaining: number };
 }): void {
   const {
     ctx,
     waypoints,
     idleTraderShips,
     activeTradeTasks,
+    creditBudget,
   } = params;
 
   if (idleTraderShips.length === 0) return;
@@ -198,6 +227,23 @@ export function assignTradeRoutes(params: {
     }
 
     if (!enriched) continue;
+
+    // ── Credit budget gate ────────────────────────────────────────────────
+    // Estimate the total purchase cost for this route and skip assignment if
+    // it would exceed the remaining credit budget for this tick. This prevents
+    // scheduling more simultaneous BUYs than available capital can support,
+    // which is the root cause of fleet-wide DRIFT mode during credit crunches.
+    const estimatedCost = estimatePurchaseCost(enriched);
+    if (estimatedCost > creditBudget.remaining) {
+      logger.info("Skipping trade assignment — insufficient credit budget", {
+        shipSymbol: ship.symbol,
+        estimatedCost,
+        budgetRemaining: creditBudget.remaining,
+        primaryGood: enriched.primaryRoute.tradeSymbol,
+      });
+      continue;
+    }
+    creditBudget.remaining -= estimatedCost;
 
     const bestRoute = enriched.primaryRoute;
 

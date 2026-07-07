@@ -858,3 +858,13 @@ required.
     throw `cacheTag() can only be called inside a "use cache" function.` when executed from
     the automation loop. Use the corresponding `getLive*` helper (for shipyards:
     `getLiveShipyard`).
+
+13. **`tradeVolume` is a per-transaction cap, not a cumulative daily limit.** The SpaceTraders
+    API rejects (does not partially fill) any buy or sell that exceeds `tradeVolume` for that
+    good. A ship with 15 units of SHIP_PLATING and a market `tradeVolume` of 6 must sell in
+    three transactions of 6, 6, and 3 units across separate ticks. `executeSellAction` handles
+    this automatically by fetching live market data before each sell and only removing the SELL
+    action from the leg once `cargoItem.units` reaches zero. Do not try to sell all cargo in a
+    single call — the API will return a "trade volume" error. Rerouting is appropriate when the
+    market does not list the good as IMPORT or EXCHANGE; it is **not** the right response to a
+    trade volume error.

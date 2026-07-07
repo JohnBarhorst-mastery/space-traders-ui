@@ -1,6 +1,10 @@
 import { createApiClient } from "@/lib/api/client";
 import { formatApiError } from "@/lib/api/error";
 import { createAutomationLogger } from "@/lib/automation/logger";
+import {
+  recordDelivery as recordDeliveryState,
+  recordFulfill as recordFulfillState,
+} from "@/lib/automation/contract-state";
 import { decideDeliverContractStep } from "@/lib/automation/tasks/deliver-contract-policy";
 import type {
   DeliverContractMeta,
@@ -117,9 +121,65 @@ export async function tickDeliverContract(params: {
       updateTag("my-ships");
 
       const contract = data.data.contract;
+      // Persist per-term unitsFulfilled from the server response.
+      try {
+        recordDeliveryState(contract);
+      } catch (err) {
+        tickShipLogger.warn("Failed to persist local delivery state", {
+          shipSymbol,
+          taskType: "DELIVER_CONTRACT",
+          contractId: meta.contractId,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+
       const isFulfilled =
         contract.terms.deliver?.every((d) => d.unitsFulfilled >= d.unitsRequired) ??
         false;
+
+      if (isFulfilled) {
+        const { data: fulfillData, error: fulfillError } = await client.POST(
+          "/my/contracts/{contractId}/fulfill",
+          { params: { path: { contractId: meta.contractId } } }
+        );
+        if (fulfillError) {
+          tickShipLogger.warn(
+            "Delivered final units but fulfill call failed; sweep will retry",
+            {
+              shipSymbol,
+              taskType: "DELIVER_CONTRACT",
+              contractId: meta.contractId,
+              tradeSymbol: meta.tradeSymbol,
+              message: formatApiError(fulfillError),
+            }
+          );
+        } else {
+          const onFulfilledCredits =
+            fulfillData?.data.contract.terms.payment.onFulfilled ?? 0;
+          tickShipLogger.info("Fulfilled contract", {
+            shipSymbol,
+            taskType: "DELIVER_CONTRACT",
+            contractId: meta.contractId,
+            tradeSymbol: meta.tradeSymbol,
+            onFulfilledCredits,
+          });
+          if (fulfillData?.data.contract) {
+            try {
+              recordFulfillState(fulfillData.data.contract);
+            } catch (err) {
+              tickShipLogger.warn("Failed to persist local fulfill state", {
+                shipSymbol,
+                taskType: "DELIVER_CONTRACT",
+                contractId: meta.contractId,
+                message: err instanceof Error ? err.message : String(err),
+              });
+            }
+          }
+          ctx.onContractStateChanged?.();
+          updateTag("my-contracts");
+          updateTag("my-agent");
+        }
+      }
 
       return isFulfilled ? "complete" : "continue";
     }

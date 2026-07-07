@@ -258,3 +258,72 @@ export const establishedSystems = sqliteTable("established_systems", {
   /** Unix ms of the last orchestrator tick that referenced this system */
   lastSeenAt:      integer("last_seen_at").notNull(),
 });
+
+/**
+ * Persistent contract state — one row per contract we've seen.
+ *
+ * The status column is the authoritative flag the automation loop consults;
+ * `accepted`/`fulfilled` on the API contract mirror `status` but the DB status
+ * also encodes REJECTED and EXPIRED which the server does not surface.
+ *
+ * Sync points (server → this table): startup reconcile, POST /accept response,
+ * POST /deliver response, POST /fulfill response, POST /negotiate response,
+ * local deadline pass detection. No periodic polling.
+ */
+export const contractState = sqliteTable("contract_state", {
+  /** SpaceTraders contract id (uuid-like string) */
+  contractId:         text("contract_id").primaryKey(),
+  /** e.g. "COSMIC", "VOID", "GALACTIC" */
+  factionSymbol:      text("faction_symbol").notNull(),
+  /** PROCUREMENT | TRANSPORT | SHUTTLE (currently only PROCUREMENT is served) */
+  type:               text("type").notNull(),
+  /** OFFERED | ACCEPTED | FULFILLED | EXPIRED | ABANDONED | REJECTED */
+  status:             text("status").notNull(),
+  /** Unix ms when accepted; null while OFFERED/REJECTED */
+  acceptedAt:         integer("accepted_at"),
+  /** Unix ms when fulfilled; null until fulfill call succeeds */
+  fulfilledAt:        integer("fulfilled_at"),
+  /** Unix ms parsed from terms.deadline — fulfillment hard deadline */
+  expiresAt:          integer("expires_at").notNull(),
+  /** Unix ms parsed from deadlineToAccept — accept-by deadline for offers */
+  deadlineToAcceptAt: integer("deadline_to_accept_at"),
+  /** Upfront payment on accept */
+  onAcceptedCredits:  integer("on_accepted_credits").notNull(),
+  /** Payout on fulfill */
+  onFulfilledCredits: integer("on_fulfilled_credits").notNull(),
+  /** FULFILL | UPFRONT_ONLY | null (only set once accepted) */
+  strategy:           text("strategy"),
+  /** Projected net profit at accept time (informational, for post-mortem analysis) */
+  projectedNetProfit: integer("projected_net_profit"),
+  /** Projected total acquisition cost at accept time */
+  projectedCost:      integer("projected_cost"),
+  /** Human-readable notes (reject reason, upfront-only rationale, etc.) */
+  notes:              text("notes"),
+  /** Unix ms of first sighting */
+  createdAt:          integer("created_at").notNull(),
+  /** Unix ms of last update */
+  updatedAt:          integer("updated_at").notNull(),
+});
+
+/**
+ * Per-term progress for each contract.
+ *
+ * A single contract can have multiple deliver terms (each with a different
+ * tradeSymbol / destinationSymbol). The composite primary key mirrors the
+ * server-side identity of a term.
+ *
+ * `unitsFulfilled` is the last known server value; `unitsInCargo` and
+ * `unitsPlanned` are derived per-tick from ships + open tasks and are NOT
+ * stored in this table (they live on the in-memory state manager).
+ */
+export const contractTermState = sqliteTable("contract_term_state", {
+  contractId:       text("contract_id").notNull(),
+  tradeSymbol:      text("trade_symbol").notNull(),
+  destinationSymbol:text("destination_symbol").notNull(),
+  unitsRequired:    integer("units_required").notNull(),
+  /** Last known unitsFulfilled from server sync */
+  unitsFulfilled:   integer("units_fulfilled").notNull().default(0),
+  /** Unix ms of last server sync for this term */
+  lastSyncedAt:     integer("last_synced_at").notNull(),
+});
+

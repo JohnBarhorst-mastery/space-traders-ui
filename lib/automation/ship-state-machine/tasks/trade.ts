@@ -16,7 +16,7 @@ import type {
 } from "@/lib/automation/types";
 import { getLatestMarketSnapshot } from "@/lib/db/market";
 import { saveMarketSnapshot } from "@/lib/db/market";
-import { recordCreditEvent, updateFleetTaskMetadata } from "@/lib/db/fleet";
+import { recordCreditEvent, updateFleetTaskMetadata, updateNextTickAt } from "@/lib/db/fleet";
 
 import {
   extractApiErrorMeta,
@@ -31,6 +31,9 @@ import { updateTag } from "../shared/update-tag";
 import type { Ship } from "../types";
 
 const logger = createAutomationLogger("tickTrade");
+
+/** Duration of one automation tick in milliseconds. Used to compute yield wait times. */
+const TRADE_TICK_INTERVAL_MS = 5_000;
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -294,7 +297,12 @@ async function _tickTrade(params: {
   // tank. This runs once per stop: after a successful refuel the ship is full,
   // the check is skipped on the next tick, and normal actions proceed.
   // Failure is non-fatal — navigation will insert a refuel stop if needed.
-  if (ship.fuel.capacity > 0 && ship.fuel.current < ship.fuel.capacity) {
+  //
+  // We skip if the deficit is below the configured minimum: the market sells
+  // fuel in units of 100 ship-fuel-units each, so buying when nearly full
+  // wastes the cost of a full market unit to gain only a few units of buffer.
+  const fuelDeficit = ship.fuel.capacity - ship.fuel.current;
+  if (ship.fuel.capacity > 0 && fuelDeficit >= ctx.settings.maintenance.proactiveRefuelMinDeficit) {
     const snap = getLatestMarketSnapshot(ship.nav.waypointSymbol, ctx.resetDate);
     const waypointSellsFuel = snap?.tradeGoods?.some(
       (g) => g.symbol === "FUEL" && (g.type === "EXPORT" || g.type === "EXCHANGE")
@@ -494,6 +502,12 @@ async function executeBuyOrder(params: {
   // Fetch current credits and ensure we stay above the operating floor.
   // If we can only afford a reduced quantity, check that the partial trade is
   // still profitable enough to cover the round-trip fuel cost.
+  //
+  // When credits are too low for a profitable primary BUY, the ship yields for
+  // a configurable number of ticks rather than permanently switching to DRIFT
+  // or immediately completing. Credits typically recover quickly once other
+  // ships finish their sell legs. After lowCreditMaxRetries consecutive
+  // low-credit yields, the task completes gracefully (no failure penalty).
   {
     const { data: agentData } = await client.GET("/my/agent");
     if (agentData) {
@@ -503,20 +517,50 @@ async function executeBuyOrder(params: {
       );
 
       if (maxAffordableUnits <= 0) {
-        logger.warn("Cannot afford any units — completing task gracefully", {
+        if (action.isPrimary) {
+          // Yield and retry — credits may recover quickly once other ships finish selling.
+          const retries = (meta.lowCreditRetries ?? 0) + 1;
+          if (retries <= ctx.settings.credits.lowCreditMaxRetries) {
+            meta.lowCreditRetries = retries;
+            persistTradeTaskMeta(task.id, meta);
+            const waitMs = ctx.settings.credits.lowCreditRetryTicks * TRADE_TICK_INTERVAL_MS;
+            updateNextTickAt(shipSymbol, Date.now() + waitMs);
+            logger.warn("Cannot afford any units — yielding for credit recovery", {
+              shipSymbol,
+              taskId: task.id,
+              tradeSymbol: action.tradeSymbol,
+              credits: agentData.data.credits,
+              creditFloor,
+              unitPrice,
+              retries,
+              maxRetries: ctx.settings.credits.lowCreditMaxRetries,
+              waitMs,
+            });
+            return "continue";
+          }
+          // Max retries reached — complete gracefully, no failure streak penalty
+          meta.lowCreditRetries = 0;
+          persistTradeTaskMeta(task.id, meta);
+          logger.warn("Cannot afford any units — max retries reached, completing task gracefully", {
+            shipSymbol,
+            taskId: task.id,
+            tradeSymbol: action.tradeSymbol,
+            credits: agentData.data.credits,
+            creditFloor,
+            unitPrice,
+            retries,
+          });
+          return "complete";
+        }
+        // Supplemental: skip and remove its sell legs
+        logger.warn("Cannot afford supplemental units — skipping", {
           shipSymbol,
           taskId: task.id,
           tradeSymbol: action.tradeSymbol,
           credits: agentData.data.credits,
           creditFloor,
           unitPrice,
-          isPrimary: action.isPrimary,
         });
-        if (action.isPrimary) {
-          // Complete (not fail) — ship stays healthy, no failure streak penalty
-          return "complete";
-        }
-        // Supplemental: skip and remove its sell legs
         meta.legs[meta.currentLegIndex].actions = meta.legs[meta.currentLegIndex].actions.filter(
           (a) => !(a.action === "BUY" && a.tradeSymbol === action.tradeSymbol)
         );
@@ -536,68 +580,48 @@ async function executeBuyOrder(params: {
             if (expectedSellPrice !== null) {
               const partialProfit = (expectedSellPrice - unitPrice) * maxAffordableUnits;
               if (partialProfit <= fuelCostCredits) {
-                // CRUISE is not viable at this capital level.
-                // Last resort: check whether DRIFT makes the partial trade profitable.
-                // DRIFT costs ~1 fuel unit per leg (flat, regardless of distance), making
-                // it dramatically cheaper for long routes. Only attempt if driftFuelCostCredits
-                // was stored at planning time and the task hasn't already switched to DRIFT.
-                const driftFuelCost = meta.driftFuelCostCredits;
-                if (
-                  driftFuelCost !== undefined &&
-                  driftFuelCost >= 0 &&
-                  meta.flightMode !== "DRIFT" &&
-                  partialProfit > driftFuelCost
-                ) {
+                // CRUISE is not profitable at this capital level. Yield and retry rather
+                // than permanently switching to DRIFT (which locks a ship for ~1 hour).
+                // Credits typically recover within a few ticks as other ships sell cargo.
+                const retries = (meta.lowCreditRetries ?? 0) + 1;
+                if (retries <= ctx.settings.credits.lowCreditMaxRetries) {
+                  meta.lowCreditRetries = retries;
+                  persistTradeTaskMeta(task.id, meta);
+                  const waitMs = ctx.settings.credits.lowCreditRetryTicks * TRADE_TICK_INTERVAL_MS;
+                  updateNextTickAt(shipSymbol, Date.now() + waitMs);
                   logger.info(
-                    "Partial buy not profitable in CRUISE — switching to DRIFT bootstrap mode (last resort)",
+                    "Partial buy not profitable in CRUISE — yielding for credit recovery",
                     {
                       shipSymbol,
                       taskId: task.id,
                       tradeSymbol: action.tradeSymbol,
                       affordableUnits: maxAffordableUnits,
                       partialProfit,
-                      cruiseFuelCost: fuelCostCredits,
-                      driftFuelCost,
+                      fuelCostCredits,
                       credits: agentData.data.credits,
                       creditFloor,
+                      retries,
+                      maxRetries: ctx.settings.credits.lowCreditMaxRetries,
+                      waitMs,
                     }
                   );
-                  // Switch task to DRIFT flight mode (last resort — only reached when CRUISE fails)
-                  meta.flightMode = "DRIFT";
-                  meta.fuelCostCredits = driftFuelCost;
-                  // Load additional profitable goods available at this market that sell at
-                  // the primary sell destination, maximizing value of the single DRIFT trip.
-                  enrichBuyLegForDriftMode({
-                    meta,
-                    liveMarketGoods,
-                    primaryTradeSymbol: action.tradeSymbol,
-                    remainingCargo: (ship.cargo.capacity - ship.cargo.units) - maxAffordableUnits,
-                    resetDate: ctx.resetDate,
-                  });
-                  persistTradeTaskMeta(task.id, meta);
-                  // Fall through: buy maxAffordableUnits of the primary good
-                } else {
-                  // Neither CRUISE nor DRIFT is viable — complete gracefully
-                  const reason =
-                    driftFuelCost === undefined
-                      ? "no DRIFT cost estimate available"
-                      : meta.flightMode === "DRIFT"
-                      ? "already in DRIFT mode"
-                      : `partial profit ${partialProfit} ≤ DRIFT fuel ${driftFuelCost ?? "unknown"}`;
-                  logger.info("Partial buy not profitable after fuel — completing task", {
-                    shipSymbol,
-                    taskId: task.id,
-                    tradeSymbol: action.tradeSymbol,
-                    affordableUnits: maxAffordableUnits,
-                    partialProfit,
-                    fuelCostCredits,
-                    driftFuelCost,
-                    credits: agentData.data.credits,
-                    creditFloor,
-                    reason,
-                  });
-                  return "complete";
+                  return "continue";
                 }
+                // Max retries reached — complete gracefully, no failure streak penalty
+                meta.lowCreditRetries = 0;
+                persistTradeTaskMeta(task.id, meta);
+                logger.info("Partial buy not profitable after fuel — max retries reached, completing task", {
+                  shipSymbol,
+                  taskId: task.id,
+                  tradeSymbol: action.tradeSymbol,
+                  affordableUnits: maxAffordableUnits,
+                  partialProfit,
+                  fuelCostCredits,
+                  credits: agentData.data.credits,
+                  creditFloor,
+                  retries,
+                });
+                return "complete";
               }
             }
           }
@@ -669,7 +693,9 @@ async function executeBuyOrder(params: {
     });
   }
 
-  // Remove this BUY action from the leg — it's done
+  // Remove this BUY action from the leg — it's done. Reset any low-credit retry
+  // counter so a future credit crunch on this task starts fresh.
+  meta.lowCreditRetries = 0;
   meta.legs[meta.currentLegIndex].actions = meta.legs[meta.currentLegIndex].actions.filter(
     (a) => !(a.action === "BUY" && a.tradeSymbol === action.tradeSymbol)
   );
@@ -703,7 +729,69 @@ async function executeSellAction(params: {
     return "continue";
   }
 
-  const unitsToSell = cargoItem.units;
+  // Fetch live market data to confirm the market still accepts this good and to get the
+  // current trade volume. Mirrors the same pattern used in executeBuyAction.
+  const { data: marketData, error: marketFetchErr } = await client.GET(
+    "/systems/{systemSymbol}/waypoints/{waypointSymbol}/market",
+    {
+      params: {
+        path: {
+          systemSymbol: ship.nav.systemSymbol,
+          waypointSymbol: ship.nav.waypointSymbol,
+        },
+      },
+    }
+  );
+
+  if (marketFetchErr || !marketData) {
+    logger.warn("Failed to fetch live market data for sell validation", {
+      shipSymbol,
+      taskId: task.id,
+      tradeSymbol: action.tradeSymbol,
+    });
+  }
+
+  if (marketData?.data) {
+    saveMarketSnapshot(marketData.data);
+  }
+
+  const liveGood = marketData?.data?.tradeGoods?.find(
+    (g) => g.symbol === action.tradeSymbol
+  );
+
+  // If we got live data and the market no longer accepts this good, reroute immediately
+  // rather than waiting to discover it from an API error.
+  if (marketData && !marketFetchErr && (!liveGood || (liveGood.type !== "IMPORT" && liveGood.type !== "EXCHANGE"))) {
+    logger.warn("Market no longer accepts this good for selling, rerouting", {
+      shipSymbol,
+      taskId: task.id,
+      tradeSymbol: action.tradeSymbol,
+      waypointSymbol: ship.nav.waypointSymbol,
+    });
+    return handleUnsellableGood({
+      ship,
+      task,
+      meta,
+      action,
+      client,
+      ctx,
+      shipSymbol,
+      units: cargoItem.units,
+    });
+  }
+
+  // Determine how many units to sell this tick, capped to the market's trade volume per
+  // transaction. Fall back to the snapshot trade volume if the live fetch failed, or sell
+  // all units if no data is available at all (preserves prior behaviour in the worst case).
+  let tradeVolume: number | undefined = liveGood ? Number(liveGood.tradeVolume) : undefined;
+  if (!Number.isFinite(tradeVolume) || (tradeVolume ?? 0) <= 0) {
+    const snapshot = getLatestMarketSnapshot(ship.nav.waypointSymbol, ctx.resetDate);
+    const snapGood = snapshot?.tradeGoods?.find((g) => g.symbol === action.tradeSymbol);
+    const snapVolume = snapGood ? Number(snapGood.tradeVolume) : undefined;
+    tradeVolume = Number.isFinite(snapVolume) && (snapVolume ?? 0) > 0 ? snapVolume : undefined;
+  }
+  const unitsToSell =
+    tradeVolume !== undefined ? Math.min(cargoItem.units, tradeVolume) : cargoItem.units;
 
   const { data, error } = await client.POST("/my/ships/{shipSymbol}/sell", {
     params: { path: { shipSymbol } },
@@ -732,7 +820,7 @@ async function executeSellAction(params: {
         client,
         ctx,
         shipSymbol,
-        units: unitsToSell,
+        units: cargoItem.units,
       });
     }
 
@@ -775,13 +863,18 @@ async function executeSellAction(params: {
       units: unitsToSell,
       totalPrice: data.data.transaction.totalPrice,
       isPrimary: action.isPrimary,
+      remainingUnits: cargoItem.units - unitsToSell,
     });
   }
 
-  // Remove completed sell action from leg
-  meta.legs[meta.currentLegIndex].actions = meta.legs[meta.currentLegIndex].actions.filter(
-    (a) => !(a.action === "SELL" && a.tradeSymbol === action.tradeSymbol)
-  );
+  // Only remove the sell action once all cargo for this good has been sold.
+  // If there are remaining units (e.g. cargo exceeds one transaction's trade volume),
+  // leave the action in place so the next tick continues selling in batches.
+  if (cargoItem.units - unitsToSell <= 0) {
+    meta.legs[meta.currentLegIndex].actions = meta.legs[meta.currentLegIndex].actions.filter(
+      (a) => !(a.action === "SELL" && a.tradeSymbol === action.tradeSymbol)
+    );
+  }
   persistTradeTaskMeta(task.id, meta);
 
   updateTag("my-ships");
@@ -816,16 +909,29 @@ async function handleUnsellableGood(params: {
     cargo: cargoForCheck,
     resetDate: ctx.resetDate,
     returnWaypointSymbol: undefined,
+    excludeWaypointSymbols: [ship.nav.waypointSymbol],
   });
 
   if (altMarket && altMarket.netRevenue > 0) {
+    // Cap units to the target market's snapshot trade volume so the rerouted sell leg is
+    // correctly sized. executeSellAction will handle any remaining units in subsequent ticks.
+    const altSnapshot = getLatestMarketSnapshot(altMarket.waypointSymbol, ctx.resetDate);
+    const altGood = altSnapshot?.tradeGoods?.find(
+      (g) => g.symbol === action.tradeSymbol && (g.type === "IMPORT" || g.type === "EXCHANGE")
+    );
+    const altTradeVolume = altGood ? Number(altGood.tradeVolume) : undefined;
+    const sellUnits =
+      Number.isFinite(altTradeVolume) && (altTradeVolume ?? 0) > 0
+        ? Math.min(units, altTradeVolume!)
+        : units;
+
     // Add a new sell leg after the current one
     const newSellLeg: TradeLeg = {
       waypointSymbol: altMarket.waypointSymbol,
       actions: [
         {
           tradeSymbol: action.tradeSymbol,
-          units,
+          units: sellUnits,
           action: "SELL",
           expectedPrice: altMarket.grossRevenue / units,
           isPrimary: action.isPrimary,

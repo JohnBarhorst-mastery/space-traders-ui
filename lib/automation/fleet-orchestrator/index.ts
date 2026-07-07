@@ -3,6 +3,7 @@ import "server-only";
 import type {
   TickContext,
   ShipRole,
+  AcquirePricingDataTaskMeta,
 } from "@/lib/automation/types";
 import {
   IDLE_ESCALATE_TICKS,
@@ -21,8 +22,11 @@ import {
   getAutomatedShips,
   ensureShipRoleDefaults,
   isShipTaskInBackoff,
+  createFleetTask,
+  assignFleetTask,
 } from "@/lib/db/fleet";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
+import { getProbeAssignment } from "@/lib/db/probe-assignments";
 import {
   hasGasSiphon,
   hasMiningLaser,
@@ -53,8 +57,8 @@ import {
   prewarmWaypointCaches as prewarmWaypointCachesFlow,
 } from "@/lib/automation/fleet-orchestrator/waypoint-cache";
 import {
-  assignScoutFallbackTask as assignScoutFallbackTaskFlow,
-} from "@/lib/automation/fleet-orchestrator/scout-assignment";
+  assignMarketScanTask as assignMarketScanTaskFlow,
+} from "@/lib/automation/fleet-orchestrator/market-scan-assignment";
 import {
   tryPurchaseNextShip as tryPurchaseNextShipFlow,
 } from "@/lib/automation/fleet-orchestrator/purchase";
@@ -65,6 +69,7 @@ import {
 import {
   assignTradeRoutes,
 } from "@/lib/automation/fleet-orchestrator/trader-assignment";
+import { createApiClient } from "@/lib/api/client";
 import {
   isExpansionReady,
   tryLaunchExpansion,
@@ -246,7 +251,7 @@ export class FleetOrchestrator {
     await this.assignIdleShips(ships);
 
     // Assign trade routes to idle TRADER-eligible ships.
-    this.assignTradeRoutes(ships, automatedSymbols);
+    await this.assignTradeRoutes(ships, automatedSymbols);
 
     // Check expansion trigger: if enough SHUTTLEs are trading and expansion is
     // enabled, launch COMMAND on an ESTABLISH_SYSTEM mission.
@@ -296,7 +301,7 @@ export class FleetOrchestrator {
     await this.assignIdleShips(ships);
 
     // Assign trade routes to idle TRADER-eligible ships.
-    this.assignTradeRoutes(ships, automatedSymbols);
+    await this.assignTradeRoutes(ships, automatedSymbols);
   }
 
   private async tryPurchaseNextShip(
@@ -375,7 +380,7 @@ export class FleetOrchestrator {
    *     tryPurchaseNextShip can preempt TRADE if needed, or
    *   - Insert a new assignment step before this method in the tick order.
    */
-  private assignTradeRoutes(ships: Ship[], automatedSymbols: Set<string>): void {
+  private async assignTradeRoutes(ships: Ship[], automatedSymbols: Set<string>): Promise<void> {
     if (!this.ctx.settings.fleet.traderTeamsEnabled) return;
     if (this.ctx.settings.trading.maxTraderShips <= 0) return;
 
@@ -399,6 +404,19 @@ export class FleetOrchestrator {
         activeTradeTasks.push({ metadata: task.metadata });
       }
     }
+
+    // Fetch current credit balance once to budget route assignments for this tick.
+    // Shared across all systems so home + secondary assignments don't double-spend.
+    // If the fetch fails, allow all assignments (best-effort — the BUY-time check
+    // still enforces the floor at execution time).
+    const client = createApiClient(this.ctx.token);
+    const { data: agentData } = await client.GET("/my/agent");
+    const creditFloor = this.ctx.settings.credits.tradeCreditFloor;
+    const creditBudget = {
+      remaining: agentData
+        ? Math.max(0, agentData.data.credits - creditFloor)
+        : Number.MAX_SAFE_INTEGER,
+    };
 
     // Run trade assignment for home system + all established secondary systems
     const activeSystems = getActiveSystems(homeSystem);
@@ -448,6 +466,7 @@ export class FleetOrchestrator {
         systemSymbol,
         idleTraderShips,
         activeTradeTasks,
+        creditBudget,
       });
     }
   }
@@ -575,13 +594,14 @@ export class FleetOrchestrator {
           continue;
         }
 
-        if (roleRow?.role === "SCOUT") {
-          const assigned = await this.assignScoutFallbackTask(ship, roleRow.role);
-          if (assigned) {
-            clearShipIdleTracking(ship.symbol);
-          } else {
-            await this.handleIdleShip(ship, prevIdleTicks, "SCOUT_SLEEP");
-          }
+        // BEACON ships are permanently stationed at a single waypoint.
+        // assignBeaconSentinelTask handles both the "has assignment" case
+        // (creates/restores the 1-waypoint sentinel task) and the "no assignment
+        // yet" case (keeps role BEACON, bumps idle tracking, waits for
+        // deployProbesWithWaypoints to station the probe). BEACON ships never
+        // reach the cargo-capacity, hauler, or general-fallback branches below.
+        if (roleRow?.role === "BEACON") {
+          await this.assignBeaconSentinelTask(ship, prevIdleTicks);
           continue;
         }
 
@@ -596,7 +616,7 @@ export class FleetOrchestrator {
           continue;
         }
 
-        const assigned = await this.assignScoutFallbackTask(ship, roleRow?.role);
+        const assigned = await this.assignMarketScanTask(ship, roleRow?.role);
         if (assigned) {
           clearShipIdleTracking(ship.symbol);
         } else {
@@ -613,7 +633,7 @@ export class FleetOrchestrator {
   ): Promise<void> {
     const currentRole = getShipRoleRow(ship.symbol)?.role ?? "IDLE";
     const isSpecialized =
-      reason === "SCOUT_SLEEP" ||
+      reason === "BEACON_UNASSIGNED" ||
       reason === "HAULER_WAITING_PICKUP" ||
       reason === "TASK_BACKOFF";
     const threshold = isSpecialized
@@ -623,7 +643,7 @@ export class FleetOrchestrator {
     const isHaulerContext = this.isDedicatedHaulerShip(ship, currentRole);
 
     if (!isHaulerContext && currentRole !== "COMMAND" && nextIdleTicks >= threshold) {
-      const assigned = await this.assignScoutFallbackTask(ship, currentRole);
+      const assigned = await this.assignMarketScanTask(ship, currentRole);
       if (assigned) {
         clearShipIdleTracking(ship.symbol);
         return;
@@ -634,14 +654,14 @@ export class FleetOrchestrator {
     // trade routes from its current position for an extended period is treated as
     // stranded. Reposition it via a pricing-data circuit — the nearest-neighbor
     // route will navigate it toward populated markets where routes exist.
-    // currentRole is "IDLE" by this point so the scout-fallback role guard
+    // currentRole is "IDLE" by this point so the market-scan role guard
     // won't block it.
     if (
       isHaulerContext &&
       reason === "HAULER_WAITING_PICKUP" &&
       nextIdleTicks >= IDLE_ESCALATE_TICKS_HAULER_STUCK
     ) {
-      const assigned = await this.assignScoutFallbackTask(ship, currentRole);
+      const assigned = await this.assignMarketScanTask(ship, currentRole);
       if (assigned) {
         clearShipIdleTracking(ship.symbol);
         return;
@@ -654,14 +674,77 @@ export class FleetOrchestrator {
     bumpShipIdleTracking(ship.symbol, reason);
   }
 
-  private async assignScoutFallbackTask(
+  private async assignMarketScanTask(
     ship: Ship,
     roleHint?: string
   ): Promise<boolean> {
-    return assignScoutFallbackTaskFlow({
+    return assignMarketScanTaskFlow({
       ctx: this.ctx,
       ship,
       roleHint,
+    });
+  }
+
+  /**
+   * Assign or re-assign a BEACON ship to its permanent single-waypoint sentinel task.
+   *
+   * Called from assignIdleShips when a BEACON-role ship has no current task —
+   * which happens after a sentinel task fails (e.g. API error) or on first tick
+   * after a fresh probe deployment.
+   *
+   * If the probe has a probe_assignments row, a new 1-waypoint ACQUIRE_PRICING_DATA
+   * task is created for its assigned waypoint. If no assignment exists yet (probe
+   * still waiting for deployment to station it), the ship is held idle.
+   */
+  private async assignBeaconSentinelTask(
+    ship: Ship,
+    prevIdleTicks: number
+  ): Promise<void> {
+    const assignment = getProbeAssignment(ship.symbol);
+
+    if (!assignment) {
+      // No station assignment yet — probe is waiting for deployProbesWithWaypoints
+      // to assign it to a waypoint.
+      //
+      // Do NOT call handleIdleShip here. That function overwrites the role to
+      // "IDLE", which removes the BEACON identity and eventually escalates the
+      // ship into assignMarketScanTask after a few idle ticks. Instead, update
+      // idle tracking directly so the role stays "BEACON" for the next tick.
+      upsertShipRole(ship.symbol, { role: "BEACON" });
+      bumpShipIdleTracking(ship.symbol, "BEACON_UNASSIGNED");
+      return;
+    }
+
+    // Build a sentinel task: a single-waypoint loop for the assigned market.
+    const waypoints =
+      getCachedSystemWaypoints(ship.nav.systemSymbol, this.ctx.resetDate) ?? [];
+    const targetWp = waypoints.find((wp) => wp.symbol === assignment.waypointSymbol);
+
+    const sentinelMeta: AcquirePricingDataTaskMeta = {
+      route: [
+        {
+          waypointSymbol: assignment.waypointSymbol,
+          hasMarket:
+            targetWp?.traits.some((t) => t.symbol === "MARKETPLACE") ?? false,
+          hasShipyard:
+            targetWp?.traits.some((t) => t.symbol === "SHIPYARD") ?? false,
+        },
+      ],
+      routeIndex: 0,
+    };
+
+    const task = createFleetTask({
+      type: "ACQUIRE_PRICING_DATA",
+      metadata: sentinelMeta,
+    });
+    assignFleetTask(task.id, ship.symbol);
+    upsertShipRole(ship.symbol, { role: "BEACON", currentTaskId: task.id });
+    clearShipIdleTracking(ship.symbol);
+
+    orchestratorLogger.info("Assigned beacon sentinel task", {
+      shipSymbol: ship.symbol,
+      assignedWaypoint: assignment.waypointSymbol,
+      taskId: task.id,
     });
   }
 

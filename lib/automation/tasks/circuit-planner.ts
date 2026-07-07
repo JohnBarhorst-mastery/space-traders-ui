@@ -6,7 +6,7 @@ import type { TradingSettings } from "@/lib/settings/sections/trading";
 import type { EnrichedTradeRoute } from "./trade-route-policy";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import { getLatestMarketSnapshot, getMarketSnapshotAge } from "@/lib/db/market";
-import { calcDistance, calcFuelCost } from "@/lib/nav-estimates";
+import { calcDistance, calcFuelCost, SHIP_FUEL_UNITS_PER_MARKET_UNIT } from "@/lib/nav-estimates";
 import { rankTradeRoutes, enrichRouteWithSupplementals } from "./trade-route-policy";
 
 const logger = createAutomationLogger("circuitPlanner");
@@ -188,7 +188,7 @@ function findRebuyCandidates(params: {
         continue;
       }
 
-      const fuelCostCredits = fuelUnits * fuelUnitPrice;
+      const fuelCostCredits = (fuelUnits / SHIP_FUEL_UNITS_PER_MARKET_UNIT) * fuelUnitPrice;
       const netPerUnit = sellPrice - purchasePrice - fuelCostCredits / tradeVolume;
       if (netPerUnit <= 0) continue;
 
@@ -201,7 +201,7 @@ function findRebuyCandidates(params: {
 
     if (!bestSellWaypoint) continue;
 
-    const fuelCostCredits = bestFuelUnits * fuelUnitPrice;
+    const fuelCostCredits = (bestFuelUnits / SHIP_FUEL_UNITS_PER_MARKET_UNIT) * fuelUnitPrice;
     const netProfitPerUnit =
       bestSellPrice - purchasePrice - fuelCostCredits / tradeVolume;
 

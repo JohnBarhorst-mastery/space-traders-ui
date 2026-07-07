@@ -282,7 +282,7 @@ export function createAndAssignScrapTask(
   const task = createFleetTask({ type: "SCRAP", metadata: meta });
   assignFleetTask(task.id, ship.symbol);
   upsertShipRole(ship.symbol, {
-    role: "SCOUT",
+    role: "BEACON",
     currentTaskId: task.id,
   });
 

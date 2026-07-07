@@ -8,6 +8,188 @@ OAS spec at project root: `space-traders-oas.json` (OpenAPI 3.0.1, 78 schemas, 6
 
 ## Completed
 
+### 53. Contract automation — Phase 3: smart accept + upfront strategy
+
+- **Scope**: Replaces the mining-era `shouldAcceptContract` heuristic (compared
+  contract payout to _sell prices_ of mineable goods — meaningless post-mining
+  removal) with a real buy-to-fulfill valuation modeling market acquisition
+  cost, route fuel, deadline, and margin. Gated behind
+  `settings.contracts.enabled && settings.contracts.autoAccept`. Default: off.
+- **Grill decisions** (from Phase 3 plan interview):
+  1. **No legacy fallback** — `shouldAcceptContract` and its test file deleted;
+     `rankMinableGoods` retained as dormant code (was the only caller).
+  2. **REJECTED contracts stick** until server withdraws the offer (orphan-prune
+     in `reconcileFromServer` handles cleanup). No market-refresh re-eval this
+     phase.
+  3. **`credit_events.ship_symbol = "CONTRACT"` sentinel** for accept events
+     (column is NOT NULL and no ship is attributable to a contract accept).
+  4. **UPFRONT_ONLY** stores `projectedNetProfit = onAccepted, projectedCost = 0`
+     for post-mortem clarity.
+- **New module** (`lib/automation/contracts/acquisition.ts`):
+  `findCheapestAcquisitionInReach(tradeSymbol, destinationSymbol, systemSymbol,
+  resetDate): AcquisitionPlan | null`. Iterates in-system marketplaces, filters
+  to `EXPORT`/`EXCHANGE` snapshots for the good, validates reachability to the
+  contract destination via `planSameSystemRoute` (`navigation/route-planner.ts`)
+  using a hypothetical fuel-full hauler (capacity 1200, CRUISE). Selects the
+  plan with the lowest `unitPurchasePrice`; ties broken by lower `fuelCost`,
+  then lex source-waypoint symbol. Returns `null` if no viable path. Cross-system
+  acquisition via jump gate is deferred.
+- **New module** (`lib/automation/contracts/valuation.ts`): pure
+  `evaluateContract(contract, ctx, systemSymbol): AcceptDecision`. Implements
+  the decision tree from the plan doc §Phase 3 verbatim. Returns one of
+  `REJECT { reason }`, `ACCEPT_FOR_FULFILL { projectedNetProfit, projectedCost,
+  acquisitionPlans }`, or `ACCEPT_UPFRONT_ONLY { onAcceptedCredits, expiresAt }`.
+- **Rewired `fleet-orchestrator/contracts.ts`**:
+  - Removed `rankMinableGoods` + `shouldAcceptContract` imports.
+  - Added `shouldRunAutoAccept(ctx)` gate helper (checks `enabled && autoAccept`);
+    when off, `evaluateContracts` skips the accept path entirely — users still
+    accept manually via the UI.
+  - New `filterEvaluableOffered(offered, rejectedIds)` skips contracts we've
+    locally-recorded REJECTED (fetched via `listContractsByStatus(["REJECTED"])`).
+  - For each evaluable offer, calls `evaluateContract`; branches:
+    - `REJECT` → `recordRejection({ contract, reason })` + info log.
+    - `ACCEPT_FOR_FULFILL` → POST `/accept` → `recordAccept({ strategy: "FULFILL",
+      projectedNetProfit, projectedCost })` + `recordCreditEvent({ eventType:
+      "CONTRACT", shipSymbol: "CONTRACT", creditDelta: onAccepted, creditsAfter:
+      agent.credits })`.
+    - `ACCEPT_UPFRONT_ONLY` → POST `/accept` → `recordAccept({ strategy:
+      "UPFRONT_ONLY", projectedNetProfit: onAccepted, projectedCost: 0 })` +
+      credit event.
+  - All state-write paths are best-effort try/catch — the loop never breaks on
+    persistence failure.
+- **Deleted**: `shouldAcceptContract` from `lib/automation/trade-valuation.ts`
+  and its test file `__tests__/lib/automation/trade-valuation.test.ts` (9
+  tests). `rankMinableGoods` remains with a deprecation comment noting it is
+  currently unused.
+- **Testing** (+24 net new tests, 210 total):
+  - `__tests__/lib/automation/contracts/acquisition.test.ts` (11 tests):
+    empty-cache/missing-dest/no-market/no-snapshot rejects; cheapest-by-price
+    selection; EXCHANGE goods accepted; tie-breaks by fuel; MARKETPLACE-trait
+    filter enforced; source==destination → 0 fuel; invalid price/volume
+    skipped; refuel-stop field default.
+  - `__tests__/lib/automation/contracts/valuation.test.ts` (11 tests): full
+    decision-matrix — no-deliver-terms, no-acquisition-path (with & without
+    upfront), deadline too close, negative net profit, margin below threshold,
+    happy-path single-term with correct projections, multi-term aggregation,
+    fuel exclusion via `includeFuelCostInMargin=false`, UPFRONT_ONLY happy
+    path, UPFRONT_ONLY rejects on low upfront or too-far deadline.
+  - `__tests__/lib/automation/contract-state/index.test.ts` (+3): `recordRejection`
+    describe block — transitions to REJECTED, stores reason, preserves
+    projections, forces strategy=null.
+  - `__tests__/lib/automation/fleet-orchestrator/contracts.test.ts` (+7):
+    `shouldRunAutoAccept` gate (4 cases across toggle combinations) +
+    `filterEvaluableOffered` (3 cases).
+- **UI**: none. Settings section shipped in Phase 2; Phase 3 only adds
+  behavior behind the existing toggles.
+- Validation: `yarn tsc --noEmit` ✅, `yarn test` 210/210 pass.
+- **Not yet implemented (Phase 4+)**: synthetic contract trade routes (buy-to-
+  fulfill injection into `trade-route-policy`), SELL protection for contract
+  goods, auto-negotiate loop, deliver/fulfill credit_events writes.
+
+### 52. Contract automation — Phase 2: settings section + local state manager (scaffolding, no behavior change)
+
+- **Scope**: Adds the infrastructure Phases 3–5 will consume — no policy changes yet. Master
+  `settings.contracts.enabled` defaults to `false`; when off (default) only the Phase 1 fulfill
+  sweep runs, and all Phase 3+ consumers read the same durable state we'd already be tracking.
+- **Settings** (`lib/settings/sections/contracts.ts`, `types.ts`, `index.ts`): New
+  `ContractsSettings` section with `enabled`, `autoAccept`, `autoNegotiate`, `autoBuyToFulfill`,
+  `minMargin` (default 0.15), `minHoursBeforeDeadline` (12), `includeFuelCostInMargin`,
+  `upfrontOnlyStrategy` (false), `upfrontOnlyMinCredits` (20k), `upfrontOnlyMaxDeadlineHours` (24).
+  Wired into `AutomationSettings`, `DEFAULT_SETTINGS`, `mergeWithDefaults`.
+- **DB tables** (`lib/db/schema.ts` + `client.ts`):
+  - `contract_state` — one row per contract with `status` (OFFERED | ACCEPTED | FULFILLED |
+    EXPIRED | ABANDONED | REJECTED), lifecycle timestamps, per-contract payment values,
+    `strategy` (FULFILL | UPFRONT_ONLY), and projection fields for post-mortem analysis
+  - `contract_term_state` — composite PK on (contractId, tradeSymbol, destinationSymbol);
+    stores `unitsRequired`/`unitsFulfilled` (server truth). In-flight units are derived
+    per-tick, not persisted.
+  - Indexes on `status` and `trade_symbol` for common query patterns.
+- **CRUD helpers** (`lib/db/contracts.ts`): `upsertContractState`, `upsertContractTerm`,
+  `getContractStateRow`, `listContractsByStatus`, `getContractTermRows`,
+  `getAcceptedContractTermRows`, `updateContractStatus`, `deleteContractState`,
+  `markContractsExpiredIfPastDeadline` (bulk-transition ACCEPTED/OFFERED past deadline to
+  EXPIRED).
+- **State manager** (`lib/automation/contract-state/index.ts`): Business-logic wrapper.
+  Public API: `reconcileFromServer` (sync local rows to server snapshot with orphan pruning
+  for OFFERED/REJECTED/ABANDONED but not ACCEPTED — defensive), `recordAccept` (stores
+  strategy + projections), `recordDelivery` (per-term update, no status change),
+  `recordFulfill` (transition to FULFILLED + stamp), `recordNegotiation` (creates OFFERED),
+  `recordRejection` (persists reason, prevents re-eval), `markExpiredIfPastDeadline`,
+  `getOutstandingNeeds` (multi-term-aware pricePerUnit = onFulfilled / totalUnits, filters
+  UPFRONT_ONLY), `canReserveUnits` (caps at unfulfilled remaining), status-projection helper
+  with precedence: server-fulfilled → server-accepted → expired → preserved-local-reject-or-abandon → offered.
+- **Wired into loop**: `evaluateContracts` now calls `reconcileFromServer(contracts)` +
+  `markExpiredIfPastDeadline(now)` at the top of every invocation. `deliver-contract.ts`
+  calls `recordDelivery` after each delivery response and `recordFulfill` after successful
+  fulfill. Sweep-fulfilled contracts also mirror to `recordFulfill`. All errors are
+  best-effort — the local state cannot break the automation loop.
+- **UI**: New "Contracts" section added to `components/dashboard/SettingsForm.tsx`, following
+  the existing SectionCard pattern. Exposes all 10 settings with dirty-state tracking and
+  section-scoped save; reset-to-defaults clears the dirty flag.
+- **Testing**: 30 new unit tests in `__tests__/lib/automation/contract-state/index.test.ts`
+  cover `projectStatus` (9 cases including local-preservation and server-precedence),
+  `parseIsoOrNull`, reconcile lifecycle (new row / persistence / orphan pruning / accepted
+  ghost preservation / rejected pruning), record{Accept,Delivery,Fulfill}, `getOutstandingNeeds`
+  (single-term, multi-term price distribution, fully-delivered exclusion, UPFRONT_ONLY
+  exclusion, offered-not-included), `canReserveUnits` cap behavior, and
+  `markExpiredIfPastDeadline`. DB layer is mocked (`vi.mock('@/lib/db/contracts')`) with an
+  in-memory map so tests are pure.
+- Validation: `yarn tsc --noEmit` ✅, `yarn test` 186/186 pass (30 new + 156 pre-existing).
+- **Not yet implemented (Phase 3+)**: Valuation using `onAccepted` + market buy prices,
+  synthetic trade routes injecting contract destinations, SELL protection for contract goods,
+  auto-negotiate loop, `credit_events` writes on accept/deliver/fulfill.
+
+### 51. Contract automation — Phase 1: auto-fulfill delivered contracts (bug fix)
+
+- **Root cause**: `deliver-contract.ts` computed `isFulfilled` locally after the final delivery
+  but never posted `POST /my/contracts/{id}/fulfill`. `onFulfilled` credits sat unclaimed on the
+  server until a user clicked the "Fulfill" button in the UI. Grep confirmed the fulfill
+  endpoint was called from exactly one place — the manual server action in
+  `lib/actions/contracts.ts:45`.
+- **Plan**: See `.opencode/plans/contract-automation.md` for the full six-phase rollout.
+  Phase 1 is a standalone always-on bug fix; Phases 2–6 introduce a Contracts settings section
+  with valuation, buy-to-fulfill trade route injection, SELL protection, and auto-negotiate,
+  all gated behind `settings.contracts.enabled` (default `false`).
+- **Fix 1** (`lib/automation/ship-state-machine/tasks/deliver-contract.ts`): After a delivery
+  where every term reaches `unitsFulfilled >= unitsRequired`, immediately `POST /fulfill`.
+  On success: fire `ctx.onContractStateChanged`, invalidate `my-contracts` + `my-agent` cache
+  tags, log `onFulfilledCredits`. On failure: log warn (the sweep will retry). Delivery task
+  still returns `"complete"` either way — the delivery itself succeeded.
+- **Fix 2** (`lib/automation/fleet-orchestrator/contracts.ts`): New
+  `sweepFulfillableContracts(ctx, contracts)` runs at the top of `evaluateContracts` on every
+  cadence (every tick in bootstrap, every 20 ticks in growth). Catches drift between deliver
+  and fulfill from prior versions, crashes between the two calls, or manual UI deliveries that
+  never fulfilled. Runs unconditionally — this is a bug fix, not new feature functionality.
+- **Testing**: New `__tests__/lib/automation/fleet-orchestrator/contracts.test.ts` covers the
+  pure filter logic (`contractIsFullyDelivered`, `findFulfillableContracts`) with 12 unit
+  tests spanning offered/accepted/fulfilled/partial/no-terms/multi-term cases.
+- Validation: `yarn tsc --noEmit` ✅, `yarn test` 156/156 pass (12 new + 144 pre-existing).
+
+### 50. Fix trade sell loop — trade volume overflow + reroute back to same waypoint
+
+- **Root cause**: `executeSellAction` sent all cargo units in a single API call
+  (`cargoItem.units`). SpaceTraders rejects transactions exceeding `tradeVolume` per call.
+  Ships at X1-G62-H57 (tradeVolume=6) carrying 7–15 units of SHIP_PARTS/SHIP_PLATING hit
+  this every tick.
+- **Compounding bug A**: `shouldJettisonAfterSellError` matched "trade volume" errors and
+  routed to `handleUnsellableGood`. Rerouting is wrong — the market accepts the good; it
+  just needs smaller batches.
+- **Compounding bug B**: `getBestNetSellMarketForCargo` gave the current waypoint a fuel cost
+  of 0 (already there), making it always the highest-ranked reroute target. New H57 leg
+  appended → ship advances through empty prior leg → tries same sell → fails again → hundreds
+  of empty H57 legs accumulated in task metadata.
+- **Fix 1** (`executeSellAction`): Added a live market fetch (mirrors `executeBuyAction`)
+  before every sell. If the good is absent from live data → reroute. Otherwise cap
+  `unitsToSell = min(cargoItem.units, liveGood.tradeVolume)` (fallback: snapshot tradeVolume,
+  then uncapped). Only remove the SELL action from the leg when cargo reaches zero — leaving
+  it in place for subsequent batch ticks.
+- **Fix 2** (`handleUnsellableGood`): Passes `excludeWaypointSymbols: [ship.nav.waypointSymbol]`
+  to `getBestNetSellMarketForCargo` so the current (failed) market is never the reroute target.
+  Caps rerouted sell leg units to the target market's snapshot tradeVolume.
+- **Fix 3** (`getBestNetSellMarketForCargo`): Added optional `excludeWaypointSymbols?: string[]`
+  parameter; skips those waypoints during ranking.
+- Validation: `yarn tsc --noEmit` ✅
+
 ### 49. Fix MINER initial positioning — DRIFT for new drones + block ACQUIRE_PRICING_DATA fallback
 
 - **Root cause A**: `ASSIGNABLE_SCOUT_ROLES` in `scout-assignment.ts` included `"MINER"` and `"SIPHONER"`. After 3 idle ticks with `NO_MINABLE_WAYPOINT`, `handleIdleShip` escalated to `assignScoutFallbackTask`, which assigned `ACQUIRE_PRICING_DATA`. Producers must never do pricing runs.

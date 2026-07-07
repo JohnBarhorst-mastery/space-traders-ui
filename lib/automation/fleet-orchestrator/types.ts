@@ -12,7 +12,7 @@ export type OutstandingContractTerm = {
 };
 
 export type IdleReasonCode =
-  | "SCOUT_SLEEP"
+  | "BEACON_UNASSIGNED"
   | "HAULER_WAITING_PICKUP"
   | "NO_CARGO_CAPACITY"
   | "NO_MINABLE_WAYPOINT"

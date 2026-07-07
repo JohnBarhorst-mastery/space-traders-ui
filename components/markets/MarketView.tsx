@@ -131,7 +131,7 @@ function PriceTable({
 
       {goods.map((good) => (
         <PriceRow
-          key={good.symbol}
+          key={`${good.symbol}-${good.type}`}
           good={good}
           dockedShips={dockedShips}
           waypointSymbol={market.symbol}

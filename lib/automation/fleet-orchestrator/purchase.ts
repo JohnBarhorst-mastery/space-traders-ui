@@ -481,7 +481,7 @@ export async function tryPurchaseNextShip({
     const task = createFleetTask({ type: "PURCHASE", metadata: meta, priority: 8 });
     assignFleetTask(task.id, stationedProbe.symbol);
     upsertShipRole(stationedProbe.symbol, {
-      role: "SCOUT", // Probes retain SCOUT role
+      role: "BEACON", // Probes retain BEACON role
       currentTaskId: task.id,
     });
 

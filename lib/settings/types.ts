@@ -15,6 +15,7 @@ export type { MaintenanceSettings } from "./sections/maintenance";
 export type { TradingSettings } from "./sections/trading";
 export type { SystemOverrideSettings } from "./sections/system-override";
 export type { ExpansionSettings } from "./sections/expansion";
+export type { ContractsSettings } from "./sections/contracts";
 
 import type { DaemonSettings } from "./sections/daemon";
 import type { FleetSettings } from "./sections/fleet";
@@ -24,6 +25,7 @@ import type { MaintenanceSettings } from "./sections/maintenance";
 import type { TradingSettings } from "./sections/trading";
 import type { SystemOverrideSettings } from "./sections/system-override";
 import type { ExpansionSettings } from "./sections/expansion";
+import type { ContractsSettings } from "./sections/contracts";
 
 export interface AutomationSettings {
   /**
@@ -54,4 +56,10 @@ export interface AutomationSettings {
   systemOverrides: Record<string, SystemOverrideSettings>;
   /** Multi-system expansion mission settings. */
   expansion: ExpansionSettings;
+  /**
+   * Contract automation loop (negotiate → accept → buy-to-fulfill → deliver →
+   * fulfill). Master `enabled` toggle is false by default; when off, only the
+   * always-on Phase 1 fulfill sweep runs.
+   */
+  contracts: ContractsSettings;
 }

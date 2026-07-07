@@ -18,7 +18,7 @@ import type { AutomationSettings } from "@/lib/settings/types";
 export type ShipRole =
   | "COMMAND"
   | "IDLE"
-  | "SCOUT"
+  | "BEACON"
   | "TRADER";
 
 // ─── Fleet task system ────────────────────────────────────────────────────────
@@ -275,6 +275,13 @@ export interface TradeTaskMeta {
    * machine. Used for telemetry and debugging.
    */
   circuitMode?: boolean;
+  /**
+   * Number of consecutive ticks this task has been paused because credits were
+   * too low to make the primary BUY profitable. Incremented each time the ship
+   * yields; reset to 0 after a successful BUY. Once this reaches
+   * `settings.credits.lowCreditMaxRetries`, the task completes gracefully.
+   */
+  lowCreditRetries?: number;
 }
 
 // ─── Establish system task ─────────────────────────────────────────────────────

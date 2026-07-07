@@ -169,8 +169,8 @@ describe("market intelligence reachability", () => {
     expect(best?.grossRevenue).toBe(2400);
     expect(best?.fuelRequired).toBe(100);
     expect(best?.fuelUnitPrice).toBe(1);
-    expect(best?.fuelCostCredits).toBe(100);
-    expect(best?.netRevenue).toBe(2300);
+    expect(best?.fuelCostCredits).toBe(1); // (100 ship-fuel-units / 100) * 1 credit/market-unit
+    expect(best?.netRevenue).toBe(2399);
   });
 
   it("returns null when no sellable non-fuel cargo is provided", () => {

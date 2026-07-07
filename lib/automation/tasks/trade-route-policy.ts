@@ -5,7 +5,7 @@ import type { TradeLeg, TradeGoodAction } from "@/lib/automation/types";
 import type { TradingSettings } from "@/lib/settings/sections/trading";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import { getLatestMarketSnapshot, getMarketSnapshotAge } from "@/lib/db/market";
-import { calcDistance, calcFuelCost } from "@/lib/nav-estimates";
+import { calcDistance, calcFuelCost, SHIP_FUEL_UNITS_PER_MARKET_UNIT } from "@/lib/nav-estimates";
 
 const logger = createAutomationLogger("tradeRoutePolicy");
 
@@ -317,12 +317,12 @@ export function rankTradeRoutes(params: {
           continue;
         }
 
-        const roundTripFuelCostCredits = (outboundFuelUnits + returnFuelUnits) * fuelUnitPrice;
+        const roundTripFuelCostCredits = ((outboundFuelUnits + returnFuelUnits) / SHIP_FUEL_UNITS_PER_MARKET_UNIT) * fuelUnitPrice;
 
         // DRIFT equivalent: 1 fuel unit per leg regardless of distance — last-resort bootstrap cost
         const driftOutboundFuelUnits = estimateFuelFromShip(ship, buyWp, "DRIFT") + estimateFuelBetween(buyWp, sellWp, "DRIFT");
         const driftReturnFuelUnits = estimateFuelBetween(sellWp, buyWp, "DRIFT");
-        const roundTripDriftFuelCostCredits = (driftOutboundFuelUnits + driftReturnFuelUnits) * fuelUnitPrice;
+        const roundTripDriftFuelCostCredits = ((driftOutboundFuelUnits + driftReturnFuelUnits) / SHIP_FUEL_UNITS_PER_MARKET_UNIT) * fuelUnitPrice;
 
         const grossProfit = (sellPrice - purchasePrice) * tradeVolume;
         const netProfit = grossProfit - roundTripFuelCostCredits;
@@ -544,7 +544,7 @@ export function enrichRouteWithSupplementals(params: {
             estimateFuelBetween(altSellWp, sellWp, flightMode)
           : 0;
         const extraFuelUnits = Math.max(0, detourFuelUnits - directFuelUnits);
-        const extraFuelCostCredits = extraFuelUnits * fuelUnitPrice;
+        const extraFuelCostCredits = (extraFuelUnits / SHIP_FUEL_UNITS_PER_MARKET_UNIT) * fuelUnitPrice;
 
         const grossPerUnit = sellPrice - purchasePrice;
         const extraFuelPerUnit =

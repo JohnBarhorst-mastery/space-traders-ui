@@ -209,7 +209,7 @@ export function deployProbesWithWaypoints(params: {
 
     const roleRow = getShipRoleRow(probe.symbol);
     upsertShipRole(probe.symbol, {
-      role: "SCOUT",
+      role: "BEACON",
       currentTaskId: intelTask.id,
       automationEnabled: roleRow?.automationEnabled ?? true,
     });

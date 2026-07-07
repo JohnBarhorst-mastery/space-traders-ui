@@ -3,7 +3,7 @@ import "server-only";
 import type { components } from "@/lib/api/types";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 import { getLatestMarketSnapshot } from "@/lib/db/market";
-import { calcDistance, calcFuelCost } from "@/lib/nav-estimates";
+import { calcDistance, calcFuelCost, SHIP_FUEL_UNITS_PER_MARKET_UNIT } from "@/lib/nav-estimates";
 
 type Ship = components["schemas"]["Ship"];
 type Waypoint = components["schemas"]["Waypoint"];
@@ -146,8 +146,10 @@ export function getBestNetSellMarketForCargo(params: {
   }>;
   resetDate: Date;
   returnWaypointSymbol?: string;
+  /** Waypoint symbols to exclude from consideration (e.g. the market that just rejected the sell). */
+  excludeWaypointSymbols?: string[];
 }): NetSellMarketMatch | null {
-  const { ship, cargo, resetDate, returnWaypointSymbol } = params;
+  const { ship, cargo, resetDate, returnWaypointSymbol, excludeWaypointSymbols } = params;
 
   const systemSymbol = ship.nav.systemSymbol;
   const waypoints = getCachedSystemWaypoints(systemSymbol, resetDate);
@@ -170,6 +172,8 @@ export function getBestNetSellMarketForCargo(params: {
   let best: NetSellMarketMatch | null = null;
 
   for (const waypoint of waypoints) {
+    if (excludeWaypointSymbols?.includes(waypoint.symbol)) continue;
+
     const hasMarketplace = waypoint.traits.some(
       (t) => t.symbol === "MARKETPLACE"
     );
@@ -196,7 +200,7 @@ export function getBestNetSellMarketForCargo(params: {
         ? estimateFuelBetweenWaypoints(waypoint, returnWaypoint, ship.nav.flightMode)
         : 0;
     const fuelRequired = outboundFuel + returnFuel;
-    const fuelCostCredits = fuelRequired * fuelUnitPrice;
+    const fuelCostCredits = (fuelRequired / SHIP_FUEL_UNITS_PER_MARKET_UNIT) * fuelUnitPrice;
     const netRevenue = grossRevenue - fuelCostCredits;
 
     const candidate: NetSellMarketMatch = {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { SCOUT_ROUTE_EMPTY_SLEEP_MS } from "@/lib/automation/fleet-config";
+import { BEACON_ROUTE_EMPTY_SLEEP_MS } from "@/lib/automation/fleet-config";
 import { decideAcquirePricingDataStep } from "@/lib/automation/tasks/scan-market-policy";
 
 describe("decideAcquirePricingDataStep", () => {
@@ -23,7 +23,7 @@ describe("decideAcquirePricingDataStep", () => {
       shipNavStatus: "IN_ORBIT",
     });
 
-    expect(decision).toEqual({ kind: "SLEEP", sleepMs: SCOUT_ROUTE_EMPTY_SLEEP_MS });
+    expect(decision).toEqual({ kind: "SLEEP", sleepMs: BEACON_ROUTE_EMPTY_SLEEP_MS });
   });
 
   it("travels to route index waypoint", () => {

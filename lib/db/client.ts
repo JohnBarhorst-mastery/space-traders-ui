@@ -186,6 +186,41 @@ function createDb(): BetterSQLite3Database<typeof schema> {
       last_seen_at      INTEGER NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS contract_state (
+      contract_id             TEXT    PRIMARY KEY,
+      faction_symbol          TEXT    NOT NULL,
+      type                    TEXT    NOT NULL,
+      status                  TEXT    NOT NULL,
+      accepted_at             INTEGER,
+      fulfilled_at            INTEGER,
+      expires_at              INTEGER NOT NULL,
+      deadline_to_accept_at   INTEGER,
+      on_accepted_credits     INTEGER NOT NULL,
+      on_fulfilled_credits    INTEGER NOT NULL,
+      strategy                TEXT,
+      projected_net_profit    INTEGER,
+      projected_cost          INTEGER,
+      notes                   TEXT,
+      created_at              INTEGER NOT NULL,
+      updated_at              INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_contract_state_status
+      ON contract_state (status);
+
+    CREATE TABLE IF NOT EXISTS contract_term_state (
+      contract_id         TEXT    NOT NULL,
+      trade_symbol        TEXT    NOT NULL,
+      destination_symbol  TEXT    NOT NULL,
+      units_required      INTEGER NOT NULL,
+      units_fulfilled     INTEGER NOT NULL DEFAULT 0,
+      last_synced_at      INTEGER NOT NULL,
+      PRIMARY KEY (contract_id, trade_symbol, destination_symbol)
+    );
+    CREATE INDEX IF NOT EXISTS idx_contract_term_state_contract
+      ON contract_term_state (contract_id);
+    CREATE INDEX IF NOT EXISTS idx_contract_term_state_trade_symbol
+      ON contract_term_state (trade_symbol);
+
     DROP TABLE IF EXISTS fleet_teams;
     DROP TABLE IF EXISTS fleet_team_members;
   `);
@@ -279,6 +314,45 @@ function createDb(): BetterSQLite3Database<typeof schema> {
   } catch {
     // Table may not exist yet on a fresh DB — safe to ignore.
   }
+
+  // Idempotent data migration: rename the SCOUT role to BEACON.
+  // BEACON better reflects the behavior: probes are permanently stationed at
+  // their assigned waypoint rather than patrolling. Safe to run on every startup.
+  sqlite.exec(`UPDATE ship_roles SET role = 'BEACON' WHERE role = 'SCOUT'`);
+
+  // Idempotent data migration: fail any multi-waypoint ACQUIRE_PRICING_DATA tasks
+  // (ASSIGNED or IN_PROGRESS) that belong to probe-assigned ships. These are
+  // "touring" tasks that should have been 1-waypoint sentinel tasks; the BEACON
+  // branch in assignIdleShips will replace them with proper sentinels on the next
+  // tick. Covers both the original SCOUT-era tasks and any that were re-created
+  // before the sentinel fix deployed.
+  sqlite.exec(`
+    UPDATE fleet_tasks
+    SET status = 'FAILED', updated_at = CAST(strftime('%s', 'now') * 1000 AS INTEGER)
+    WHERE type = 'ACQUIRE_PRICING_DATA'
+      AND status IN ('IN_PROGRESS', 'ASSIGNED')
+      AND json_array_length(json_extract(metadata, '$.route')) > 1
+      AND ship_symbol IN (SELECT probe_symbol FROM probe_assignments)
+  `);
+  sqlite.exec(`
+    UPDATE ship_roles
+    SET current_task_id = NULL
+    WHERE current_task_id IN (
+      SELECT id FROM fleet_tasks
+      WHERE type = 'ACQUIRE_PRICING_DATA'
+        AND status = 'FAILED'
+        AND json_array_length(json_extract(metadata, '$.route')) > 1
+        AND ship_symbol IN (SELECT probe_symbol FROM probe_assignments)
+    )
+  `);
+  // Restore the BEACON role for any probe-assigned ship that lost it (e.g. a ship
+  // that cycled through IDLE during the buggy window before this fix).
+  sqlite.exec(`
+    UPDATE ship_roles
+    SET role = 'BEACON'
+    WHERE ship_symbol IN (SELECT probe_symbol FROM probe_assignments)
+      AND role = 'IDLE'
+  `);
 
   return db;
 }

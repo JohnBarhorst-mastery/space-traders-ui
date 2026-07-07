@@ -524,7 +524,7 @@ export async function tickEstablishSystem(params: {
           metadata: intelMeta,
         });
         assignFleetTask(intelTask.id, probeSymbol);
-        upsertShipRole(probeSymbol, { role: "SCOUT", currentTaskId: intelTask.id });
+        upsertShipRole(probeSymbol, { role: "BEACON", currentTaskId: intelTask.id });
 
         logger.info("Deployed probe to waypoint", {
           shipSymbol,

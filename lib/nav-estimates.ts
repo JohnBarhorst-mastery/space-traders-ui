@@ -16,6 +16,19 @@ export function calcDistance(
 // ─── Fuel cost ───────────────────────────────────────────────────────────────
 // Source: https://github.com/SpaceTradersAPI/api-docs/wiki/Travel-Fuel-and-Time
 
+/**
+ * How many ship-fuel-units one market purchase of FUEL replenishes.
+ * The SpaceTraders API states: "Each fuel bought from the market replenishes
+ * 100 units in your ship's fuel."
+ *
+ * Use this constant whenever converting between ship-fuel-units (used in
+ * calcFuelCost / fuel capacity fields) and market units (used in purchase
+ * price lookups) to avoid a 100× unit mismatch.
+ *
+ * Fuel credit cost:  (shipFuelUnits / SHIP_FUEL_UNITS_PER_MARKET_UNIT) * pricePerMarketUnit
+ */
+export const SHIP_FUEL_UNITS_PER_MARKET_UNIT = 100;
+
 export function calcFuelCost(dist: number, mode: ShipNavFlightMode): number {
   const d = Math.round(dist);
   switch (mode) {

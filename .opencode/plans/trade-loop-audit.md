@@ -100,10 +100,11 @@ On the very next tick (`assignTradeRoutes` runs again):
 5. **Partial-buy profitability guard** (lines 406-431): Aborts if reduced quantity can't cover fuel
 6. **Sell reroute (mid-transit)**: Before traveling to sell leg, checks `getBestNetSellMarketForCargo` for better market (lines 132-167)
 7. **Sell error handling**:
-   - Rate limit → retry next tick
-   - Market won't buy → `handleUnsellableGood()`:
-     - Finds alt market with positive net revenue → adds new sell leg
-     - No alt market → jettison
+    - Rate limit → retry next tick
+    - Market won't buy → `handleUnsellableGood()`:
+      - Finds alt market with positive net revenue → adds new sell leg
+      - No alt market → jettison
+    - ⚠️ **Trade volume exceeded** → was incorrectly handled as "market won't buy" (see bug below)
 8. **Maintenance preemption** (maintenance.ts): If fuel < threshold or condition < threshold, TRADE task is `failFleetTask()`-ed and REFUEL/REPAIR assigned
 9. **Backoff system**: For FAILED tasks (not complete), `recordShipTaskFailure()` tracks streak + backoff window; `isShipTaskInBackoff()` checked before re-assigning
 
@@ -116,6 +117,83 @@ When `"complete"` is returned with no trade done (credits too low or partial buy
 - If there ARE technically affordable routes (at maxAffordableUnits), the cycle can tight-loop
 
 ## Status: audit complete
+
+---
+
+# Trade Volume Overflow Loop — Bug & Fix
+_Last updated: 2026-07-07_
+
+## Observed symptom
+
+Ships stuck in a sell loop at X1-G62-H57 for 1+ hour. Logs showed:
+```
+[tickTrade] Rerouted unsellable good to alternative market | newWaypoint=X1-G62-H57 ...
+[tickTrade] Advancing to next trade leg | waypointSymbol=X1-G62-H57 ...
+(repeat every tick, forever)
+```
+Task metadata had hundreds of consecutive `{"waypointSymbol":"X1-G62-H57","actions":[]}` legs — proof the loop had been appending empty legs since the first failure.
+
+## Root cause chain
+
+1. **Trade volume is a per-transaction cap.** X1-G62-H57 has `tradeVolume=6` for SHIP_PARTS and
+   SHIP_PLATING. The SpaceTraders API rejects (does not partially fill) any transaction exceeding
+   this limit with an error containing `"trade volume"`.
+
+2. **`executeSellAction` sold all cargo at once.** Line 706 was `const unitsToSell = cargoItem.units`
+   — ships carrying 7, 8, or 15 units hit the limit every time.
+
+3. **`shouldJettisonAfterSellError` matched "trade volume"**, routing to `handleUnsellableGood`.
+   Rerouting is wrong here — the market does accept the good, just not all units in one call.
+
+4. **`getBestNetSellMarketForCargo` always picked the current waypoint.** When the ship is
+   already docked, `estimateFuelRequired` returns 0, making `netRevenue = grossRevenue` —
+   the maximum possible score. So the reroute always pointed back to H57.
+
+5. **The loop:** each iteration removed the SELL action from the current leg (leaving it empty)
+   and spliced a new H57 leg. The ship advanced through the empty leg in one tick, arrived at
+   H57 (already there), tried again, and repeated.
+
+## Fix (2026-07-07)
+
+### Primary fix — `executeSellAction` now mirrors `executeBuyAction`
+
+Before attempting any sell, `executeSellAction` now:
+1. Fetches live market data (`GET /market`) and saves the snapshot
+2. If the good is not listed as IMPORT/EXCHANGE in live data → calls `handleUnsellableGood`
+   (the legitimate reroute trigger)
+3. Caps `unitsToSell = min(cargoItem.units, liveGood.tradeVolume)`, falling back to snapshot
+   tradeVolume if the live fetch fails, then to uncapped if no data is available at all
+4. After a successful sell, only removes the SELL action from the leg once
+   `cargoItem.units - unitsToSell <= 0` — leaving it in place so subsequent ticks sell the
+   remaining units in batches
+
+### Safety nets — `handleUnsellableGood` hardened
+
+- Passes `excludeWaypointSymbols: [ship.nav.waypointSymbol]` to `getBestNetSellMarketForCargo`
+  so the current (failed) market can never be the reroute target
+- Caps the new sell leg's units to the target market's snapshot tradeVolume
+
+### `getBestNetSellMarketForCargo` (market-intelligence.ts)
+
+- Added optional `excludeWaypointSymbols?: string[]` parameter; those waypoints are skipped
+  before ranking
+
+## Key insight
+
+`tradeVolume` is not a daily cap or shared pool — it is the maximum units per API call.
+Multiple ships can all transact at the same market independently. A single ship with 15 units
+and `tradeVolume=6` simply needs three transactions (6 + 6 + 3) across three ticks.
+This is confirmed by historical credit_events showing JBARHORST-1 selling 5 × 6 units of
+SHIP_PARTS at H57 in a single visit.
+
+## Files changed
+
+| File | Change |
+|---|---|
+| `lib/automation/market-intelligence.ts` | Added `excludeWaypointSymbols` param to `getBestNetSellMarketForCargo` |
+| `lib/automation/ship-state-machine/tasks/trade.ts` | `executeSellAction`: live market fetch, tradeVolume cap, conditional action removal; `handleUnsellableGood`: exclude current waypoint, cap rerouted leg units |
+
+## Status: fixed ✓
 
 ---
 

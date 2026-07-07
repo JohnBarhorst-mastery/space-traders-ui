@@ -74,6 +74,11 @@ function getBestSellPriceInSystem(
  *
  * Returns descending by estimatedCreditsPerHour.
  * Goods with no known sell market are excluded from results.
+ *
+ * NOTE: The July 6 commit removed all mining/siphon logic, and Phase 3
+ * (contract-automation) replaced the previous contract-accept caller with a
+ * buy-to-fulfill valuation. This helper is currently unused; retained for
+ * potential future reuse (e.g. sell-side ranking or if mining returns).
  */
 export function rankMinableGoods(
   systemSymbol: string,
@@ -103,45 +108,4 @@ export function rankMinableGoods(
   return valuations.sort(
     (a, b) => b.estimatedCreditsPerHour - a.estimatedCreditsPerHour
   );
-}
-
-/**
- * Returns true if accepting the contract is worth more than free-market selling
- * of the required goods, multiplied by `profitMultiplier`.
- *
- * Compares: contract.terms.payment.onFulfilled
- * vs: sum of (requiredUnits * bestSellPrice * profitMultiplier) for each term
- *
- * A `profitMultiplier` of 1.0 accepts contracts that break even with
- * free-market value; 1.2 requires a 20% premium over free-market.
- *
- * Returns false if any required good has no known sell market (can't evaluate).
- * Returns false if contract is already accepted or fulfilled.
- */
-export function shouldAcceptContract(
-  contract: components["schemas"]["Contract"],
-  goodValuations: GoodValuation[],
-  profitMultiplier = 1.0
-): boolean {
-  // Already accepted or fulfilled — no action needed
-  if (contract.accepted || contract.fulfilled) return false;
-
-  const deliverTerms = contract.terms.deliver ?? [];
-  if (deliverTerms.length === 0) return false;
-
-  const valuationMap = new Map<string, number>(
-    goodValuations.map((v) => [v.tradeSymbol, v.bestSellPrice])
-  );
-
-  let freeMarketValue = 0;
-  for (const term of deliverTerms) {
-    const sellPrice = valuationMap.get(term.tradeSymbol);
-    if (sellPrice === undefined) {
-      // Can't evaluate — no known sell market for this required good
-      return false;
-    }
-    freeMarketValue += term.unitsRequired * sellPrice;
-  }
-
-  return contract.terms.payment.onFulfilled >= freeMarketValue * profitMultiplier;
 }

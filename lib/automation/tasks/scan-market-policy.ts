@@ -1,5 +1,5 @@
 import type { components } from "@/lib/api/types";
-import { SCOUT_ROUTE_EMPTY_SLEEP_MS } from "@/lib/automation/fleet-config";
+import { BEACON_ROUTE_EMPTY_SLEEP_MS } from "@/lib/automation/fleet-config";
 import type {
   AcquirePricingDataTaskMeta,
   PricingDataRouteTarget,
@@ -51,7 +51,7 @@ export function decideAcquirePricingDataStep(params: {
   if (route.length === 0) {
     return {
       kind: "SLEEP",
-      sleepMs: SCOUT_ROUTE_EMPTY_SLEEP_MS,
+      sleepMs: BEACON_ROUTE_EMPTY_SLEEP_MS,
     };
   }
 
