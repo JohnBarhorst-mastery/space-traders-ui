@@ -225,13 +225,20 @@ export class FleetOrchestrator {
     commandShip: Ship | null
   ): Promise<void> {
     await this.checkMaintenance(ships);
-    await this.tickShips(ships);
-    await this.tryPurchaseNextShip(
-      ships,
-      automatedSymbols,
-      commandShip,
-      "GROWTH"
-    );
+    const { purchaseCompletedThisTick } = await this.tickShips(ships);
+    // Skip purchase evaluation on any tick where a purchase just completed.
+    // This prevents the stationed probe from being immediately re-assigned a
+    // second PURCHASE task before the new ship appears in the fleet list or its
+    // probe_assignments row is written — which would cause the credit floor
+    // check to run against a stale balance and trigger an unintended purchase.
+    if (!purchaseCompletedThisTick) {
+      await this.tryPurchaseNextShip(
+        ships,
+        automatedSymbols,
+        commandShip,
+        "GROWTH"
+      );
+    }
 
     // Deploy probes to uncovered markets.
     this.deployProbes(ships);
@@ -271,15 +278,20 @@ export class FleetOrchestrator {
 
     // Normal maintenance + task progression.
     await this.checkMaintenance(ships);
-    await this.tickShips(ships);
+    const { purchaseCompletedThisTick } = await this.tickShips(ships);
 
-    // Use the command frigate to expand the fleet whenever affordable.
-    await this.tryPurchaseNextShip(
-      ships,
-      automatedSymbols,
-      commandShip,
-      "BOOTSTRAP"
-    );
+    // Skip purchase evaluation on any tick where a purchase just completed.
+    // Same reasoning as growthTick — prevents immediate re-assignment before
+    // the new ship is visible in the fleet list or probe_assignments.
+    if (!purchaseCompletedThisTick) {
+      // Use the command frigate to expand the fleet whenever affordable.
+      await this.tryPurchaseNextShip(
+        ships,
+        automatedSymbols,
+        commandShip,
+        "BOOTSTRAP"
+      );
+    }
 
     await this.assignIdleShips(ships);
 
@@ -450,8 +462,8 @@ export class FleetOrchestrator {
    *               will reassign next tick after seeing the ship is idle)
    * 'continue' → transition ASSIGNED → IN_PROGRESS on first tick; otherwise no-op
    */
-  private async tickShips(ships: Ship[]): Promise<void> {
-    await tickShipsFlow(this.ctx, ships);
+  private async tickShips(ships: Ship[]): Promise<import("./tick-ships").TickShipsResult> {
+    return tickShipsFlow(this.ctx, ships);
   }
 
   // ─── assignIdleShips ───────────────────────────────────────────────────────

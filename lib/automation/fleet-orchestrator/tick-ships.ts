@@ -22,8 +22,14 @@ import type { Ship } from "@/lib/automation/fleet-orchestrator/types";
 
 const orchestratorLogger = createAutomationLogger("orchestrator");
 
-export async function tickShips(ctx: TickContext, ships: Ship[]): Promise<void> {
+export interface TickShipsResult {
+  /** True when at least one PURCHASE task completed during this tick's ship processing. */
+  purchaseCompletedThisTick: boolean;
+}
+
+export async function tickShips(ctx: TickContext, ships: Ship[]): Promise<TickShipsResult> {
   const automatedSymbols = new Set(getAutomatedShips());
+  let purchaseCompletedThisTick = false;
 
   for (const ship of ships) {
     if (!automatedSymbols.has(ship.symbol)) continue;
@@ -60,6 +66,9 @@ export async function tickShips(ctx: TickContext, ships: Ship[]): Promise<void> 
         // toward saturation checks on subsequent ticks.
         if (task.type === "SCRAP") {
           deleteProbeAssignment(ship.symbol);
+        }
+        if (task.type === "PURCHASE") {
+          purchaseCompletedThisTick = true;
         }
         orchestratorLogger.info("Completed task", {
           shipSymbol: ship.symbol,
@@ -123,4 +132,6 @@ export async function tickShips(ctx: TickContext, ships: Ship[]): Promise<void> 
       upsertShipRole(ship.symbol, { currentTaskId: null });
     }
   }
+
+  return { purchaseCompletedThisTick };
 }

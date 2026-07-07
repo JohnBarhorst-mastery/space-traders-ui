@@ -18,6 +18,7 @@ import {
 } from "@/lib/db/fleet";
 import {
   getCoveredWaypointCountInSystem,
+  getAssignedProbeSymbolsInSystem,
 } from "@/lib/db/probe-assignments";
 import { getLatestShipyardPricingSnapshotsForWaypoints } from "@/lib/db/shipyard";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
@@ -611,7 +612,18 @@ function buildTradeModePreferredShipTypes(params: {
   ).length;
 
   const assignedProbeCount = getCoveredWaypointCountInSystem(systemSymbol);
-  const probesSaturated = probeTargetCount > 0 && assignedProbeCount >= probeTargetCount;
+
+  // Probes that were purchased this tick appear in `automatedShips` but haven't
+  // been assigned to a waypoint by deployProbes yet (that runs after
+  // tryPurchaseNextShip in the tick order).  Count them as pending coverage so
+  // we don't immediately trigger another probe purchase before they're stationed.
+  const assignedProbeSymbols = getAssignedProbeSymbolsInSystem(systemSymbol);
+  const unstationedProbeCount = automatedShips.filter(
+    (s) => isProbe(s) && !assignedProbeSymbols.has(s.symbol)
+  ).length;
+
+  const effectiveProbeCount = assignedProbeCount + unstationedProbeCount;
+  const probesSaturated = probeTargetCount > 0 && effectiveProbeCount >= probeTargetCount;
 
   if (!probesSaturated) {
     return [TRADE_PROBE_SHIP_TYPE, TRADE_SHUTTLE_SHIP_TYPE, TRADE_HAULER_SHIP_TYPE, fallbackShipType];
