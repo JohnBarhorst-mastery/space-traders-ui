@@ -16,6 +16,7 @@ export type { TradingSettings } from "./sections/trading";
 export type { SystemOverrideSettings } from "./sections/system-override";
 export type { ExpansionSettings } from "./sections/expansion";
 export type { ContractsSettings } from "./sections/contracts";
+export type { RoutingSettings } from "./sections/routing";
 
 import type { DaemonSettings } from "./sections/daemon";
 import type { FleetSettings } from "./sections/fleet";
@@ -26,6 +27,7 @@ import type { TradingSettings } from "./sections/trading";
 import type { SystemOverrideSettings } from "./sections/system-override";
 import type { ExpansionSettings } from "./sections/expansion";
 import type { ContractsSettings } from "./sections/contracts";
+import type { RoutingSettings } from "./sections/routing";
 
 export interface AutomationSettings {
   /**
@@ -62,4 +64,9 @@ export interface AutomationSettings {
    * always-on Phase 1 fulfill sweep runs.
    */
   contracts: ContractsSettings;
+  /**
+   * Unified route planner settings (Dijkstra, DRIFT gating, fuel-source
+   * trust levels). See `.opencode/plans/unified-route-planner.md`.
+   */
+  routing: RoutingSettings;
 }

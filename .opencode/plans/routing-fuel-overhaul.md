@@ -308,3 +308,16 @@ After each group:
 - [x] Fix 9: Documentation update
 
 **Completed 2026-07-08. All 9 fixes shipped. 215/215 tests passing.**
+
+## Coda — plan-vs-execute reconciliation (2026-07-08)
+
+After all nine fixes above landed, a `CONSTRUCT_JUMP_GATE:NAVIGATE_TO_MARKET` failure surfaced in production (`JBARHORST-1`, failureStreak=65) with `code=4203` (insufficient fuel). Root cause was a plan-vs-execute gap that none of Fixes 1–9 addressed: the planner correctly picks a mode, but between PLAN_ROUTE and NAVIGATE ticks the ship's fuel can drop below the leg's cost (partial refuel at a prior stop, snapshot lag) and we fired `/navigate` anyway.
+
+Fix landed as `unified-route-planner.md` Phase 6 (delete legacy + close the seam). Highlights:
+
+- `TaskRouteLeg` now carries `fuelCost`; propagated by the unified→task-state adapter.
+- `decideRouteStep` gained three reconciliation guards: preflight fuel affordability, truly-stuck (0-fuel) `FAIL_BLOCKED`, and post-refuel replan.
+- Legacy `planSameSystemRoute`, `canShipCompleteRoundTrip`, `getFuelSourcesInSystem`, `decideRefuelStep`, and the `routing.enableUnifiedPlanner` kill-switch are deleted — unified planner is the only path.
+- 4203 diagnostic log added to `executeTaskRouteStep`'s NAVIGATE case for the belt-and-suspenders case.
+
+See `.opencode/plans/unified-route-planner.md#phase-6-coda--delete-dead-code--close-plan-vs-execute-seam` for full details.

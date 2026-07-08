@@ -69,6 +69,11 @@ import {
 import {
   assignTradeRoutes,
 } from "@/lib/automation/fleet-orchestrator/trader-assignment";
+import {
+  logDriftUsageMetric,
+  logFuelSourceInventory,
+  summarizeFuelSourceInventory,
+} from "@/lib/automation/routing/diagnostics";
 import { createApiClient } from "@/lib/api/client";
 import {
   isExpansionReady,
@@ -204,10 +209,49 @@ export class FleetOrchestrator {
     await prewarmWaypointCachesFlow(this.ctx, ships, automatedSymbols);
   }
 
+  /**
+   * Phase 0 routing diagnostics.
+   *
+   * - Logs a per-system fuel-source inventory (CONFIRMED / PLAUSIBLE counts +
+   *   symbol lists). Dedup-aware — only emits when the inventory shape
+   *   changes so we don't spam.
+   * - Logs a per-tick DRIFT-usage metric when any ship is currently in
+   *   DRIFT flight mode. This is the canary we'll watch as the unified
+   *   planner rolls out.
+   *
+   * All calls are pure SQLite reads; no API traffic.
+   */
+  private emitRoutingDiagnostics(
+    ships: Ship[],
+    automatedSymbols: Set<string>
+  ): void {
+    const automatedShips = ships.filter((s) => automatedSymbols.has(s.symbol));
+    logDriftUsageMetric(automatedShips);
+
+    const systemSymbols = new Set<string>();
+    for (const ship of automatedShips) systemSymbols.add(ship.nav.systemSymbol);
+
+    for (const systemSymbol of systemSymbols) {
+      const waypoints = getCachedSystemWaypoints(systemSymbol, this.ctx.resetDate);
+      if (!waypoints) continue;
+      const inv = summarizeFuelSourceInventory(
+        systemSymbol,
+        waypoints,
+        this.ctx.resetDate
+      );
+      logFuelSourceInventory(inv);
+    }
+  }
+
   async tick(ships: Ship[]): Promise<void> {
     ensureShipRoleDefaults(ships.map((ship) => ship.symbol));
     const automatedSymbols = new Set(getAutomatedShips());
     await this.prewarmWaypointCaches(ships, automatedSymbols);
+
+    // Phase 0 diagnostics — cheap, dedup-aware, off-by-default nothing.
+    // Emits one line per system when its fuel-source inventory changes and
+    // one line per tick when any ship is in DRIFT flight mode.
+    this.emitRoutingDiagnostics(ships, automatedSymbols);
 
     const commandShip = this.electCommandShip(ships, automatedSymbols);
 

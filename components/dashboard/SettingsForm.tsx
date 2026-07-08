@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useEffect, useState, useTransition } from "react";
 import type { AutomationSettings, PurchaseEntry } from "@/lib/settings";
 import {
   updateSettingsAction,
@@ -292,6 +292,152 @@ function PurchasePriorityEditor({
 
 // ─── Status banner ─────────────────────────────────────────────────────────────
 
+// ─── Route Planner status panel ────────────────────────────────────────────────
+
+interface DriftUsageSnapshot {
+  updatedAt: number;
+  totalShipsInDrift: number;
+  driftInTransit: number;
+  driftIdle: number;
+  totalShips: number;
+  shipSymbols: string[];
+}
+
+interface RoutingStatus {
+  driftUsage: DriftUsageSnapshot | null;
+  cache: { size: number };
+  updatedAt: number;
+}
+
+/**
+ * Live status panel embedded inside the Route Planner section.
+ *
+ * Polls `/api/routing/status` every 5s. Read-only; used purely for
+ * observability of the unified planner.
+ */
+function RoutePlannerStatusPanel() {
+  const [status, setStatus] = useState<RoutingStatus | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  // Tracked "now" so the "Xs ago" label stays fresh without calling Date.now
+  // in the render body (which fails react-hooks/purity).
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function poll() {
+      try {
+        const res = await fetch("/api/routing/status", { cache: "no-store" });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = (await res.json()) as RoutingStatus;
+        if (!cancelled) {
+          setStatus(data);
+          setError(null);
+        }
+      } catch (err) {
+        if (!cancelled) setError(String(err));
+      }
+    }
+
+    poll();
+    const interval = setInterval(poll, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, []);
+
+  useEffect(() => {
+    const tick = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(tick);
+  }, []);
+
+  if (error) {
+    return (
+      <div className="rounded border border-red-500/30 bg-red-500/5 p-3 font-mono text-xs text-red-400">
+        Failed to load routing status: {error}
+      </div>
+    );
+  }
+
+  if (!status) {
+    return (
+      <div className="rounded border border-zinc-700/50 bg-zinc-900/50 p-3 font-mono text-xs text-zinc-500">
+        Loading routing status…
+      </div>
+    );
+  }
+
+  const driftUsage = status.driftUsage;
+
+  return (
+    <div className="flex flex-col gap-3">
+      {/* DRIFT usage read-only stat */}
+      <div className="rounded border border-zinc-700/50 bg-zinc-950/50 p-3">
+        <div className="flex items-center justify-between gap-2">
+          <div className="font-mono text-xs uppercase tracking-wider text-zinc-400">
+            Ships currently in DRIFT
+          </div>
+          <div className="font-mono text-xs text-zinc-500">
+            {driftUsage
+              ? `updated ${Math.max(0, Math.round((now - driftUsage.updatedAt) / 1000))}s ago`
+              : "no data yet"}
+          </div>
+        </div>
+        {driftUsage ? (
+          <div className="mt-2 flex items-baseline gap-3 font-mono">
+            <span
+              className={`text-2xl ${
+                driftUsage.totalShipsInDrift === 0
+                  ? "text-green-400"
+                  : "text-yellow-400"
+              }`}
+            >
+              {driftUsage.totalShipsInDrift}
+            </span>
+            <span className="text-sm text-zinc-500">
+              / {driftUsage.totalShips} automated ships
+            </span>
+            {driftUsage.totalShipsInDrift > 0 && (
+              <span className="ml-auto text-xs text-zinc-400">
+                {driftUsage.driftInTransit} in transit · {driftUsage.driftIdle}{" "}
+                idle
+              </span>
+            )}
+          </div>
+        ) : (
+          <div className="mt-2 font-mono text-xs text-zinc-500">
+            Awaiting first orchestrator tick.
+          </div>
+        )}
+        {driftUsage && driftUsage.shipSymbols.length > 0 && (
+          <details className="mt-2">
+            <summary className="cursor-pointer font-mono text-xs text-zinc-500 hover:text-zinc-300">
+              Show {driftUsage.shipSymbols.length} ship symbol
+              {driftUsage.shipSymbols.length === 1 ? "" : "s"}
+            </summary>
+            <div className="mt-1 flex flex-wrap gap-1 font-mono text-xs text-zinc-400">
+              {driftUsage.shipSymbols.map((s) => (
+                <span
+                  key={s}
+                  className="rounded bg-zinc-800 px-2 py-0.5"
+                >
+                  {s}
+                </span>
+              ))}
+            </div>
+          </details>
+        )}
+      </div>
+
+      {/* Cache stats */}
+      <div className="rounded border border-zinc-700/50 bg-zinc-950/50 p-2 font-mono text-xs text-zinc-500">
+        Route cache size: {status.cache.size}
+      </div>
+    </div>
+  );
+}
+
 function StatusBanner({ message, kind }: { message: string; kind: "success" | "error" }) {
   return (
     <div
@@ -327,6 +473,7 @@ export default function SettingsForm({
   const [dirtyTrading, setDirtyTrading] = useState(false);
   const [dirtyExpansion, setDirtyExpansion] = useState(false);
   const [dirtyContracts, setDirtyContracts] = useState(false);
+  const [dirtyRouting, setDirtyRouting] = useState(false);
 
   // Per-section saving tracking
   const [savingSection, setSavingSection] = useState<string | null>(null);
@@ -375,6 +522,7 @@ export default function SettingsForm({
         setDirtyTrading(false);
         setDirtyExpansion(false);
         setDirtyContracts(false);
+        setDirtyRouting(false);
         setStatus({ message: "All settings reset to defaults.", kind: "success" });
       } else {
         setStatus({ message: result.error, kind: "error" });
@@ -1005,6 +1153,78 @@ export default function SettingsForm({
               />
             </FieldRow>
           </div>
+        </div>
+      </SectionCard>
+
+      {/* ── Section 8: Route Planner ──────────────────────────────────────── */}
+      <SectionCard
+        title="Route Planner"
+        description="Unified Dijkstra route planner. Ships plan multi-hop CRUISE routes through fuel sources and only DRIFT as a last-resort fallback when no fuel-viable path exists."
+        onSave={() => saveSection("routing", () => setDirtyRouting(false))}
+        dirty={dirtyRouting}
+        saving={savingSection === "routing"}
+      >
+        <div className="grid gap-4 sm:grid-cols-2">
+          <FieldRow
+            label="Drift Penalty Seconds"
+            hint="Additive time penalty applied to DRIFT edges during planning. Higher = DRIFT is more strongly a last resort. Default 3600 (1 hour)."
+          >
+            <NumberInput
+              value={settings.routing.driftPenaltySeconds}
+              onChange={(v) =>
+                patchSettings(
+                  "routing",
+                  { ...settings.routing, driftPenaltySeconds: v },
+                  () => setDirtyRouting(true)
+                )
+              }
+              min={0}
+              step={60}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Plausible Fuel Cost Multiplier"
+            hint="Cost multiplier on legs that refuel at an unscanned marketplace. 1.0 = trust equally with confirmed fuel sources. Default 1.1."
+          >
+            <NumberInput
+              value={settings.routing.plausibleFuelCostMultiplier}
+              onChange={(v) =>
+                patchSettings(
+                  "routing",
+                  { ...settings.routing, plausibleFuelCostMultiplier: v },
+                  () => setDirtyRouting(true)
+                )
+              }
+              min={1}
+              max={3}
+              step={0.05}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Cache Max Entries"
+            hint="In-memory route cache size (LRU). Rarely needs changing. Default 512."
+          >
+            <NumberInput
+              value={settings.routing.cacheMaxEntries}
+              onChange={(v) =>
+                patchSettings(
+                  "routing",
+                  { ...settings.routing, cacheMaxEntries: v },
+                  () => setDirtyRouting(true)
+                )
+              }
+              min={32}
+              max={4096}
+              step={32}
+            />
+          </FieldRow>
+        </div>
+
+        {/* Live status panel */}
+        <div className="border-t border-zinc-800 pt-3">
+          <RoutePlannerStatusPanel />
         </div>
       </SectionCard>
     </div>

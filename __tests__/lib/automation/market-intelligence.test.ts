@@ -16,11 +16,19 @@ import {
 } from "@/lib/automation/market-intelligence";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 import { getLatestMarketSnapshot } from "@/lib/db/market";
+import { __resetRouteCacheForTests } from "@/lib/automation/routing";
+import type { RoutingSettings } from "@/lib/settings/sections/routing";
 
 const mockedGetCachedSystemWaypoints = vi.mocked(getCachedSystemWaypoints);
 const mockedGetLatestMarketSnapshot = vi.mocked(getLatestMarketSnapshot);
 
 const resetDate = new Date("2026-01-01T00:00:00.000Z");
+
+const routingSettings: RoutingSettings = {
+  driftPenaltySeconds: 3600,
+  plausibleFuelCostMultiplier: 1.1,
+  cacheMaxEntries: 512,
+};
 
 const systemWaypoints = [
   {
@@ -75,12 +83,16 @@ function makeShip(overrides?: Partial<Record<string, unknown>>) {
       current: 20,
       capacity: 80,
     },
+    engine: {
+      speed: 30,
+    },
     ...overrides,
   } as never;
 }
 
 describe("market intelligence reachability", () => {
   beforeEach(() => {
+    __resetRouteCacheForTests();
     vi.clearAllMocks();
 
     mockedGetCachedSystemWaypoints.mockReturnValue(systemWaypoints as never);
@@ -163,6 +175,7 @@ describe("market intelligence reachability", () => {
       cargo: [{ symbol: "IRON_ORE", units: 80 }],
       resetDate,
       returnWaypointSymbol: "X1-TEST-A1",
+      routingSettings,
     });
 
     expect(best?.waypointSymbol).toBe("X1-TEST-A3");
@@ -181,6 +194,7 @@ describe("market intelligence reachability", () => {
       cargo: [{ symbol: "FUEL", units: 20 }],
       resetDate,
       returnWaypointSymbol: "X1-TEST-A1",
+      routingSettings,
     });
 
     expect(best).toBeNull();

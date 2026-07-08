@@ -92,7 +92,8 @@ export function evaluateContract(
       term.tradeSymbol,
       term.destinationSymbol,
       systemSymbol,
-      ctx.resetDate
+      ctx.resetDate,
+      ctx.settings.routing,
     );
     if (!plan) {
       acquisitionFailure = true;

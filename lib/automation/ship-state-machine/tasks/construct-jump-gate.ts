@@ -24,6 +24,7 @@ import {
 } from "../shared/navigation";
 import { extractApiErrorMeta, failedTick } from "../shared/api-errors";
 import { updateTag } from "../shared/update-tag";
+import { estimatePostBatchPurchasePrice } from "@/lib/automation/tasks/trade-route-policy";
 
 type Ship = components["schemas"]["Ship"];
 
@@ -363,64 +364,85 @@ export async function tickConstructJumpGate(params: {
         }
 
         const livePrice = liveGood.purchasePrice;
-        const maxByBudget = Math.floor(remainingBudget / livePrice);
-        const maxByCargo = cargoFree;
-        const unitsToBuy = Math.min(plannedItem.units, maxByCargo, maxByBudget);
+        const tradeVolume = liveGood.tradeVolume;
+        const supply = liveGood.supply;
+        let remaining = Math.min(plannedItem.units, cargoFree);
 
-        if (unitsToBuy <= 0) {
-          logger.info("Cannot afford planned construction material at live price", {
-            shipSymbol,
-            tradeSymbol: plannedItem.tradeSymbol,
-            livePrice,
-            remainingBudget,
-          });
-          continue;
-        }
+        if (remaining <= 0) continue;
 
-        const { data: buyData, error: buyError } = await client.POST(
-          "/my/ships/{shipSymbol}/purchase",
-          {
-            params: { path: { shipSymbol } },
-            body: { symbol: plannedItem.tradeSymbol as components["schemas"]["TradeSymbol"], units: unitsToBuy },
+        // Buy in tradeVolume-sized batches.  The API rejects any single
+        // purchase exceeding tradeVolume (error 4604).  We use the
+        // price-impact model to pre-check affordability for each batch
+        // (price rises after every purchase), so we stop gracefully when the
+        // credit floor would be breached rather than calling the API needlessly.
+        let batchIndex = 0;
+        while (remaining > 0 && cargoFree > 0) {
+          const estimatedPrice = estimatePostBatchPurchasePrice(livePrice, supply, batchIndex);
+          const maxByBudget = Math.floor(remainingBudget / estimatedPrice);
+          const batchSize = Math.min(remaining, tradeVolume, maxByBudget, cargoFree);
+
+          if (batchSize <= 0) {
+            logger.info("Credit floor reached during construction buy — stopping early", {
+              shipSymbol,
+              tradeSymbol: plannedItem.tradeSymbol,
+              batchIndex,
+              remainingUnits: remaining,
+              remainingBudget,
+              estimatedPrice,
+            });
+            break;
           }
-        );
 
-        if (buyError) {
-          const err = extractApiErrorMeta(buyError);
-          logger.error("Failed to purchase construction material", {
+          const { data: buyData, error: buyError } = await client.POST(
+            "/my/ships/{shipSymbol}/purchase",
+            {
+              params: { path: { shipSymbol } },
+              body: { symbol: plannedItem.tradeSymbol as components["schemas"]["TradeSymbol"], units: batchSize },
+            }
+          );
+
+          if (buyError) {
+            const err = extractApiErrorMeta(buyError);
+            logger.error("Failed to purchase construction material", {
+              shipSymbol,
+              tradeSymbol: plannedItem.tradeSymbol,
+              batchSize,
+              batchIndex,
+            });
+            return failedTick(`Failed to buy ${plannedItem.tradeSymbol}: ${err.message}`, err.code);
+          }
+
+          const agent = buyData.data.agent;
+          const actualSpent = buyData.data.transaction.totalPrice;
+          remainingBudget -= actualSpent;
+          cargoFree -= batchSize;
+          remaining -= batchSize;
+          batchIndex++;
+
+          recordCreditEvent({
+            resetDate: resetDateStr,
+            shipSymbol,
+            eventType: "BUY",
+            tradeSymbol: plannedItem.tradeSymbol,
+            units: batchSize,
+            creditDelta: -actualSpent,
+            creditsAfter: agent.credits,
+            waypointSymbol: stop.waypointSymbol,
+          });
+
+          updateTag("my-ships");
+          updateTag("my-agent");
+
+          logger.info("Purchased construction material batch", {
             shipSymbol,
             tradeSymbol: plannedItem.tradeSymbol,
-            units: unitsToBuy,
+            batchSize,
+            batchIndex,
+            remainingUnits: remaining,
+            actualSpent,
+            creditsAfter: agent.credits,
           });
-          return failedTick(`Failed to buy ${plannedItem.tradeSymbol}: ${err.message}`, err.code);
         }
-
-        const agent = buyData.data.agent;
-        const totalSpent = unitsToBuy * livePrice;
-        remainingBudget -= totalSpent;
-        cargoFree -= unitsToBuy;
-
-        recordCreditEvent({
-          resetDate: resetDateStr,
-          shipSymbol,
-          eventType: "BUY",
-          tradeSymbol: plannedItem.tradeSymbol,
-          units: unitsToBuy,
-          creditDelta: -totalSpent,
-          creditsAfter: agent.credits,
-          waypointSymbol: stop.waypointSymbol,
-        });
-
-        updateTag("my-ships");
-        updateTag("my-agent");
-
-        logger.info("Purchased construction material", {
-          shipSymbol,
-          tradeSymbol: plannedItem.tradeSymbol,
-          units: unitsToBuy,
-          pricePerUnit: livePrice,
-          creditsAfter: agent.credits,
-        });
       }
 
       // Advance to next stop or navigate to gate.
@@ -556,6 +578,7 @@ export async function tickConstructJumpGate(params: {
           cargo: excessCargo,
           resetDate: ctx.resetDate,
           returnWaypointSymbol: meta.gateWaypointSymbol,
+          routingSettings: ctx.settings.routing,
         });
 
         if (bestSellMarket && bestSellMarket.netRevenue > 0) {

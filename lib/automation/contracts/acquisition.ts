@@ -4,21 +4,22 @@ import type { components } from "@/lib/api/types";
 import { getLatestMarketSnapshot } from "@/lib/db/market";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 import {
-  getFuelSourcesInSystem,
-} from "@/lib/automation/market-intelligence";
-import { planSameSystemRoute } from "@/lib/automation/navigation/route-planner";
-import { calcDistance, calcFuelCost } from "@/lib/nav-estimates";
+  buildSystemGraph,
+  planRoute,
+  type RouteLeg as UnifiedRouteLeg,
+} from "@/lib/automation/routing";
+import type { RoutingSettings } from "@/lib/settings/sections/routing";
 
-type Waypoint = components["schemas"]["Waypoint"];
 type FlightMode = components["schemas"]["ShipNavFlightMode"];
 
 /**
  * A plan for acquiring a contract-required good from a specific in-system
  * market and delivering it to the contract's destination.
  *
- * "In-reach" means we found a fuel-feasible route from source → destination
- * (direct or one-refuel-stop) using a hypothetical fuel-full hauler. Actual
- * dispatch time re-checks feasibility for the specific ship assigned.
+ * "In-reach" means the unified planner found a CRUISE-viable route from
+ * source → destination (direct or via one or more refuel stops) using a
+ * hypothetical fuel-full hauler. Actual dispatch time re-checks feasibility
+ * for the specific ship assigned.
  */
 export interface AcquisitionPlan {
   tradeSymbol: string;
@@ -47,68 +48,21 @@ export interface AcquisitionPlan {
  * the trade-route ranker (Phase 4) will re-plan or fall back.
  */
 const HYPOTHETICAL_HAULER_FUEL_CAPACITY = 1200;
-const HYPOTHETICAL_HAULER_FLIGHT_MODE: FlightMode = "CRUISE";
-
-/**
- * Given two waypoints, compute the fuel needed for the cheapest reachable
- * flight mode (matching route-planner logic for single-leg direct flight).
- */
-function estimateLegFuel(
-  from: Waypoint | undefined,
-  to: Waypoint | undefined,
-  mode: FlightMode,
-  availableFuel: number
-): number | null {
-  if (!from || !to) return null;
-  if (from.symbol === to.symbol) return 0;
-  const distance = calcDistance(from.x, from.y, to.x, to.y);
-  const preferredFuel = calcFuelCost(distance, mode);
-  if (preferredFuel <= availableFuel) return preferredFuel;
-  if (mode !== "DRIFT") {
-    const driftFuel = calcFuelCost(distance, "DRIFT");
-    if (driftFuel <= availableFuel) return driftFuel;
-  }
-  return null;
-}
-
-/**
- * Sum fuel costs across legs of a route by looking up flight-mode-specific
- * distance costs. Returns Infinity if any leg is unresolvable.
- */
-function computeRouteFuelCost(
-  routeLegs: { waypointSymbol: string; flightMode: FlightMode; legType: string }[],
-  sourceSymbol: string,
-  waypointBySymbol: Map<string, Waypoint>
-): number {
-  let total = 0;
-  let previousSymbol = sourceSymbol;
-  for (const leg of routeLegs) {
-    const from = waypointBySymbol.get(previousSymbol);
-    const to = waypointBySymbol.get(leg.waypointSymbol);
-    // Hypothetical hauler is fuel-full at each leg start (refuel stops
-    // conceptually top us off). This mirrors route-planner's assumption when
-    // it computes onward legs.
-    const legFuel = estimateLegFuel(
-      from,
-      to,
-      leg.flightMode,
-      HYPOTHETICAL_HAULER_FUEL_CAPACITY
-    );
-    if (legFuel === null) return Number.POSITIVE_INFINITY;
-    // REFUEL_STOP legs still consume fuel for the approach — the "stop"
-    // happens on arrival, so we count the leg fuel and then treat the next
-    // leg as starting from a full tank.
-    total += legFuel;
-    previousSymbol = leg.waypointSymbol;
-  }
-  return total;
-}
+const HYPOTHETICAL_HAULER_ENGINE_SPEED = 30;
+const HYPOTHETICAL_HAULER_ALLOWED_MODES: readonly FlightMode[] = [
+  "CRUISE",
+  "DRIFT",
+];
 
 /**
  * Locate the cheapest in-system marketplace that has a post-reset market
  * snapshot with an EXPORT or EXCHANGE trade good record for `tradeSymbol`,
  * whose route to `destinationSymbol` is fuel-feasible for a hypothetical
- * fuel-full hauler (direct or one refuel stop).
+ * fuel-full hauler (as evaluated by the unified route planner).
+ *
+ * Routes that would require DRIFT to reach the destination are excluded —
+ * matches the trade-route rank policy: DRIFT is only acceptable as an
+ * execution-time fallback, never as a plan we deliberately choose.
  *
  * Ties on `unitPurchasePrice` are broken by lower `fuelCost`, then by
  * lexicographic source-waypoint symbol for deterministic output.
@@ -123,7 +77,8 @@ export function findCheapestAcquisitionInReach(
   tradeSymbol: string,
   destinationSymbol: string,
   systemSymbol: string,
-  resetDate: Date
+  resetDate: Date,
+  routingSettings: RoutingSettings,
 ): AcquisitionPlan | null {
   const waypoints = getCachedSystemWaypoints(systemSymbol, resetDate);
   if (!waypoints) return null;
@@ -131,9 +86,7 @@ export function findCheapestAcquisitionInReach(
   const waypointBySymbol = new Map(waypoints.map((wp) => [wp.symbol, wp]));
   if (!waypointBySymbol.has(destinationSymbol)) return null;
 
-  const fuelSourceSymbols = getFuelSourcesInSystem(waypoints, resetDate).map(
-    (wp) => wp.symbol
-  );
+  const systemGraph = buildSystemGraph({ systemSymbol, waypoints, resetDate });
 
   let best: AcquisitionPlan | null = null;
 
@@ -156,30 +109,32 @@ export function findCheapestAcquisitionInReach(
     if (!Number.isFinite(unitPurchasePrice) || unitPurchasePrice <= 0) continue;
     if (!Number.isFinite(tradeVolume) || tradeVolume <= 0) continue;
 
-    // Check source → destination reachability with a hypothetical fuel-full
-    // hauler. The trade-route ranker (Phase 4) will re-validate this for the
-    // real assigned ship.
-    const routeResult = planSameSystemRoute({
-      shipWaypointSymbol: waypoint.symbol,
-      shipFlightMode: HYPOTHETICAL_HAULER_FLIGHT_MODE,
-      shipFuelCurrent: HYPOTHETICAL_HAULER_FUEL_CAPACITY,
-      shipFuelCapacity: HYPOTHETICAL_HAULER_FUEL_CAPACITY,
-      destinationWaypoint: destinationSymbol,
-      waypoints,
-      fuelSourceWaypointSymbols: fuelSourceSymbols,
+    // Ask the unified planner for the source → destination path assuming a
+    // hypothetical fuel-full hauler. Fuel cost + refuel stops come directly
+    // from the planner's Route legs.
+    const route = planRoute({
+      ship: {
+        originSymbol: waypoint.symbol,
+        fuelCurrent: HYPOTHETICAL_HAULER_FUEL_CAPACITY,
+        fuelCapacity: HYPOTHETICAL_HAULER_FUEL_CAPACITY,
+        engineSpeed: HYPOTHETICAL_HAULER_ENGINE_SPEED,
+        allowedModes: HYPOTHETICAL_HAULER_ALLOWED_MODES,
+      },
+      destinationSymbol,
+      graph: systemGraph,
+      driftPenaltySeconds: routingSettings.driftPenaltySeconds,
+      plausibleFuelCostMultiplier:
+        routingSettings.plausibleFuelCostMultiplier,
     });
-    if (routeResult.kind !== "ROUTE") continue;
+    if (route.kind !== "ROUTE") continue;
+    // Skip DRIFT-heavy routes — same rationale as trade rank.
+    if (route.usedDriftLegs > 0) continue;
 
-    const fuelCost = computeRouteFuelCost(
-      routeResult.routeState.legs,
-      waypoint.symbol,
-      waypointBySymbol
+    const fuelCost = route.totalFuel;
+    const refuelStopLeg = route.legs.find(
+      (l: UnifiedRouteLeg) => l.legType === "REFUEL_STOP"
     );
-    if (!Number.isFinite(fuelCost)) continue;
-
-    const refuelStopLeg = routeResult.routeState.legs.find(
-      (l) => l.legType === "REFUEL_STOP"
-    );
+    const refuelStopWaypoint = refuelStopLeg?.toSymbol ?? null;
 
     const plan: AcquisitionPlan = {
       tradeSymbol,
@@ -188,7 +143,7 @@ export function findCheapestAcquisitionInReach(
       unitPurchasePrice,
       tradeVolume,
       fuelCost,
-      refuelStopWaypoint: refuelStopLeg?.waypointSymbol ?? null,
+      refuelStopWaypoint,
     };
 
     if (!best || isBetter(plan, best)) {

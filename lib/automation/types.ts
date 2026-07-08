@@ -75,6 +75,21 @@ export interface TaskRouteLeg {
   waypointSymbol: string;
   flightMode: components["schemas"]["ShipNavFlightMode"];
   legType: TaskRouteLegType;
+  /**
+   * Fuel units the ship will consume travelling to `waypointSymbol` (the
+   * leg's fuel cost from the planner that produced it). Used by
+   * `decideRouteStep`'s preflight guard to catch plan-vs-execute drift — if
+   * the ship's actual `fuel.current` at execution time is less than
+   * `fuelCost`, the leg is unaffordable and we replan instead of round-
+   * tripping to the server for a 4203.
+   *
+   * `REFUEL_STOP` legs also carry a non-zero fuel cost — refuelling happens
+   * *after* arrival, so getting to the stop still burns fuel.
+   *
+   * Optional for backward compatibility with in-flight route states that
+   * were persisted before this field existed; new plans always populate it.
+   */
+  fuelCost?: number;
 }
 
 export interface TaskRouteState {
@@ -146,6 +161,12 @@ export interface DeliverContractMeta {
 export interface RefuelTaskMeta {
   /** Nearest fuel source waypoint in the ship's current system. */
   targetWaypoint: string;
+  /**
+   * Optional persisted route plan to the refuel target, produced by the
+   * unified route planner. Populated on first PLAN_ROUTE decision and
+   * cleared once the refuel completes.
+   */
+  routeState?: TaskRouteState;
 }
 
 export interface RepairTaskMeta {

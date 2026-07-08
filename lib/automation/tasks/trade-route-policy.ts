@@ -3,10 +3,15 @@ import "server-only";
 import type { components } from "@/lib/api/types";
 import type { TradeLeg, TradeGoodAction } from "@/lib/automation/types";
 import type { TradingSettings } from "@/lib/settings/sections/trading";
+import type { RoutingSettings } from "@/lib/settings/sections/routing";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import { estimateFuelBetween, getBestFuelPrice } from "@/lib/automation/market-intelligence";
 import { getLatestMarketSnapshot, getMarketSnapshotAge } from "@/lib/db/market";
-import { calcDistance, calcFuelCost, calcTravelTime, SHIP_FUEL_UNITS_PER_MARKET_UNIT } from "@/lib/nav-estimates";
+import { calcDistance, calcFuelCost, SHIP_FUEL_UNITS_PER_MARKET_UNIT } from "@/lib/nav-estimates";
+import {
+  evaluateRoundTrip,
+  type SystemGraph,
+} from "@/lib/automation/routing";
 
 const logger = createAutomationLogger("tradeRoutePolicy");
 
@@ -39,6 +44,50 @@ const CONFIDENCE_FADE_MS = MAX_SNAPSHOT_AGE_MS; // 2 hours
 
 /** Price tolerance before a BUY is abandoned at the gate (10%). */
 export const BUY_PRICE_TOLERANCE = 1.1;
+
+// ─── Price impact model ───────────────────────────────────────────────────────
+
+type SupplyLevel = components["schemas"]["SupplyLevel"];
+
+/**
+ * Empirically derived from market_snapshots + credit_events:
+ * average purchase-price increase per full tradeVolume purchase,
+ * measured from immediate post-trade snapshots (within 2 min).
+ *
+ * Supply level → approximate % price rise per batch:
+ *   ABUNDANT ~3%  (51 samples)
+ *   HIGH     ~5%  (56 samples)
+ *   MODERATE ~8%  (138 samples)
+ *   LIMITED  ~11% (46 samples)
+ *   SCARCE   ~13% (4 samples)
+ *
+ * Impact also scales roughly linearly with fraction of tradeVolume purchased.
+ */
+const SUPPLY_PRICE_IMPACT: Record<SupplyLevel, number> = {
+  ABUNDANT: 0.03,
+  HIGH:     0.05,
+  MODERATE: 0.08,
+  LIMITED:  0.11,
+  SCARCE:   0.13,
+};
+
+/**
+ * Estimate the purchase price for the Nth additional full-tradeVolume batch
+ * after `batchesCompleted` batches have already been purchased.
+ *
+ * @param basePrice        The current (pre-purchase) snapshot price.
+ * @param supply           The current supply level from the market snapshot.
+ * @param batchesCompleted Number of full tradeVolume batches already bought
+ *                         (0 = first batch at original price).
+ */
+export function estimatePostBatchPurchasePrice(
+  basePrice: number,
+  supply: SupplyLevel,
+  batchesCompleted: number
+): number {
+  const factor = SUPPLY_PRICE_IMPACT[supply] ?? SUPPLY_PRICE_IMPACT.MODERATE;
+  return Math.round(basePrice * (1 + factor) ** batchesCompleted);
+}
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -109,98 +158,10 @@ function estimateFuelFromShip(
   return calcFuelCost(dist, mode ?? ship.nav.flightMode);
 }
 
-function estimateTravelTimeFromShip(ship: Ship, waypoint: Waypoint): number {
-  if (ship.nav.waypointSymbol === waypoint.symbol) return 0;
-  const pos = getShipPosition(ship);
-  const dist = calcDistance(pos.x, pos.y, waypoint.x, waypoint.y);
-  return calcTravelTime(dist, "CRUISE", ship.engine.speed);
-}
-
-function estimateTravelTimeBetween(
-  from: Waypoint,
-  to: Waypoint,
-  engineSpeed: number
-): number {
-  if (from.symbol === to.symbol) return 0;
-  const dist = calcDistance(from.x, from.y, to.x, to.y);
-  return calcTravelTime(dist, "CRUISE", engineSpeed);
-}
-
 function calcConfidence(snapshotAgeMs: number): number {
   if (snapshotAgeMs >= MAX_SNAPSHOT_AGE_MS) return 0;
   return Math.max(0, 1 - snapshotAgeMs / CONFIDENCE_FADE_MS);
 }
-
-/**
- * True if the buy waypoint's latest market snapshot shows FUEL available for
- * purchase (EXPORT or EXCHANGE). When true, the fuel gate can be relaxed: the
- * ship only needs enough fuel to reach the buy market, after which it refuels
- * before starting the sell leg.
- */
-function waypointSellsFuel(waypoint: Waypoint, resetDate: Date): boolean {
-  const snap = getLatestMarketSnapshot(waypoint.symbol, resetDate);
-  if (!snap?.tradeGoods) return false;
-  return snap.tradeGoods.some(
-    (g) => g.symbol === "FUEL" && (g.type === "EXPORT" || g.type === "EXCHANGE")
-  );
-}
-
-/**
- * True when the ship can complete the route given its current fuel.
- *
- * Three scenarios are accepted:
- *  1. No refueling needed — ship has enough fuel for the full round trip.
- *  2. Buy market sells fuel — ship only needs enough fuel to reach the buy
- *     market. After refueling there it departs on the sell leg with a full
- *     tank; the remaining legs (buy→sell + sell→buy) must each fit within
- *     the ship's fuel capacity.
- *  3. Sell market sells fuel — ship needs enough fuel for current→buy + buy→sell.
- *     After selling it refuels to full; the return leg (sell→buy) must fit
- *     within a full tank.
- *
- * Ships with capacity <= 0 (solar-powered probes) are always considered capable.
- */
-function canShipCompleteRoundTrip(params: {
-  ship: Ship;
-  /** Fuel needed from the ship's current position to the buy waypoint. */
-  fuelToReachBuy: number;
-  /** Fuel needed from the buy waypoint to the sell waypoint. */
-  fuelBuyToSell: number;
-  /** Fuel needed for the return leg: sell waypoint → buy waypoint. */
-  returnFuelUnits: number;
-  /** True if the buy waypoint's latest snapshot shows FUEL available to purchase. */
-  buyWpSellsFuel: boolean;
-  /** True if the sell waypoint's latest snapshot shows FUEL available to purchase. */
-  sellWpSellsFuel: boolean;
-}): boolean {
-  const { ship, fuelToReachBuy, fuelBuyToSell, returnFuelUnits, buyWpSellsFuel, sellWpSellsFuel } = params;
-  if (ship.fuel.capacity <= 0) return true;
-
-  // Scenario 1: enough current fuel to cover the entire round trip without stopping.
-  if (ship.fuel.current >= fuelToReachBuy + fuelBuyToSell + returnFuelUnits) return true;
-
-  // Scenario 2: buy market sells fuel — only need to reach it; refuel there
-  // before the sell leg. The sell leg + return must fit within a full tank.
-  if (buyWpSellsFuel) {
-    return (
-      ship.fuel.current >= fuelToReachBuy &&
-      ship.fuel.capacity >= fuelBuyToSell + returnFuelUnits
-    );
-  }
-
-  // Scenario 3: sell market sells fuel — need enough fuel for current→buy→sell;
-  // refuel at sell before the return. Return leg must fit within a full tank.
-  if (sellWpSellsFuel) {
-    return (
-      ship.fuel.current >= fuelToReachBuy + fuelBuyToSell &&
-      ship.fuel.capacity >= returnFuelUnits
-    );
-  }
-
-  return false;
-}
-
-// ─── Route ranking ────────────────────────────────────────────────────────────
 
 /**
  * Score and rank all viable trade routes in the ship's current system.
@@ -212,11 +173,13 @@ function canShipCompleteRoundTrip(params: {
  * Routes are filtered by:
  *  - Minimum profit margin from settings
  *  - Snapshot age ≤ MAX_SNAPSHOT_AGE_MS (2 hours)
- *  - Fuel reachability: ship must be able to reach the buy market AND complete
- *    the buy→sell + sell→buy legs (refueling at the buy market if it sells fuel)
+ *  - Fuel reachability via the unified `evaluateRoundTrip` planner: approach
+ *    + buy→sell + sell→buy must all plan without BLOCKED or DRIFT legs (any
+ *    DRIFT leg → skip; DRIFT is only acceptable as an execution-time fallback)
  *  - Not already in the active set (exclusivity: one ship per route triplet)
  *
- * Routes are scored by: netProfit × confidence
+ * Routes are scored by credits-per-second × confidence, using the planner's
+ * true round-trip time (which accounts for CRUISE with refuel stops).
  */
 export function rankTradeRoutes(params: {
   ship: Ship;
@@ -225,8 +188,26 @@ export function rankTradeRoutes(params: {
   settings: TradingSettings;
   /** Set of active route keys to exclude (format: "buyWp|sellWp|symbol"). */
   activeRouteKeys: Set<string>;
+  /**
+   * Routing settings for the unified planner. Feeds `driftPenaltySeconds`
+   * and `plausibleFuelCostMultiplier` into `evaluateRoundTrip`.
+   */
+  routingSettings: RoutingSettings;
+  /**
+   * Prebuilt system graph. Callers building the graph once per orchestrator
+   * tick can pass it here to avoid per-ship rebuild cost.
+   */
+  systemGraph: SystemGraph;
 }): TradeRoute[] {
-  const { ship, waypoints, resetDate, settings, activeRouteKeys } = params;
+  const {
+    ship,
+    waypoints,
+    resetDate,
+    settings,
+    activeRouteKeys,
+    routingSettings,
+    systemGraph,
+  } = params;
 
   const marketWaypoints = waypoints.filter((wp) =>
     wp.traits.some((t) => t.symbol === "MARKETPLACE")
@@ -267,7 +248,6 @@ export function rankTradeRoutes(params: {
 
     // Hoist per-buy-waypoint calculations used inside the inner loops
     const fuelToReachBuy = estimateFuelFromShip(ship, buyWp);
-    const buyWpSellsFuelFlag = waypointSellsFuel(buyWp, resetDate);
 
     // Goods this market sells (EXPORT or EXCHANGE)
     const exportGoods = buySnap.tradeGoods.filter(
@@ -311,26 +291,45 @@ export function rankTradeRoutes(params: {
           continue;
         }
 
-        // Fuel cost for both legs — CRUISE (primary scoring) and DRIFT (bootstrap fallback).
-        // fuelToReachBuy is hoisted above; fuelBuyToSell is route-specific.
+        // Geometric fuel estimates retained for BURN scoring below (the
+        // unified planner is authoritative for CRUISE feasibility & totals).
         const fuelBuyToSell = estimateFuelBetween(buyWp, sellWp, ship.nav.flightMode);
         const returnFuelUnits = estimateFuelBetween(sellWp, buyWp, ship.nav.flightMode);
         const outboundFuelUnits = fuelToReachBuy + fuelBuyToSell;
-        const sellWpSellsFuelFlag = waypointSellsFuel(sellWp, resetDate);
 
-        if (!canShipCompleteRoundTrip({
-          ship,
-          fuelToReachBuy,
-          fuelBuyToSell,
-          returnFuelUnits,
-          buyWpSellsFuel: buyWpSellsFuelFlag,
-          sellWpSellsFuel: sellWpSellsFuelFlag,
-        })) {
+        // ── Unified planner feasibility gate ────────────────────────────────
+        // Ask the planner to plan approach + outbound + return. Any BLOCKED
+        // leg → skip. Any DRIFT leg → skip: DRIFT is only acceptable as an
+        // execution-time fallback, never as a route we deliberately choose.
+        const assessment = evaluateRoundTrip({
+          ship: {
+            originSymbol: ship.nav.waypointSymbol,
+            fuelCurrent: ship.fuel.current,
+            fuelCapacity: ship.fuel.capacity,
+            engineSpeed: ship.engine.speed,
+            allowedModes: ["CRUISE", "DRIFT"],
+          },
+          buyWaypoint: buyWp.symbol,
+          sellWaypoint: sellWp.symbol,
+          graph: systemGraph,
+          driftPenaltySeconds: routingSettings.driftPenaltySeconds,
+          plausibleFuelCostMultiplier:
+            routingSettings.plausibleFuelCostMultiplier,
+        });
+
+        if (!assessment.viable || assessment.usedDriftLegs > 0) {
           excluded.fuelInsufficient++;
           continue;
         }
 
-        const roundTripFuelCostCredits = ((outboundFuelUnits + returnFuelUnits) / SHIP_FUEL_UNITS_PER_MARKET_UNIT) * fuelUnitPrice;
+        const unifiedRoundTripSeconds = assessment.totalSeconds;
+        const unifiedRoundTripFuelUnits = assessment.totalFuelUnits;
+
+        // Round-trip fuel cost from the unified planner's true consumption
+        // (accounts for CRUISE fuel with intermediate refuel resets).
+        const roundTripFuelUnits = unifiedRoundTripFuelUnits;
+        const roundTripFuelCostCredits =
+          (roundTripFuelUnits / SHIP_FUEL_UNITS_PER_MARKET_UNIT) * fuelUnitPrice;
 
         // DRIFT equivalent: 1 fuel unit per leg regardless of distance — last-resort bootstrap cost
         const driftOutboundFuelUnits = estimateFuelFromShip(ship, buyWp, "DRIFT") + estimateFuelBetween(buyWp, sellWp, "DRIFT");
@@ -360,15 +359,9 @@ export function rankTradeRoutes(params: {
           continue;
         }
 
-        // Estimate round-trip travel time in CRUISE mode using the ship's engine speed.
-        // Scoring by credits/second normalises profit across long and short routes:
-        // a 5-minute trade earning 500 cr beats a 30-minute trade earning 800 cr.
-        const cruiseTripSeconds = Math.max(
-          1,
-          estimateTravelTimeFromShip(ship, buyWp) +
-          estimateTravelTimeBetween(buyWp, sellWp, ship.engine.speed) +
-          estimateTravelTimeBetween(sellWp, buyWp, ship.engine.speed)
-        );
+        // Round-trip travel time from the unified planner (CRUISE with refuel
+        // stops) — normalises profit across long and short routes.
+        const cruiseTripSeconds = Math.max(1, unifiedRoundTripSeconds);
         const creditsPerSecond = netProfit / cruiseTripSeconds;
 
         const cruiseCandidate: TradeRoute = {
@@ -396,41 +389,52 @@ export function rankTradeRoutes(params: {
         // ── BURN mode evaluation (settings-gated) ────────────────────────────
         // BURN uses 2× fuel but 2× speed. Consider it when enabled and when the
         // extra fuel spend stays within the configured fraction of gross profit.
+        // Feasibility is verified by re-running `evaluateRoundTrip` with BURN
+        // in the allowed-modes list — the planner accepts BURN legs when they
+        // fit fuel-wise (accounting for refuel stops).
         let bestCandidate = cruiseCandidate;
 
         if (settings.burnModeEnabled && grossProfit > 0) {
-          const burnFuelBuyToSell = estimateFuelBetween(buyWp, sellWp, "BURN");
-          const burnReturnFuelUnits = estimateFuelBetween(sellWp, buyWp, "BURN");
-          const burnOutboundFuelUnits = estimateFuelFromShip(ship, buyWp, "BURN") + burnFuelBuyToSell;
-          const burnRoundTripFuelCostCredits =
-            ((burnOutboundFuelUnits + burnReturnFuelUnits) / SHIP_FUEL_UNITS_PER_MARKET_UNIT) * fuelUnitPrice;
+          const burnAssessment = evaluateRoundTrip({
+            ship: {
+              originSymbol: ship.nav.waypointSymbol,
+              fuelCurrent: ship.fuel.current,
+              fuelCapacity: ship.fuel.capacity,
+              engineSpeed: ship.engine.speed,
+              allowedModes: ["BURN", "CRUISE", "DRIFT"],
+            },
+            buyWaypoint: buyWp.symbol,
+            sellWaypoint: sellWp.symbol,
+            graph: systemGraph,
+            driftPenaltySeconds: routingSettings.driftPenaltySeconds,
+            plausibleFuelCostMultiplier:
+              routingSettings.plausibleFuelCostMultiplier,
+          });
 
-          const burnFuelFraction = grossProfit > 0 ? burnRoundTripFuelCostCredits / grossProfit : 1;
+          const burnUsesBurn = burnAssessment.dominantMode === "BURN";
+          const burnRoundTripFuelCostCredits =
+            (burnAssessment.totalFuelUnits / SHIP_FUEL_UNITS_PER_MARKET_UNIT) *
+            fuelUnitPrice;
+          const burnFuelFraction =
+            grossProfit > 0 ? burnRoundTripFuelCostCredits / grossProfit : 1;
 
           if (
-            burnFuelFraction <= settings.burnModeMaxFuelCostFraction &&
-            canShipCompleteRoundTrip({
-              ship,
-              fuelToReachBuy: estimateFuelFromShip(ship, buyWp, "BURN"),
-              fuelBuyToSell: burnFuelBuyToSell,
-              returnFuelUnits: burnReturnFuelUnits,
-              buyWpSellsFuel: buyWpSellsFuelFlag,
-              sellWpSellsFuel: sellWpSellsFuelFlag,
-            })
+            burnUsesBurn &&
+            burnAssessment.viable &&
+            burnAssessment.usedDriftLegs === 0 &&
+            burnFuelFraction <= settings.burnModeMaxFuelCostFraction
           ) {
             const burnNetProfit = grossProfit - burnRoundTripFuelCostCredits;
             const burnMarginFraction = capital > 0 ? burnNetProfit / capital : 0;
-
-            // Use BURN travel time (2× faster than CRUISE)
-            const burnTripSeconds = Math.max(
-              1,
-              estimateTravelTimeFromShip(ship, buyWp) * (12.5 / 25) +
-              estimateTravelTimeBetween(buyWp, sellWp, ship.engine.speed) * (12.5 / 25) +
-              estimateTravelTimeBetween(sellWp, buyWp, ship.engine.speed) * (12.5 / 25)
-            );
+            const burnTripSeconds = Math.max(1, burnAssessment.totalSeconds);
             const burnCreditsPerSecond = burnNetProfit / burnTripSeconds;
 
             if (burnCreditsPerSecond > creditsPerSecond) {
+              const burnFuelBuyToSell = estimateFuelBetween(buyWp, sellWp, "BURN");
+              const burnReturnFuelUnits = estimateFuelBetween(sellWp, buyWp, "BURN");
+              const burnOutboundFuelUnits =
+                estimateFuelFromShip(ship, buyWp, "BURN") + burnFuelBuyToSell;
+
               bestCandidate = {
                 ...cruiseCandidate,
                 flightMode: "BURN",
@@ -481,6 +485,13 @@ interface SupplementalCandidate {
   netProfitPerUnit: number;
   /** True if this good needs a detour stop to sell. */
   needsDetour: boolean;
+  /**
+   * True for additional batches of the primary good added after the initial
+   * pre-allocation. These compete in the greedy fill alongside supplementals
+   * but are merged back into primaryUnits in buildEnrichedLegs rather than
+   * generating separate supplemental leg actions.
+   */
+  isAdditionalPrimary?: boolean;
 }
 
 /**
@@ -714,24 +725,70 @@ export function enrichRouteWithSupplementals(params: {
   const eligible = [...deduped.values()].filter(
     (c) => !c.needsDetour || c.sellWaypoint === bestDetourWaypoint
   );
+
+  // Phase 4a: inject additional primary-good batches.
+  //
+  // After the first pre-allocated primary batch (primaryUnits = tradeVolume),
+  // the primary good can fill remaining cargo in subsequent batches if it is
+  // still more profitable than available supplementals.  Each successive batch
+  // uses a price-impact-adjusted purchase price so we don't over-commit to
+  // primary when the market would move against us.
+  if (remainingCargo >= primaryRoute.tradeVolume) {
+    const buySnap = getLatestMarketSnapshot(primaryRoute.buyWaypoint, resetDate);
+    const primaryGoodSnap = buySnap?.tradeGoods?.find(
+      (g) => g.symbol === primaryRoute.tradeSymbol
+    );
+    const primarySupply: SupplyLevel =
+      (primaryGoodSnap?.supply as SupplyLevel | undefined) ?? "MODERATE";
+
+    const maxAdditionalBatches = Math.floor(remainingCargo / primaryRoute.tradeVolume);
+    for (let i = 1; i <= maxAdditionalBatches; i++) {
+      const adjustedPrice = estimatePostBatchPurchasePrice(
+        primaryRoute.purchasePrice,
+        primarySupply,
+        i
+      );
+      const netProfit = primaryRoute.sellPrice - adjustedPrice;
+      if (netProfit <= 0) break; // no longer profitable at this price level
+      eligible.push({
+        tradeSymbol:         primaryRoute.tradeSymbol,
+        buyWaypoint:         primaryRoute.buyWaypoint,
+        sellWaypoint:        primaryRoute.sellWaypoint,
+        purchasePrice:       adjustedPrice,
+        sellPrice:           primaryRoute.sellPrice,
+        tradeVolume:         primaryRoute.tradeVolume,
+        extraFuelCostCredits: 0,
+        netProfitPerUnit:    netProfit,
+        needsDetour:         false,
+        isAdditionalPrimary: true,
+      });
+    }
+  }
+
   eligible.sort((a, b) => b.netProfitPerUnit - a.netProfitPerUnit);
 
   const selectedSupplementals: Array<
     SupplementalCandidate & { allocatedUnits: number }
   > = [];
+  let additionalPrimaryUnits = 0;
 
   for (const candidate of eligible) {
     if (remainingCargo <= 0) break;
     const units = Math.min(candidate.tradeVolume, remainingCargo);
     if (units <= 0) continue;
-    selectedSupplementals.push({ ...candidate, allocatedUnits: units });
+    if (candidate.isAdditionalPrimary) {
+      // Merge back into primary allocation — no separate supplemental leg needed.
+      additionalPrimaryUnits += units;
+    } else {
+      selectedSupplementals.push({ ...candidate, allocatedUnits: units });
+    }
     remainingCargo -= units;
   }
 
   // Phase 5: build ordered legs
   const legs = buildEnrichedLegs({
     primaryRoute,
-    primaryUnits,
+    primaryUnits: primaryUnits + additionalPrimaryUnits,
     supplementals: selectedSupplementals,
     detourWaypoint: bestDetourWaypoint,
   });

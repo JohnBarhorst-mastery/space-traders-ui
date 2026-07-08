@@ -4,6 +4,8 @@ import type { components } from "@/lib/api/types";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 import { getLatestMarketSnapshot } from "@/lib/db/market";
 import { calcDistance, calcFuelCost, SHIP_FUEL_UNITS_PER_MARKET_UNIT } from "@/lib/nav-estimates";
+import type { RoutingSettings } from "@/lib/settings/sections/routing";
+import { buildSystemGraph, classifyFuelSources, planRoute } from "@/lib/automation/routing";
 
 type Ship = components["schemas"]["Ship"];
 type Waypoint = components["schemas"]["Waypoint"];
@@ -163,8 +165,13 @@ export function getBestNetSellMarketForCargo(params: {
   returnWaypointSymbol?: string;
   /** Waypoint symbols to exclude from consideration (e.g. the market that just rejected the sell). */
   excludeWaypointSymbols?: string[];
+  /**
+   * Routing settings for the unified route planner. Feeds `driftPenaltySeconds`
+   * and `plausibleFuelCostMultiplier` into the outbound + return route plans.
+   */
+  routingSettings: RoutingSettings;
 }): NetSellMarketMatch | null {
-  const { ship, cargo, resetDate, returnWaypointSymbol, excludeWaypointSymbols } = params;
+  const { ship, cargo, resetDate, returnWaypointSymbol, excludeWaypointSymbols, routingSettings } = params;
 
   const systemSymbol = ship.nav.systemSymbol;
   const waypoints = getCachedSystemWaypoints(systemSymbol, resetDate);
@@ -183,6 +190,8 @@ export function getBestNetSellMarketForCargo(params: {
     ? waypointBySymbol.get(returnWaypointSymbol)
     : undefined;
   const fuelUnitPrice = getBestFuelPrice(waypoints, resetDate);
+
+  const systemGraph = buildSystemGraph({ systemSymbol, waypoints, resetDate });
 
   let best: NetSellMarketMatch | null = null;
 
@@ -209,12 +218,50 @@ export function getBestNetSellMarketForCargo(params: {
 
     if (grossRevenue <= 0) continue;
 
-    const outboundFuel = estimateFuelRequired(ship, waypoint);
-    const returnFuel =
-      returnWaypoint && waypoint.symbol !== returnWaypoint.symbol
-        ? estimateFuelBetween(waypoint, returnWaypoint, ship.nav.flightMode)
-        : 0;
-    const fuelRequired = outboundFuel + returnFuel;
+    // Plan approach and (if a return waypoint is set) return. Skip markets
+    // that can't be reached in CRUISE — those would silently DRIFT.
+    const outbound = planRoute({
+      ship: {
+        originSymbol: ship.nav.waypointSymbol,
+        fuelCurrent: ship.fuel.current,
+        fuelCapacity: ship.fuel.capacity,
+        engineSpeed: ship.engine.speed,
+        allowedModes: ["CRUISE", "DRIFT"],
+      },
+      destinationSymbol: waypoint.symbol,
+      graph: systemGraph,
+      driftPenaltySeconds: routingSettings.driftPenaltySeconds,
+      plausibleFuelCostMultiplier:
+        routingSettings.plausibleFuelCostMultiplier,
+    });
+    if (outbound.kind !== "ROUTE") continue;
+    if (outbound.usedDriftLegs > 0) continue;
+
+    let returnFuel = 0;
+    if (returnWaypoint && waypoint.symbol !== returnWaypoint.symbol) {
+      const ret = planRoute({
+        ship: {
+          originSymbol: waypoint.symbol,
+          // Hypothetical: full tank after selling (proactive refuel would
+          // top up the ship at the sell market if it sells fuel; if not,
+          // the return still needs to be reachable in CRUISE via the
+          // graph's fuel sources).
+          fuelCurrent: ship.fuel.capacity,
+          fuelCapacity: ship.fuel.capacity,
+          engineSpeed: ship.engine.speed,
+          allowedModes: ["CRUISE", "DRIFT"],
+        },
+        destinationSymbol: returnWaypoint.symbol,
+        graph: systemGraph,
+        driftPenaltySeconds: routingSettings.driftPenaltySeconds,
+        plausibleFuelCostMultiplier:
+          routingSettings.plausibleFuelCostMultiplier,
+      });
+      if (ret.kind !== "ROUTE") continue;
+      if (ret.usedDriftLegs > 0) continue;
+      returnFuel = ret.totalFuel;
+    }
+    const fuelRequired = outbound.totalFuel + returnFuel;
     const fuelCostCredits = (fuelRequired / SHIP_FUEL_UNITS_PER_MARKET_UNIT) * fuelUnitPrice;
     const netRevenue = grossRevenue - fuelCostCredits;
 
@@ -360,32 +407,20 @@ export function getReachableSellMarketsForSymbol(
 }
 
 /**
- * Return all waypoints in a system that are known fuel sources.
- * Uses the same logic as routing.ts isFuelSource (extracted for reuse).
+ * Return all waypoints in a system that are CONFIRMED fuel sources —
+ * FUEL_STATION type, or a MARKETPLACE with a fresh post-reset snapshot
+ * showing FUEL as EXPORT/EXCHANGE.
+ *
+ * Thin wrapper over `classifyFuelSources` from the unified route planner;
+ * used by legacy helpers that only need "is this a confirmed fuel source
+ * yes/no" rather than the full tier map.
  */
-export function getFuelSourcesInSystem(
+function getConfirmedFuelSourcesInSystem(
   waypoints: Waypoint[],
   resetDate: Date
 ): Waypoint[] {
-  return waypoints.filter((waypoint) => {
-    // FUEL_STATION type is always a fuel source
-    if (waypoint.type === "FUEL_STATION") return true;
-
-    // MARKETPLACE waypoints qualify only if a post-reset snapshot shows FUEL
-    // as EXPORT or EXCHANGE
-    const hasMarketplace = waypoint.traits.some(
-      (t) => t.symbol === "MARKETPLACE"
-    );
-    if (!hasMarketplace) return false;
-
-    const snapshot = getLatestMarketSnapshot(waypoint.symbol, resetDate);
-    if (!snapshot?.tradeGoods) return false;
-
-    return snapshot.tradeGoods.some(
-      (g) =>
-        g.symbol === "FUEL" && (g.type === "EXPORT" || g.type === "EXCHANGE")
-    );
-  });
+  const tiers = classifyFuelSources(waypoints, resetDate);
+  return waypoints.filter((wp) => tiers.get(wp.symbol) === "CONFIRMED");
 }
 
 /**
@@ -421,7 +456,7 @@ export function getNearestFuelSource(
   shipY: number,
   resetDate: Date
 ): Waypoint | null {
-  const fuelSources = getFuelSourcesInSystem(waypoints, resetDate);
+  const fuelSources = getConfirmedFuelSourcesInSystem(waypoints, resetDate);
 
   if (fuelSources.length === 0) return null;
 
@@ -440,8 +475,8 @@ export function getNearestReachableFuelSource(
   waypoints: Waypoint[],
   resetDate: Date
 ): Waypoint | null {
-  const fuelSources = getFuelSourcesInSystem(waypoints, resetDate).filter((wp) =>
-    canReachWaypointWithCurrentFuel(ship, wp)
+  const fuelSources = getConfirmedFuelSourcesInSystem(waypoints, resetDate).filter(
+    (wp) => canReachWaypointWithCurrentFuel(ship, wp)
   );
 
   if (fuelSources.length === 0) return null;

@@ -1,6 +1,5 @@
 import "server-only";
 
-import { jettisonCargo } from "@/lib/actions/ships";
 import { createApiClient } from "@/lib/api/client";
 import type { components } from "@/lib/api/types";
 import { createAutomationLogger } from "@/lib/automation/logger";
@@ -21,12 +20,11 @@ import { recordCreditEvent, updateFleetTaskMetadata, updateNextTickAt } from "@/
 import {
   extractApiErrorMeta,
   failedTick,
-  shouldRetrySellError,
-  shouldJettisonAfterSellError,
 } from "../shared/api-errors";
 import { ensureShipStatusAtWaypoint, executeTaskRouteStep } from "../shared/navigation";
 import { clearTaskRouteStateIfPresent } from "../shared/route-state";
-import { calcNextTickAt } from "../shared/timing";
+import { sellCargoAtCurrentWaypoint } from "../shared/sell-execution";
+import { handleUnsellableCargoStep } from "../shared/unsellable-cargo";
 import { updateTag } from "../shared/update-tag";
 import type { Ship } from "../types";
 
@@ -240,6 +238,7 @@ async function _tickTrade(params: {
             cargo: cargoForCheck,
             resetDate: ctx.resetDate,
             returnWaypointSymbol: undefined,
+            routingSettings: ctx.settings.routing,
           });
           if (
             betterMarket &&
@@ -273,6 +272,9 @@ async function _tickTrade(params: {
       // DRIFT from a prior task. The route planner will fall back to DRIFT
       // automatically if the ship genuinely lacks fuel for CRUISE.
       preferredFlightMode: meta.flightMode ?? "CRUISE",
+      // Phase 4: gate per-leg travel on the master flag. When on, Dijkstra
+      // handles multi-hop refuel chains through CONFIRMED and PLAUSIBLE fuel
+      // sources; DRIFT only appears when no CRUISE path exists at all.
     });
     return routeStep === "arrived" ? "continue" : routeStep;
   }
@@ -475,8 +477,16 @@ async function executeBuyOrder(params: {
 }): Promise<TickResult> {
   const { ship, task, meta, action, client, ctx, shipSymbol, unitPrice, liveMarketGoods } = params;
 
+  // Look up the live tradeVolume for this good — the market caps each purchase
+  // call to this many units. If unavailable, fall back to full planned units.
+  const liveGood = liveMarketGoods.find((g) => g.symbol === action.tradeSymbol);
+  const tradeVolume: number | undefined =
+    liveGood && Number.isFinite(liveGood.tradeVolume) && liveGood.tradeVolume > 0
+      ? liveGood.tradeVolume
+      : undefined;
+
   const availableCargo = ship.cargo.capacity - ship.cargo.units;
-  let unitsToBuy = Math.min(action.units, availableCargo);
+  let unitsToBuy = Math.min(action.units, availableCargo, tradeVolume ?? action.units);
 
   if (unitsToBuy <= 0) {
     // No cargo space — skip this buy
@@ -689,12 +699,35 @@ async function executeBuyOrder(params: {
     });
   }
 
-  // Remove this BUY action from the leg — it's done. Reset any low-credit retry
-  // counter so a future credit crunch on this task starts fresh.
   meta.lowCreditRetries = 0;
-  meta.legs[meta.currentLegIndex].actions = meta.legs[meta.currentLegIndex].actions.filter(
-    (a) => !(a.action === "BUY" && a.tradeSymbol === action.tradeSymbol)
-  );
+
+  const remainingUnits = action.units - unitsToBuy;
+  if (remainingUnits > 0) {
+    // Partial buy — market tradeVolume limit capped this batch.
+    // Update the action's remaining units in place so the next tick picks it
+    // up again.  nextPendingBuyAction returns this action as long as
+    // inCargo.units < action.units, which will be true until fully purchased.
+    const legActions = meta.legs[meta.currentLegIndex].actions;
+    const idx = legActions.findIndex(
+      (a) => a.action === "BUY" && a.tradeSymbol === action.tradeSymbol
+    );
+    if (idx !== -1) {
+      legActions[idx] = { ...legActions[idx], units: remainingUnits };
+    }
+    logger.info("Partial buy — will continue next tick", {
+      shipSymbol,
+      taskId: task.id,
+      tradeSymbol: action.tradeSymbol,
+      boughtThisBatch: unitsToBuy,
+      remainingUnits,
+      tradeVolume,
+    });
+  } else {
+    // Fully purchased — remove the BUY action from the leg.
+    meta.legs[meta.currentLegIndex].actions = meta.legs[meta.currentLegIndex].actions.filter(
+      (a) => !(a.action === "BUY" && a.tradeSymbol === action.tradeSymbol)
+    );
+  }
   persistTradeTaskMeta(task.id, meta);
 
   updateTag("my-ships");
@@ -725,157 +758,99 @@ async function executeSellAction(params: {
     return "continue";
   }
 
-  // Fetch live market data to confirm the market still accepts this good and to get the
-  // current trade volume. Mirrors the same pattern used in executeBuyAction.
-  const { data: marketData, error: marketFetchErr } = await client.GET(
-    "/systems/{systemSymbol}/waypoints/{waypointSymbol}/market",
-    {
-      params: {
-        path: {
-          systemSymbol: ship.nav.systemSymbol,
-          waypointSymbol: ship.nav.waypointSymbol,
-        },
-      },
-    }
-  );
-
-  if (marketFetchErr || !marketData) {
-    logger.warn("Failed to fetch live market data for sell validation", {
-      shipSymbol,
-      taskId: task.id,
-      tradeSymbol: action.tradeSymbol,
-    });
-  }
-
-  if (marketData?.data) {
-    saveMarketSnapshot(marketData.data);
-  }
-
-  const liveGood = marketData?.data?.tradeGoods?.find(
-    (g) => g.symbol === action.tradeSymbol
-  );
-
-  // If we got live data and the market no longer accepts this good, reroute immediately
-  // rather than waiting to discover it from an API error.
-  if (marketData && !marketFetchErr && (!liveGood || (liveGood.type !== "IMPORT" && liveGood.type !== "EXCHANGE"))) {
-    logger.warn("Market no longer accepts this good for selling, rerouting", {
-      shipSymbol,
-      taskId: task.id,
-      tradeSymbol: action.tradeSymbol,
-      waypointSymbol: ship.nav.waypointSymbol,
-    });
-    return handleUnsellableGood({
-      ship,
-      task,
-      meta,
-      action,
-      client,
-      ctx,
-      shipSymbol,
-      units: cargoItem.units,
-    });
-  }
-
-  // Determine how many units to sell this tick, capped to the market's trade volume per
-  // transaction. Fall back to the snapshot trade volume if the live fetch failed, or sell
-  // all units if no data is available at all (preserves prior behaviour in the worst case).
-  let tradeVolume: number | undefined = liveGood ? Number(liveGood.tradeVolume) : undefined;
-  if (!Number.isFinite(tradeVolume) || (tradeVolume ?? 0) <= 0) {
-    const snapshot = getLatestMarketSnapshot(ship.nav.waypointSymbol, ctx.resetDate);
-    const snapGood = snapshot?.tradeGoods?.find((g) => g.symbol === action.tradeSymbol);
-    const snapVolume = snapGood ? Number(snapGood.tradeVolume) : undefined;
-    tradeVolume = Number.isFinite(snapVolume) && (snapVolume ?? 0) > 0 ? snapVolume : undefined;
-  }
-  const unitsToSell =
-    tradeVolume !== undefined ? Math.min(cargoItem.units, tradeVolume) : cargoItem.units;
-
-  const { data, error } = await client.POST("/my/ships/{shipSymbol}/sell", {
-    params: { path: { shipSymbol } },
-    body: { symbol: action.tradeSymbol as import("@/lib/api/types").components["schemas"]["TradeSymbol"], units: unitsToSell },
+  const outcome = await sellCargoAtCurrentWaypoint({
+    ship,
+    client,
+    ctx,
+    taskId: task.id,
+    taskLabel: "TRADE",
+    shipSymbol,
+    tradeSymbol: action.tradeSymbol as components["schemas"]["TradeSymbol"],
+    unitsPlanned: cargoItem.units,
   });
 
-  if (error) {
-    const err = extractApiErrorMeta(error);
-
-    if (shouldRetrySellError(err.message)) {
+  switch (outcome.kind) {
+    case "RETRY_LATER":
       logger.warn("Sell rate limited, retrying next tick", {
         shipSymbol,
         taskId: task.id,
         tradeSymbol: action.tradeSymbol,
       });
       return "continue";
-    }
 
-    if (shouldJettisonAfterSellError(err.message)) {
-      // Market won't buy — find best alternative or jettison
-      return await handleUnsellableGood({
+    case "RETRY_SMALLER":
+      // The market accepted the good but not our batch size. Next tick fetches
+      // fresh live tradeVolume and caps automatically — no state change here.
+      logger.info(
+        "Sell batch capped by market tradeVolume — will resume next tick",
+        {
+          shipSymbol,
+          taskId: task.id,
+          tradeSymbol: action.tradeSymbol,
+          suggestedUnits: outcome.suggestedUnits,
+        }
+      );
+      return "continue";
+
+    case "NOT_LISTED":
+      logger.warn("Market no longer accepts this good for selling, rerouting", {
+        shipSymbol,
+        taskId: task.id,
+        tradeSymbol: action.tradeSymbol,
+        waypointSymbol: ship.nav.waypointSymbol,
+        reason: outcome.reason,
+      });
+      return handleUnsellableGood({
         ship,
         task,
         meta,
         action,
-        client,
         ctx,
         shipSymbol,
         units: cargoItem.units,
       });
-    }
 
-    logger.error("Sell error in TRADE task", {
-      shipSymbol,
-      taskId: task.id,
-      tradeSymbol: action.tradeSymbol,
-      message: err.message,
-    });
-    return failedTick(`TRADE SELL ${action.tradeSymbol} failed: ${err.message}`, err.code);
-  }
-
-  if (data) {
-    recordCreditEvent({
-      resetDate: ctx.resetDate.toISOString(),
-      shipSymbol,
-      eventType: "SELL",
-      tradeSymbol: action.tradeSymbol,
-      units: unitsToSell,
-      creditDelta: data.data.transaction.totalPrice,
-      creditsAfter: data.data.agent.credits,
-      waypointSymbol: ship.nav.waypointSymbol,
-    });
-
-    if ("tradeGoods" in data.data && (data.data as { tradeGoods?: unknown }).tradeGoods) {
-      saveMarketSnapshot({
-        symbol: ship.nav.waypointSymbol,
-        exports: [],
-        imports: [],
-        exchange: [],
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        tradeGoods: (data.data as any).tradeGoods,
+    case "FAILED":
+      logger.error("Sell error in TRADE task", {
+        shipSymbol,
+        taskId: task.id,
+        tradeSymbol: action.tradeSymbol,
+        message: outcome.message,
       });
+      return failedTick(
+        `TRADE SELL ${action.tradeSymbol} failed: ${outcome.message}`,
+        outcome.code
+      );
+
+    case "SOLD": {
+      if (outcome.unitsSold > 0) {
+        logger.info("Sold trade goods", {
+          shipSymbol,
+          taskId: task.id,
+          tradeSymbol: action.tradeSymbol,
+          units: outcome.unitsSold,
+          totalPrice: outcome.totalPrice,
+          isPrimary: action.isPrimary,
+          remainingUnits: outcome.remainingCargoUnits,
+        });
+      }
+
+      // Only remove the sell action once all cargo for this good has been sold.
+      // Otherwise leave it in place so the next tick continues selling in batches.
+      if (outcome.remainingCargoUnits <= 0) {
+        meta.legs[meta.currentLegIndex].actions = meta.legs[
+          meta.currentLegIndex
+        ].actions.filter(
+          (a) => !(a.action === "SELL" && a.tradeSymbol === action.tradeSymbol)
+        );
+      }
+      persistTradeTaskMeta(task.id, meta);
+
+      updateTag("my-ships");
+      updateTag("my-agent");
+      return "continue";
     }
-
-    logger.info("Sold trade goods", {
-      shipSymbol,
-      taskId: task.id,
-      tradeSymbol: action.tradeSymbol,
-      units: unitsToSell,
-      totalPrice: data.data.transaction.totalPrice,
-      isPrimary: action.isPrimary,
-      remainingUnits: cargoItem.units - unitsToSell,
-    });
   }
-
-  // Only remove the sell action once all cargo for this good has been sold.
-  // If there are remaining units (e.g. cargo exceeds one transaction's trade volume),
-  // leave the action in place so the next tick continues selling in batches.
-  if (cargoItem.units - unitsToSell <= 0) {
-    meta.legs[meta.currentLegIndex].actions = meta.legs[meta.currentLegIndex].actions.filter(
-      (a) => !(a.action === "SELL" && a.tradeSymbol === action.tradeSymbol)
-    );
-  }
-  persistTradeTaskMeta(task.id, meta);
-
-  updateTag("my-ships");
-  updateTag("my-agent");
-  return "continue";
 }
 
 // ─── Unsellable good fallback ─────────────────────────────────────────────────
@@ -885,99 +860,100 @@ async function handleUnsellableGood(params: {
   task: FleetTask;
   meta: TradeTaskMeta;
   action: TradeGoodAction;
-  client: ReturnType<typeof createApiClient>;
   ctx: TickContext;
   shipSymbol: string;
   units: number;
 }): Promise<TickResult> {
   const { ship, task, meta, action, ctx, shipSymbol, units } = params;
 
-  // Look for an alternative sell market with positive net revenue
-  const cargoForCheck = [
-    {
-      symbol: action.tradeSymbol as import("@/lib/api/types").components["schemas"]["TradeSymbol"],
-      units,
-    },
-  ];
-
-  const altMarket = getBestNetSellMarketForCargo({
+  const outcome = await handleUnsellableCargoStep({
     ship,
-    cargo: cargoForCheck,
-    resetDate: ctx.resetDate,
-    returnWaypointSymbol: undefined,
+    ctx,
+    taskId: task.id,
+    taskLabel: "TRADE",
+    shipSymbol,
+    tradeSymbol: action.tradeSymbol,
+    units,
     excludeWaypointSymbols: [ship.nav.waypointSymbol],
   });
 
-  if (altMarket && altMarket.netRevenue > 0) {
-    // Cap units to the target market's snapshot trade volume so the rerouted sell leg is
-    // correctly sized. executeSellAction will handle any remaining units in subsequent ticks.
-    const altSnapshot = getLatestMarketSnapshot(altMarket.waypointSymbol, ctx.resetDate);
-    const altGood = altSnapshot?.tradeGoods?.find(
-      (g) => g.symbol === action.tradeSymbol && (g.type === "IMPORT" || g.type === "EXCHANGE")
-    );
-    const altTradeVolume = altGood ? Number(altGood.tradeVolume) : undefined;
-    const sellUnits =
-      Number.isFinite(altTradeVolume) && (altTradeVolume ?? 0) > 0
-        ? Math.min(units, altTradeVolume!)
-        : units;
+  switch (outcome.kind) {
+    case "REROUTE": {
+      // Cap sellUnits to the target market's snapshot trade volume so the new
+      // sell leg is sized correctly. executeSellAction handles any remaining
+      // units in subsequent ticks.
+      const altSnapshot = getLatestMarketSnapshot(
+        outcome.newWaypoint,
+        ctx.resetDate
+      );
+      const altGood = altSnapshot?.tradeGoods?.find(
+        (g) =>
+          g.symbol === action.tradeSymbol &&
+          (g.type === "IMPORT" || g.type === "EXCHANGE")
+      );
+      const altTradeVolume = altGood ? Number(altGood.tradeVolume) : undefined;
+      const sellUnits =
+        Number.isFinite(altTradeVolume) && (altTradeVolume ?? 0) > 0
+          ? Math.min(units, altTradeVolume!)
+          : units;
 
-    // Add a new sell leg after the current one
-    const newSellLeg: TradeLeg = {
-      waypointSymbol: altMarket.waypointSymbol,
-      actions: [
+      const newSellLeg: TradeLeg = {
+        waypointSymbol: outcome.newWaypoint,
+        actions: [
+          {
+            tradeSymbol: action.tradeSymbol,
+            units: sellUnits,
+            action: "SELL",
+            expectedPrice: outcome.expectedSellPricePerUnit,
+            isPrimary: action.isPrimary,
+          },
+        ],
+      };
+
+      meta.legs[meta.currentLegIndex].actions = meta.legs[
+        meta.currentLegIndex
+      ].actions.filter(
+        (a) => !(a.action === "SELL" && a.tradeSymbol === action.tradeSymbol)
+      );
+      meta.legs.splice(meta.currentLegIndex + 1, 0, newSellLeg);
+      persistTradeTaskMeta(task.id, meta);
+      return "continue";
+    }
+
+    case "KEEP_PROTECTED": {
+      // Contract cargo — remove the sell action so this trade task advances;
+      // the deliver-contract assigner will pick the cargo up next idle tick.
+      meta.legs[meta.currentLegIndex].actions = meta.legs[
+        meta.currentLegIndex
+      ].actions.filter(
+        (a) => !(a.action === "SELL" && a.tradeSymbol === action.tradeSymbol)
+      );
+      persistTradeTaskMeta(task.id, meta);
+      logger.info(
+        "Retained contract-protected cargo; skipping sell for deliver handoff",
         {
+          shipSymbol,
+          taskId: task.id,
           tradeSymbol: action.tradeSymbol,
-          units: sellUnits,
-          action: "SELL",
-          expectedPrice: altMarket.grossRevenue / units,
-          isPrimary: action.isPrimary,
-        },
-      ],
-    };
+          units,
+        }
+      );
+      updateTag("my-ships");
+      return "continue";
+    }
 
-    // Remove from current leg, insert new leg immediately after
-    meta.legs[meta.currentLegIndex].actions = meta.legs[meta.currentLegIndex].actions.filter(
-      (a) => !(a.action === "SELL" && a.tradeSymbol === action.tradeSymbol)
-    );
-    meta.legs.splice(meta.currentLegIndex + 1, 0, newSellLeg);
-    persistTradeTaskMeta(task.id, meta);
-
-    logger.info("Rerouted unsellable good to alternative market", {
-      shipSymbol,
-      taskId: task.id,
-      tradeSymbol: action.tradeSymbol,
-      newWaypoint: altMarket.waypointSymbol,
-      netRevenue: altMarket.netRevenue,
-    });
-    return "continue";
+    case "JETTISONED":
+    case "JETTISON_FAILED": {
+      meta.legs[meta.currentLegIndex].actions = meta.legs[
+        meta.currentLegIndex
+      ].actions.filter(
+        (a) => !(a.action === "SELL" && a.tradeSymbol === action.tradeSymbol)
+      );
+      persistTradeTaskMeta(task.id, meta);
+      updateTag("my-ships");
+      return "continue";
+    }
   }
-
-  // No market with positive net revenue — jettison
-  logger.warn("Jettisoning unsellable good (no net-positive market found)", {
-    shipSymbol,
-    taskId: task.id,
-    tradeSymbol: action.tradeSymbol,
-    units,
-  });
-
-  const jettison = await jettisonCargo(shipSymbol, action.tradeSymbol, units);
-  if (jettison.error) {
-    logger.error("Jettison failed", {
-      shipSymbol,
-      taskId: task.id,
-      tradeSymbol: action.tradeSymbol,
-      message: jettison.error,
-    });
-  }
-
-  // Remove from leg regardless
-  meta.legs[meta.currentLegIndex].actions = meta.legs[meta.currentLegIndex].actions.filter(
-    (a) => !(a.action === "SELL" && a.tradeSymbol === action.tradeSymbol)
-  );
-  persistTradeTaskMeta(task.id, meta);
-
-  updateTag("my-ships");
-  return "continue";
 }
 
 // ─── Utility ─────────────────────────────────────────────────────────────────

@@ -11,11 +11,19 @@ vi.mock("@/lib/db/market", () => ({
 import { findCheapestAcquisitionInReach } from "@/lib/automation/contracts/acquisition";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 import { getLatestMarketSnapshot } from "@/lib/db/market";
+import { __resetRouteCacheForTests } from "@/lib/automation/routing";
+import type { RoutingSettings } from "@/lib/settings/sections/routing";
 
 const mockedWaypoints = vi.mocked(getCachedSystemWaypoints);
 const mockedSnapshot = vi.mocked(getLatestMarketSnapshot);
 
 const resetDate = new Date("2026-07-07T00:00:00.000Z");
+
+const routingSettings: RoutingSettings = {
+  driftPenaltySeconds: 3600,
+  plausibleFuelCostMultiplier: 1.1,
+  cacheMaxEntries: 512,
+};
 
 // ─── Waypoint / snapshot fixtures ─────────────────────────────────────────────
 
@@ -55,6 +63,7 @@ function tradeGood(
 }
 
 beforeEach(() => {
+  __resetRouteCacheForTests();
   vi.clearAllMocks();
 });
 
@@ -68,7 +77,8 @@ describe("findCheapestAcquisitionInReach — reject cases", () => {
       "IRON_ORE",
       "X1-TEST-DEST",
       "X1-TEST",
-      resetDate
+      resetDate,
+      routingSettings,
     );
     expect(result).toBeNull();
   });
@@ -83,7 +93,8 @@ describe("findCheapestAcquisitionInReach — reject cases", () => {
       "IRON_ORE",
       "X1-TEST-MISSING",
       "X1-TEST",
-      resetDate
+      resetDate,
+      routingSettings,
     );
     expect(result).toBeNull();
   });
@@ -107,7 +118,8 @@ describe("findCheapestAcquisitionInReach — reject cases", () => {
       "IRON_ORE",
       "X1-TEST-DEST",
       "X1-TEST",
-      resetDate
+      resetDate,
+      routingSettings,
     );
     expect(result).toBeNull();
   });
@@ -123,7 +135,8 @@ describe("findCheapestAcquisitionInReach — reject cases", () => {
       "IRON_ORE",
       "X1-TEST-DEST",
       "X1-TEST",
-      resetDate
+      resetDate,
+      routingSettings,
     );
     expect(result).toBeNull();
   });
@@ -157,7 +170,8 @@ describe("findCheapestAcquisitionInReach — selection", () => {
       "IRON_ORE",
       "X1-TEST-DEST",
       "X1-TEST",
-      resetDate
+      resetDate,
+      routingSettings,
     );
     expect(result).not.toBeNull();
     expect(result!.sourceWaypoint).toBe("X1-TEST-A2");
@@ -186,7 +200,8 @@ describe("findCheapestAcquisitionInReach — selection", () => {
       "IRON_ORE",
       "X1-TEST-DEST",
       "X1-TEST",
-      resetDate
+      resetDate,
+      routingSettings,
     );
     expect(result?.sourceWaypoint).toBe("X1-TEST-A1");
     expect(result?.unitPurchasePrice).toBe(90);
@@ -211,7 +226,8 @@ describe("findCheapestAcquisitionInReach — selection", () => {
       "IRON_ORE",
       "X1-TEST-DEST",
       "X1-TEST",
-      resetDate
+      resetDate,
+      routingSettings,
     );
     // A2 is 2 units away (fuel 2), A1 is 10 units away (fuel 10).
     expect(result?.sourceWaypoint).toBe("X1-TEST-A2");
@@ -252,7 +268,8 @@ describe("findCheapestAcquisitionInReach — selection", () => {
       "IRON_ORE",
       "X1-TEST-DEST",
       "X1-TEST",
-      resetDate
+      resetDate,
+      routingSettings,
     );
     expect(result?.sourceWaypoint).toBe("X1-TEST-A1");
     expect(result?.unitPurchasePrice).toBe(100);
@@ -271,7 +288,8 @@ describe("findCheapestAcquisitionInReach — selection", () => {
       "IRON_ORE",
       "X1-TEST-DEST",
       "X1-TEST",
-      resetDate
+      resetDate,
+      routingSettings,
     );
     expect(result?.sourceWaypoint).toBe("X1-TEST-DEST");
     expect(result?.fuelCost).toBe(0);
@@ -303,7 +321,8 @@ describe("findCheapestAcquisitionInReach — selection", () => {
       "IRON_ORE",
       "X1-TEST-DEST",
       "X1-TEST",
-      resetDate
+      resetDate,
+      routingSettings,
     );
     expect(result).toBeNull();
   });
@@ -332,9 +351,47 @@ describe("findCheapestAcquisitionInReach — selection", () => {
       "IRON_ORE",
       "X1-TEST-DEST",
       "X1-TEST",
-      resetDate
+      resetDate,
+      routingSettings,
     );
     expect(result).not.toBeNull();
     expect(result!.refuelStopWaypoint).toBeNull();
+  });
+});
+
+// ─── Reachability rejection ─────────────────────────────────────────────────
+
+describe("findCheapestAcquisitionInReach — reachability", () => {
+  beforeEach(() => {
+    __resetRouteCacheForTests();
+    mockedWaypoints.mockReset();
+    mockedSnapshot.mockReset();
+  });
+
+  it("returns null when destination is unreachable in CRUISE (would DRIFT)", () => {
+    // Destination 2000 units away from a marketplace; hypothetical hauler
+    // has 1200 fuel capacity → CRUISE unreachable in a single tank, no
+    // intermediate fuel source available.
+    mockedWaypoints.mockReturnValue([
+      marketWp("X1-TEST-A1", 0, 0),
+      marketWp("X1-TEST-DEST", 2000, 0),
+    ] as never);
+    mockedSnapshot.mockImplementation((sym) => {
+      if (sym === "X1-TEST-A1") {
+        return {
+          tradeGoods: [tradeGood("IRON_ORE", "EXPORT", 100, 30)],
+        } as never;
+      }
+      return null as never;
+    });
+
+    const result = findCheapestAcquisitionInReach(
+      "IRON_ORE",
+      "X1-TEST-DEST",
+      "X1-TEST",
+      resetDate,
+      routingSettings,
+    );
+    expect(result).toBeNull();
   });
 });

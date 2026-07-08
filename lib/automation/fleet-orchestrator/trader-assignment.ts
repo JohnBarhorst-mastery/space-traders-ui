@@ -10,6 +10,10 @@ import {
 } from "@/lib/automation/tasks/trade-route-policy";
 import { planTradingCircuit } from "@/lib/automation/tasks/circuit-planner";
 import {
+  buildSystemGraph,
+  type SystemGraph,
+} from "@/lib/automation/routing";
+import {
   assignFleetTask,
   createFleetTask,
   getShipRoleRow,
@@ -140,6 +144,20 @@ export function assignTradeRoutes(params: {
 
   const activeRouteKeys = buildActiveRouteKeys(activeTradeTasks);
 
+  // Build the system graph once per tick. rankTradeRoutes is called per
+  // ship; sharing the graph avoids repeated fuel-source classification on
+  // every call.
+  //
+  // We pass the graph-carrying system symbol from the first ship's
+  // location — assignTradeRoutes only iterates ships in a single system per
+  // invocation (the orchestrator groups by system upstream).
+  const systemSymbol = params.systemSymbol;
+  const systemGraph: SystemGraph = buildSystemGraph({
+    systemSymbol,
+    waypoints,
+    resetDate: ctx.resetDate,
+  });
+
   for (const ship of idleTraderShips) {
     // The COMMAND ship may carry a mining laser from early-game but should
     // still trade as its fallback. Weaponry check is bypassed for COMMAND.
@@ -161,6 +179,8 @@ export function assignTradeRoutes(params: {
         resetDate: ctx.resetDate,
         settings: ctx.settings.trading,
         activeRouteKeys,
+        routingSettings: ctx.settings.routing,
+        systemGraph,
       });
       if (enriched) isCircuitRoute = true;
     }
@@ -174,6 +194,8 @@ export function assignTradeRoutes(params: {
         resetDate: ctx.resetDate,
         settings: ctx.settings.trading,
         activeRouteKeys,
+        routingSettings: ctx.settings.routing,
+        systemGraph,
       });
 
       // Margin fallback: if no routes pass the configured margin threshold, retry
@@ -189,6 +211,8 @@ export function assignTradeRoutes(params: {
           resetDate: ctx.resetDate,
           settings: { ...ctx.settings.trading, minProfitMarginPercent: 0 },
           activeRouteKeys,
+          routingSettings: ctx.settings.routing,
+          systemGraph,
         });
         if (rankedRoutes.length > 0) {
           usedMarginFallback = true;

@@ -26,6 +26,7 @@ import { MAINTENANCE_DEFAULTS } from "./sections/maintenance";
 import { TRADING_DEFAULTS } from "./sections/trading";
 import { EXPANSION_DEFAULTS } from "./sections/expansion";
 import { CONTRACTS_DEFAULTS } from "./sections/contracts";
+import { ROUTING_DEFAULTS } from "./sections/routing";
 
 export type { AutomationSettings } from "./types";
 export type { DaemonSettings } from "./sections/daemon";
@@ -37,6 +38,7 @@ export type { TradingSettings } from "./sections/trading";
 export type { SystemOverrideSettings } from "./sections/system-override";
 export type { ExpansionSettings } from "./sections/expansion";
 export type { ContractsSettings } from "./sections/contracts";
+export type { RoutingSettings } from "./sections/routing";
 export {
   expandPurchasePriority,
 } from "./sections/purchase";
@@ -69,6 +71,7 @@ export const DEFAULT_SETTINGS: AutomationSettings = {
   systemOverrides: {},
   expansion: EXPANSION_DEFAULTS,
   contracts: CONTRACTS_DEFAULTS,
+  routing: ROUTING_DEFAULTS,
 };
 
 // ─── Deep partial type ────────────────────────────────────────────────────────
@@ -127,6 +130,7 @@ function mergeWithDefaults(stored: Partial<AutomationSettings>): AutomationSetti
     trading: { ...TRADING_DEFAULTS, ...(stored.trading ?? {}) },
     expansion: { ...EXPANSION_DEFAULTS, ...(stored.expansion ?? {}) },
     contracts: { ...CONTRACTS_DEFAULTS, ...(stored.contracts ?? {}) },
+    routing: { ...ROUTING_DEFAULTS, ...(stored.routing ?? {}) },
     // Per-system overrides are plain objects — spread stored entries onto an empty
     // base so new systems picked up in future resets appear with null overrides.
     systemOverrides: { ...(stored.systemOverrides ?? {}) },

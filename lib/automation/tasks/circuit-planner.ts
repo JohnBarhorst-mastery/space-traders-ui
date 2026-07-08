@@ -3,11 +3,13 @@ import "server-only";
 import type { components } from "@/lib/api/types";
 import type { TradeLeg, TradeGoodAction } from "@/lib/automation/types";
 import type { TradingSettings } from "@/lib/settings/sections/trading";
+import type { RoutingSettings } from "@/lib/settings/sections/routing";
 import type { EnrichedTradeRoute } from "./trade-route-policy";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import { estimateFuelBetween, getBestFuelPrice } from "@/lib/automation/market-intelligence";
 import { getLatestMarketSnapshot, getMarketSnapshotAge } from "@/lib/db/market";
 import { SHIP_FUEL_UNITS_PER_MARKET_UNIT } from "@/lib/nav-estimates";
+import type { SystemGraph } from "@/lib/automation/routing";
 import { rankTradeRoutes, enrichRouteWithSupplementals } from "./trade-route-policy";
 
 const logger = createAutomationLogger("circuitPlanner");
@@ -225,8 +227,24 @@ export function planTradingCircuit(params: {
   resetDate: Date;
   settings: TradingSettings;
   activeRouteKeys: Set<string>;
+  /**
+   * Routing settings for the unified planner. Forwarded to `rankTradeRoutes`
+   * so circuit seeds pass through the same fuel-feasibility gate as simple
+   * trade rank.
+   */
+  routingSettings: RoutingSettings;
+  /** Prebuilt system graph (see `assignTradeRoutes`). */
+  systemGraph: SystemGraph;
 }): EnrichedTradeRoute | null {
-  const { ship, waypoints, resetDate, settings, activeRouteKeys } = params;
+  const {
+    ship,
+    waypoints,
+    resetDate,
+    settings,
+    activeRouteKeys,
+    routingSettings,
+    systemGraph,
+  } = params;
 
   // ── 1. Seed: find best simple trade route ─────────────────────────────────
   const seededRoutes = rankTradeRoutes({
@@ -235,6 +253,8 @@ export function planTradingCircuit(params: {
     resetDate,
     settings,
     activeRouteKeys,
+    routingSettings,
+    systemGraph,
   });
 
   if (seededRoutes.length === 0) {

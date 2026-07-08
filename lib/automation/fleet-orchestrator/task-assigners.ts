@@ -8,9 +8,10 @@ import type {
   ShipRole,
 } from "@/lib/automation/types";
 import {
-  getBestReachableSellMarket,
+  getBestNetSellMarketForCargo,
   getKnownSellMarketsForSymbol,
   getNearestReachableFuelSource,
+  isWaypointReachableWithCurrentFuel,
 } from "@/lib/automation/market-intelligence";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import {
@@ -19,6 +20,7 @@ import {
   recordShipTaskFailure,
   upsertShipRole,
 } from "@/lib/db/fleet";
+import { getLatestMarketSnapshot } from "@/lib/db/market";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 
 import {
@@ -92,13 +94,67 @@ export async function createAndAssignSellTask(
   tradeSymbols: string[],
   contractTermsBySymbol: Map<string, OutstandingContractTerm[]>
 ): Promise<boolean> {
-  let bestMarket: string | null = null;
+  // Score every marketplace against the ship's *entire* cargo hold and pick
+  // the one with the highest net revenue (after fuel). This handles the
+  // heterogeneous-cargo case (e.g. PLATINUM + COPPER purchased on a greedy
+  // trade run, each with a different natural buyer): we go to whichever
+  // market gives the best overall payout, and the sell task's tradeSymbols
+  // list is narrowed to just what that market actually accepts.
+  //
+  // Symbols the chosen market doesn't accept stay in cargo; the orchestrator
+  // reassigns another SELL task for them next tick once this one completes.
+  const cargoForMarket = ship.cargo.inventory
+    .filter((item) => item.symbol !== "FUEL" && item.units > 0)
+    .filter((item) => tradeSymbols.includes(item.symbol))
+    .map((item) => ({
+      symbol:
+        item.symbol as import("@/lib/api/types").components["schemas"]["TradeSymbol"],
+      units: item.units,
+    }));
 
-  for (const sym of tradeSymbols) {
-    const result = getBestReachableSellMarket(sym, ship, deps.ctx.resetDate);
-    if (result) {
-      bestMarket = result.waypointSymbol;
-      break;
+  let bestMarket: string | null = null;
+  let acceptedAtBestMarket: string[] = [];
+
+  if (cargoForMarket.length > 0) {
+    const match = getBestNetSellMarketForCargo({
+      ship,
+      cargo: cargoForMarket,
+      resetDate: deps.ctx.resetDate,
+      routingSettings: deps.ctx.settings.routing,
+    });
+
+    if (match) {
+      // getBestNetSellMarketForCargo doesn't strictly enforce current-fuel
+      // reachability on the legacy path (only under the unified planner).
+      // Belt-and-braces: only use this market if we can actually reach it
+      // with current fuel; otherwise fall through to the recovery ladder
+      // below (JETTISON / REFUEL / backoff).
+      const waypoints =
+        getCachedSystemWaypoints(ship.nav.systemSymbol, deps.ctx.resetDate) ?? [];
+      const wp = waypoints.find((w) => w.symbol === match.waypointSymbol);
+      const reachable = wp
+        ? isWaypointReachableWithCurrentFuel(ship, wp)
+        : false;
+
+      if (reachable) {
+        const snapshot = getLatestMarketSnapshot(
+          match.waypointSymbol,
+          deps.ctx.resetDate
+        );
+        acceptedAtBestMarket = tradeSymbols.filter((sym) =>
+          snapshot?.tradeGoods?.some(
+            (g) =>
+              g.symbol === sym &&
+              (g.type === "IMPORT" || g.type === "EXCHANGE")
+          )
+        );
+
+        // Guard: refuse to point the task at a market that accepts none of
+        // the cargo. Falls through to the recovery ladder.
+        if (acceptedAtBestMarket.length > 0) {
+          bestMarket = match.waypointSymbol;
+        }
+      }
     }
   }
 
@@ -208,7 +264,10 @@ export async function createAndAssignSellTask(
     return true;
   }
 
-  const meta: SellTaskMeta = { targetMarket: bestMarket, tradeSymbols };
+  const meta: SellTaskMeta = {
+    targetMarket: bestMarket,
+    tradeSymbols: acceptedAtBestMarket,
+  };
   const task = createFleetTask({ type: "SELL", metadata: meta });
   assignFleetTask(task.id, ship.symbol);
   upsertShipRole(ship.symbol, {
@@ -216,12 +275,17 @@ export async function createAndAssignSellTask(
     currentTaskId: task.id,
   });
 
+  const unsoldSymbols = tradeSymbols.filter(
+    (s) => !acceptedAtBestMarket.includes(s)
+  );
+
   orchestratorLogger.info("Assigned SELL task", {
     shipSymbol: ship.symbol,
     taskId: task.id,
     taskType: "SELL",
     targetMarket: bestMarket,
-    tradeSymbols,
+    tradeSymbols: acceptedAtBestMarket,
+    unsoldSymbols: unsoldSymbols.length > 0 ? unsoldSymbols : undefined,
   });
   return true;
 }

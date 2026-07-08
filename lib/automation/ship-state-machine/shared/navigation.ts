@@ -1,9 +1,13 @@
 import type { components } from "@/lib/api/types";
-import { planSameSystemRoute } from "@/lib/automation/navigation/route-planner";
 import { decideRouteStep } from "@/lib/automation/navigation/route-policy";
 import type { TickContext, TickFailureResult } from "@/lib/automation/types";
-import { getFuelSourcesInSystem } from "@/lib/automation/market-intelligence";
+import {
+  buildSystemGraph,
+  planRoute,
+} from "@/lib/automation/routing";
+import { unifiedRouteToTaskRouteState } from "@/lib/automation/routing/task-state-adapter";
 import { createApiClient } from "@/lib/api/client";
+import { createAutomationLogger } from "@/lib/automation/logger";
 import { updateNextTickAt } from "@/lib/db/fleet";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 import { getServerResetDate } from "@/lib/api/queries/server-status";
@@ -23,49 +27,7 @@ import { updateTag } from "./update-tag";
 
 type DesiredNavStatus = Extract<components["schemas"]["ShipNavStatus"], "IN_ORBIT" | "DOCKED">;
 
-export async function advanceTravelToWaypoint(params: {
-  ship: Ship;
-  client: ReturnType<typeof createApiClient>;
-  ctx: TickContext;
-  targetWaypoint: string;
-  taskLabel: string;
-}): Promise<"arrived" | "continue" | TickFailureResult> {
-  const { ship, client, targetWaypoint, taskLabel } = params;
-  const { symbol: shipSymbol } = ship;
-
-  if (ship.nav.status === "IN_TRANSIT") {
-    updateNextTickAt(ship.symbol, calcNextTickAt(ship));
-    return "continue";
-  }
-
-  if (ship.nav.waypointSymbol === targetWaypoint) return "arrived";
-
-  if (ship.nav.status === "DOCKED") {
-    const { error } = await client.POST("/my/ships/{shipSymbol}/orbit", {
-      params: { path: { shipSymbol } },
-    });
-    if (error) {
-      const err = extractApiErrorMeta(error);
-      return failedTick(`${taskLabel} orbit failed: ${err.message}`, err.code);
-    }
-    updateTag("my-ships");
-    return "continue";
-  }
-
-  const { error } = await client.POST("/my/ships/{shipSymbol}/navigate", {
-    params: { path: { shipSymbol } },
-    body: { waypointSymbol: targetWaypoint },
-  });
-  if (error) {
-    const err = extractApiErrorMeta(error);
-    return failedTick(
-      `${taskLabel} navigate to ${targetWaypoint} failed: ${err.message}`,
-      err.code
-    );
-  }
-  updateTag("my-ships");
-  return "continue";
-}
+const logger = createAutomationLogger("taskRouteStep");
 
 export async function executeTaskRouteStep<T extends RouteMetaCarrier>(params: {
   ship: Ship;
@@ -77,9 +39,11 @@ export async function executeTaskRouteStep<T extends RouteMetaCarrier>(params: {
   taskLabel: string;
   /**
    * Override the flight mode used when planning a new route.
-   * When set (e.g. "DRIFT" for bootstrap trades), the route planner will prefer
-   * this mode instead of the ship's current flight mode. The ship's mode will
-   * be updated via SET_FLIGHT_MODE before navigating if it differs.
+   *
+   * When `"BURN"`, the unified planner is allowed to include BURN edges in
+   * the route (in addition to CRUISE/DRIFT). Any other value only affects
+   * the ship's flight-mode `PATCH` before navigating — the planner itself
+   * always chooses the cheapest CRUISE/DRIFT combination available.
    */
   preferredFlightMode?: components["schemas"]["ShipNavFlightMode"];
 }): Promise<"arrived" | "continue" | TickFailureResult> {
@@ -121,34 +85,62 @@ export async function executeTaskRouteStep<T extends RouteMetaCarrier>(params: {
               waypointSymbol: destinationWaypoint,
               flightMode: ship.nav.flightMode,
               legType: "NAVIGATE",
+              fuelCost: 0,
             },
           ],
           legIndex: 0,
           plannedAt: Date.now(),
+          fuelAtPlanTime: ship.fuel.current,
         });
         return "continue";
       }
 
-      const fuelSourceWaypointSymbols = getFuelSourcesInSystem(
+      const graph = buildSystemGraph({
+        systemSymbol: ship.nav.systemSymbol,
         waypoints,
-        ctx.resetDate
-      ).map((waypoint) => waypoint.symbol);
-
-      const planned = planSameSystemRoute({
-        shipWaypointSymbol: ship.nav.waypointSymbol,
-        shipFlightMode: preferredFlightMode ?? ship.nav.flightMode,
-        shipFuelCurrent: ship.fuel.current,
-        shipFuelCapacity: ship.fuel.capacity,
-        destinationWaypoint,
-        waypoints,
-        fuelSourceWaypointSymbols,
+        resetDate: ctx.resetDate,
       });
 
-      if (planned.kind === "BLOCKED") {
-        return failedTick(`${taskLabel} travel blocked: ${planned.reason}`);
+      const allowedModes: components["schemas"]["ShipNavFlightMode"][] =
+        preferredFlightMode === "BURN"
+          ? ["BURN", "CRUISE", "DRIFT"]
+          : ["CRUISE", "DRIFT"];
+
+      const route = planRoute({
+        ship: {
+          originSymbol: ship.nav.waypointSymbol,
+          fuelCurrent: ship.fuel.current,
+          fuelCapacity: ship.fuel.capacity,
+          engineSpeed: ship.engine.speed,
+          allowedModes,
+        },
+        destinationSymbol: destinationWaypoint,
+        graph,
+        driftPenaltySeconds: ctx.settings.routing.driftPenaltySeconds,
+        plausibleFuelCostMultiplier:
+          ctx.settings.routing.plausibleFuelCostMultiplier,
+      });
+
+      if (route.kind === "BLOCKED") {
+        return failedTick(`${taskLabel} travel blocked: ${route.reason}`);
       }
 
-      updateTaskRouteState(taskId, meta, planned.routeState);
+      const taskState = unifiedRouteToTaskRouteState({
+        route,
+        destinationWaypoint,
+        fuelAtPlanTime: ship.fuel.current,
+      });
+
+      if (!taskState) {
+        return failedTick(`${taskLabel} unified planner produced no route`);
+      }
+
+      // A zero-leg route means origin === destination; treat as arrived.
+      if (taskState.legs.length === 0) {
+        return "arrived";
+      }
+
+      updateTaskRouteState(taskId, meta, taskState);
       return "continue";
     }
 
@@ -186,6 +178,27 @@ export async function executeTaskRouteStep<T extends RouteMetaCarrier>(params: {
       });
       if (error) {
         const err = extractApiErrorMeta(error);
+        // Belt-and-suspenders diagnostic. After the preflight fuel guard in
+        // decideRouteStep, 4203 (insufficient fuel) should be extremely rare
+        // — every real occurrence means the plan-vs-execute reconciliation
+        // let a bad leg slip through. Log everything we know so post-mortem
+        // can trace it.
+        if (err.code === 4203) {
+          const plannedLeg =
+            meta.routeState &&
+            meta.routeState.legs[meta.routeState.legIndex];
+          logger.error("navigate 4203 escaped preflight", {
+            shipSymbol,
+            destination: decision.waypointSymbol,
+            currentFuel: ship.fuel.current,
+            fuelCapacity: ship.fuel.capacity,
+            flightMode: ship.nav.flightMode,
+            plannedLeg,
+            routeStatePlannedAt: meta.routeState?.plannedAt,
+            routeStateFuelAtPlanTime: meta.routeState?.fuelAtPlanTime,
+            taskLabel,
+          });
+        }
         return failedTick(
           `${taskLabel} navigate to ${decision.waypointSymbol} failed: ${err.message}`,
           err.code
