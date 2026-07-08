@@ -222,6 +222,86 @@ describe("decideRouteStep", () => {
     });
   });
 
+  it("replans a DRIFT route when ship has more fuel than at plan time", () => {
+    const decision = decideRouteStep({
+      shipWaypointSymbol: "X1-TEST-A",
+      shipNavStatus: "IN_ORBIT",
+      shipFlightMode: "CRUISE",
+      shipFuelCurrent: 50,
+      shipFuelCapacity: 100,
+      destinationWaypoint: "X1-TEST-B",
+      routeState: {
+        destinationWaypoint: "X1-TEST-B",
+        legIndex: 0,
+        plannedAt: Date.now(),
+        fuelAtPlanTime: 2,
+        legs: [
+          {
+            waypointSymbol: "X1-TEST-B",
+            flightMode: "DRIFT",
+            legType: "NAVIGATE",
+          },
+        ],
+      },
+    });
+
+    expect(decision).toEqual({ kind: "PLAN_ROUTE", destinationWaypoint: "X1-TEST-B" });
+  });
+
+  it("does not replan a DRIFT route when fuel is unchanged since plan time", () => {
+    const decision = decideRouteStep({
+      shipWaypointSymbol: "X1-TEST-A",
+      shipNavStatus: "IN_ORBIT",
+      shipFlightMode: "CRUISE",
+      shipFuelCurrent: 2,
+      shipFuelCapacity: 100,
+      destinationWaypoint: "X1-TEST-B",
+      routeState: {
+        destinationWaypoint: "X1-TEST-B",
+        legIndex: 0,
+        plannedAt: Date.now(),
+        fuelAtPlanTime: 2,
+        legs: [
+          {
+            waypointSymbol: "X1-TEST-B",
+            flightMode: "DRIFT",
+            legType: "NAVIGATE",
+          },
+        ],
+      },
+    });
+
+    // Fuel hasn't improved — proceed with the planned DRIFT (set the mode).
+    expect(decision).toEqual({ kind: "SET_FLIGHT_MODE", flightMode: "DRIFT" });
+  });
+
+  it("does not replan a DRIFT route when fuelAtPlanTime is absent (legacy route state)", () => {
+    const decision = decideRouteStep({
+      shipWaypointSymbol: "X1-TEST-A",
+      shipNavStatus: "IN_ORBIT",
+      shipFlightMode: "CRUISE",
+      shipFuelCurrent: 500,
+      shipFuelCapacity: 600,
+      destinationWaypoint: "X1-TEST-B",
+      routeState: {
+        destinationWaypoint: "X1-TEST-B",
+        legIndex: 0,
+        plannedAt: Date.now(),
+        // fuelAtPlanTime absent — old route stored in DB before this feature
+        legs: [
+          {
+            waypointSymbol: "X1-TEST-B",
+            flightMode: "DRIFT",
+            legType: "NAVIGATE",
+          },
+        ],
+      },
+    });
+
+    // No fuelAtPlanTime means we can't tell if fuel has changed — don't replan.
+    expect(decision).toEqual({ kind: "SET_FLIGHT_MODE", flightMode: "DRIFT" });
+  });
+
   it("marks destination arrival on navigate leg", () => {
     const decision = decideRouteStep({
       shipWaypointSymbol: "X1-TEST-B",

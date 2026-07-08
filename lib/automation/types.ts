@@ -40,7 +40,9 @@ export type FleetTaskType =
   | "PURCHASE"
   | "TRADE"
   /** Multi-step mission: jump to a new system, chart it, and establish probes. */
-  | "ESTABLISH_SYSTEM";
+  | "ESTABLISH_SYSTEM"
+  /** Multi-step mission: purchase construction materials and supply the home system's jump gate. */
+  | "CONSTRUCT_JUMP_GATE";
 
 /**
  * Action layer (atomic):
@@ -80,6 +82,12 @@ export interface TaskRouteState {
   legs: TaskRouteLeg[];
   legIndex: number;
   plannedAt: number;
+  /**
+   * Ship fuel level at the time the route was planned.
+   * Used by decideRouteStep to detect when a DRIFT route has become stale —
+   * i.e., the ship has since refuelled and a CRUISE route may now be viable.
+   */
+  fuelAtPlanTime?: number;
 }
 
 /**
@@ -284,6 +292,61 @@ export interface TradeTaskMeta {
   lowCreditRetries?: number;
 }
 
+// ─── Construct jump gate task ──────────────────────────────────────────────────
+
+/**
+ * Steps in the CONSTRUCT_JUMP_GATE mission state machine.
+ *
+ * CHECK_CONSTRUCTION  — fetch live construction status; confirm gate is still
+ *                       incomplete and determine which materials are still needed
+ * PLAN_PURCHASES      — using cached market snapshots, identify which needed
+ *                       materials are affordable above jumpGateCreditFloor,
+ *                       find the best purchase market for each, and build an
+ *                       ordered multi-stop purchase route
+ * NAVIGATE_TO_MARKET  — travel to the next purchase stop in the plan
+ * BUY_MATERIALS       — dock and buy max affordable units of each planned item
+ *                       at the current stop; re-validates against live prices
+ * NAVIGATE_TO_GATE    — travel back to the jump gate waypoint
+ * SUPPLY_MATERIALS    — live-check construction status, supply each cargo item
+ *                       that is still needed; mark over-supplied items as excess
+ * SELL_EXCESS         — sell leftover materials (completed by another player)
+ *                       at the best net sell market (fuel-adjusted)
+ */
+export type ConstructJumpGateStep =
+  | "CHECK_CONSTRUCTION"
+  | "PLAN_PURCHASES"
+  | "NAVIGATE_TO_MARKET"
+  | "BUY_MATERIALS"
+  | "NAVIGATE_TO_GATE"
+  | "SUPPLY_MATERIALS"
+  | "SELL_EXCESS";
+
+/** One market stop in a construction purchase plan. */
+export interface ConstructionPurchaseStop {
+  waypointSymbol: string;
+  items: { tradeSymbol: string; units: number }[];
+}
+
+export interface ConstructJumpGateTaskMeta {
+  /** System that contains the jump gate (COMMAND's home system). */
+  systemSymbol: string;
+  /** Waypoint symbol of the jump gate under construction. */
+  gateWaypointSymbol: string;
+  /** Current step in the state machine. */
+  step: ConstructJumpGateStep;
+  /**
+   * Ordered list of market stops built during PLAN_PURCHASES.
+   * Consumed front-to-back during NAVIGATE_TO_MARKET / BUY_MATERIALS steps.
+   */
+  purchasePlan?: ConstructionPurchaseStop[];
+  /** Index of the stop currently being worked (NAVIGATE_TO_MARKET / BUY_MATERIALS). */
+  currentStopIndex?: number;
+  /** Waypoint symbol of the best sell market for excess cargo (populated at SELL_EXCESS). */
+  excessSellMarket?: string;
+  /** Persisted route state for the current navigation leg. */
+  routeState?: TaskRouteState;
+}
+
 // ─── Establish system task ─────────────────────────────────────────────────────
 
 /**
@@ -357,7 +420,8 @@ export type FleetTaskMeta =
   | LegacyScanMarketTaskMeta
   | PurchaseTaskMeta
   | TradeTaskMeta
-  | EstablishSystemTaskMeta;
+  | EstablishSystemTaskMeta
+  | ConstructJumpGateTaskMeta;
 
 // ─── DB row shapes ────────────────────────────────────────────────────────────
 // These mirror the Drizzle inferred types for the fleet_tasks and ship_roles

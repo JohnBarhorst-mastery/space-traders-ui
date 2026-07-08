@@ -293,16 +293,12 @@ async function _tickTrade(params: {
   }
 
   // ── Proactive refuel — top up before buying or selling ────────────────────
-  // Refuel at every marketplace visit so the ship always departs with a full
-  // tank. This runs once per stop: after a successful refuel the ship is full,
-  // the check is skipped on the next tick, and normal actions proceed.
+  // Refuel at every marketplace visit when the ship's fuel level drops below the
+  // configured percentage threshold. This prevents maintenance from preempting
+  // trade tasks due to low fuel by ensuring ships always depart well-fuelled.
   // Failure is non-fatal — navigation will insert a refuel stop if needed.
-  //
-  // We skip if the deficit is below the configured minimum: the market sells
-  // fuel in units of 100 ship-fuel-units each, so buying when nearly full
-  // wastes the cost of a full market unit to gain only a few units of buffer.
-  const fuelDeficit = ship.fuel.capacity - ship.fuel.current;
-  if (ship.fuel.capacity > 0 && fuelDeficit >= ctx.settings.maintenance.proactiveRefuelMinDeficit) {
+  const fuelPercent = ship.fuel.capacity > 0 ? ship.fuel.current / ship.fuel.capacity : 1;
+  if (ship.fuel.capacity > 0 && fuelPercent < ctx.settings.maintenance.proactiveRefuelMinFuelPercent) {
     const snap = getLatestMarketSnapshot(ship.nav.waypointSymbol, ctx.resetDate);
     const waypointSellsFuel = snap?.tradeGoods?.some(
       (g) => g.symbol === "FUEL" && (g.type === "EXPORT" || g.type === "EXCHANGE")
@@ -982,121 +978,6 @@ async function handleUnsellableGood(params: {
 
   updateTag("my-ships");
   return "continue";
-}
-
-// ─── DRIFT cargo enrichment ───────────────────────────────────────────────────
-
-/**
- * When a task switches to DRIFT bootstrap mode, scan the live market for any
- * additional goods (beyond the primary) that can be profitably sold at the
- * primary sell destination. Adds BUY+SELL action pairs to the task's legs,
- * filling remaining cargo capacity greedily by per-unit margin descending.
- *
- * For DRIFT trades, per-unit fuel overhead is negligible (1 unit of fuel total),
- * so any goods with a positive sell margin are eligible candidates.
- *
- * This is only called once, when the task first switches to DRIFT mode.
- */
-function enrichBuyLegForDriftMode(params: {
-  meta: TradeTaskMeta;
-  liveMarketGoods: components["schemas"]["MarketTradeGood"][];
-  primaryTradeSymbol: string;
-  remainingCargo: number;
-  resetDate: Date;
-}): void {
-  const { meta, liveMarketGoods, primaryTradeSymbol, remainingCargo, resetDate } = params;
-
-  if (remainingCargo <= 0 || liveMarketGoods.length === 0) return;
-
-  // Find the primary sell leg's waypoint (where we'll sell everything)
-  const primarySellLeg = meta.legs.find(
-    (leg, i) => i > meta.currentLegIndex && leg.actions.some((a) => a.action === "SELL" && a.isPrimary)
-  );
-  if (!primarySellLeg) return;
-
-  const sellWaypointSymbol = primarySellLeg.waypointSymbol;
-  const sellSnap = getLatestMarketSnapshot(sellWaypointSymbol, resetDate);
-  if (!sellSnap?.tradeGoods) return;
-
-  // Find candidates: goods at this market that sell profitably at the destination
-  const candidates: Array<{
-    tradeSymbol: string;
-    buyPrice: number;
-    sellPrice: number;
-    marginPerUnit: number;
-    maxUnits: number;
-  }> = [];
-
-  for (const good of liveMarketGoods) {
-    if (good.symbol === primaryTradeSymbol) continue;
-    if (good.type !== "EXPORT" && good.type !== "EXCHANGE") continue;
-
-    const buyPrice = Number(good.purchasePrice);
-    const tradeVolume = Number(good.tradeVolume);
-    if (!Number.isFinite(buyPrice) || buyPrice <= 0) continue;
-    if (!Number.isFinite(tradeVolume) || tradeVolume <= 0) continue;
-
-    // Check if the sell destination imports or exchanges this good
-    const sellGood = sellSnap.tradeGoods?.find(
-      (sg) => sg.symbol === good.symbol && (sg.type === "IMPORT" || sg.type === "EXCHANGE")
-    );
-    if (!sellGood) continue;
-
-    const sellPrice = Number(sellGood.sellPrice);
-    if (!Number.isFinite(sellPrice) || sellPrice <= buyPrice) continue;
-
-    candidates.push({
-      tradeSymbol: String(good.symbol),
-      buyPrice,
-      sellPrice,
-      marginPerUnit: sellPrice - buyPrice,
-      maxUnits: tradeVolume,
-    });
-  }
-
-  if (candidates.length === 0) return;
-
-  // Sort by per-unit margin descending to maximize value per cargo slot
-  candidates.sort((a, b) => b.marginPerUnit - a.marginPerUnit);
-
-  let cargo = remainingCargo;
-  const buyLeg = meta.legs[meta.currentLegIndex];
-
-  for (const candidate of candidates) {
-    if (cargo <= 0) break;
-
-    const units = Math.min(candidate.maxUnits, cargo);
-    if (units <= 0) continue;
-
-    // Add BUY action to current (buy) leg
-    buyLeg.actions.push({
-      tradeSymbol: candidate.tradeSymbol,
-      units,
-      action: "BUY",
-      expectedPrice: candidate.buyPrice,
-      isPrimary: false,
-    });
-
-    // Add SELL action to the primary sell leg
-    primarySellLeg.actions.push({
-      tradeSymbol: candidate.tradeSymbol,
-      units,
-      action: "SELL",
-      expectedPrice: candidate.sellPrice,
-      isPrimary: false,
-    });
-
-    cargo -= units;
-
-    logger.info("DRIFT enrichment: added supplemental good", {
-      tradeSymbol: candidate.tradeSymbol,
-      units,
-      buyPrice: candidate.buyPrice,
-      sellPrice: candidate.sellPrice,
-      marginPerUnit: candidate.marginPerUnit,
-      sellWaypoint: sellWaypointSymbol,
-    });
-  }
 }
 
 // ─── Utility ─────────────────────────────────────────────────────────────────

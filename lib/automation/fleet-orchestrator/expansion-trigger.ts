@@ -3,6 +3,7 @@ import "server-only";
 import type { components } from "@/lib/api/types";
 import type {
   EstablishSystemTaskMeta,
+  ConstructJumpGateTaskMeta,
   TickContext,
 } from "@/lib/automation/types";
 import { createAutomationLogger } from "@/lib/automation/logger";
@@ -14,7 +15,6 @@ import {
   getFleetTask,
 } from "@/lib/db/fleet";
 import {
-  getEstablishedSystem,
   getEstablishedSystemsByStatus,
 } from "@/lib/db/established-systems";
 import {
@@ -24,14 +24,160 @@ import {
 import { scoreConnectedSystems } from "@/lib/automation/expansion/target-scorer";
 import {
   getCachedSystemWaypoints,
-  invalidateCachedSystemWaypoints,
-  getLastGateConstructionRecheck,
-  markGateConstructionRecheck,
 } from "@/lib/db/waypoints";
+import { createApiClient } from "@/lib/api/client";
+import { getConstructionSite } from "@/lib/api/queries/construction";
+import { planConstructionPurchases } from "@/lib/automation/ship-state-machine/tasks/construct-jump-gate";
 
 type Ship = components["schemas"]["Ship"];
 
 const logger = createAutomationLogger("expansionTrigger");
+
+// ─── Construction trigger ─────────────────────────────────────────────────────
+
+/**
+ * True when COMMAND has already been assigned a CONSTRUCT_JUMP_GATE task that
+ * is currently active (ASSIGNED or IN_PROGRESS).
+ */
+export function commandIsAlreadyConstructing(
+  ships: Ship[],
+  automatedSymbols: Set<string>
+): boolean {
+  for (const ship of ships) {
+    if (!automatedSymbols.has(ship.symbol)) continue;
+    const roleRow = getShipRoleRow(ship.symbol);
+    if (roleRow?.role !== "COMMAND") continue;
+    if (roleRow.currentTaskId == null) continue;
+    const task = getFleetTask(roleRow.currentTaskId);
+    if (task?.type === "CONSTRUCT_JUMP_GATE") return true;
+  }
+  return false;
+}
+
+/**
+ * If the home system has a jump gate under construction AND expansion is enabled,
+ * check snapshot affordability and assign a CONSTRUCT_JUMP_GATE task to COMMAND.
+ *
+ * Returns true if a task was created, false otherwise.
+ *
+ * COMMAND is eligible when idle or currently on a TRADE task. If credits are
+ * insufficient to purchase any material above the jumpGateCreditFloor, this
+ * function returns false and the orchestrator lets COMMAND fall through to
+ * TRADE until credits recover.
+ */
+export async function tryLaunchConstruction(params: {
+  ctx: TickContext;
+  ships: Ship[];
+  automatedSymbols: Set<string>;
+  commandShip: Ship;
+}): Promise<boolean> {
+  const { ctx, ships, automatedSymbols, commandShip } = params;
+
+  if (!ctx.settings.expansion.enabled) return false;
+  if (commandIsAlreadyConstructing(ships, automatedSymbols)) return false;
+
+  // COMMAND must be idle or on a TRADE task (preemptable).
+  const commandRole = getShipRoleRow(commandShip.symbol);
+  if (commandRole?.currentTaskId != null) {
+    const currentTask = getFleetTask(commandRole.currentTaskId);
+    if (currentTask && currentTask.type !== "TRADE") {
+      return false;
+    }
+  }
+
+  // Find a jump gate that is under construction in COMMAND's home system.
+  const homeWaypoints =
+    getCachedSystemWaypoints(commandShip.nav.systemSymbol, ctx.resetDate) ?? [];
+
+  const underConstructionGate = homeWaypoints.find(
+    (wp) => wp.type === "JUMP_GATE" && wp.isUnderConstruction
+  );
+
+  if (!underConstructionGate) return false;
+
+  // Fetch current construction status to know which materials are still needed.
+  let site;
+  try {
+    site = await getConstructionSite(
+      ctx.token,
+      commandShip.nav.systemSymbol,
+      underConstructionGate.symbol
+    );
+  } catch {
+    logger.warn("Could not fetch construction site for pre-launch affordability check", {
+      shipSymbol: commandShip.symbol,
+      gateSymbol: underConstructionGate.symbol,
+    });
+    return false;
+  }
+
+  if (site.isComplete) {
+    // Gate finished — no construction task needed; expansion will fire next tick.
+    return false;
+  }
+
+  const unmetMaterials = site.materials
+    .filter((m) => m.fulfilled < m.required)
+    .map((m) => ({
+      tradeSymbol: m.tradeSymbol as string,
+      remaining: m.required - m.fulfilled,
+    }));
+
+  if (unmetMaterials.length === 0) return false;
+
+  // Snapshot affordability gate: only proceed if at least one material can be
+  // purchased above the jumpGateCreditFloor per cached market data.
+  const client = createApiClient(ctx.token);
+  const { data: agentData } = await client.GET("/my/agent");
+  const credits = agentData?.data.credits ?? 0;
+  const jumpGateCreditFloor = ctx.settings.credits.jumpGateCreditFloor;
+
+  const purchasePlan = planConstructionPurchases({
+    ship: commandShip,
+    unmetMaterials,
+    credits,
+    jumpGateCreditFloor,
+    resetDate: ctx.resetDate,
+  });
+
+  if (!purchasePlan) {
+    logger.info("Jump gate under construction but no materials affordable — COMMAND will trade first", {
+      shipSymbol: commandShip.symbol,
+      gateSymbol: underConstructionGate.symbol,
+      credits,
+      jumpGateCreditFloor,
+      unmetMaterials,
+    });
+    return false;
+  }
+
+  const meta: ConstructJumpGateTaskMeta = {
+    systemSymbol: commandShip.nav.systemSymbol,
+    gateWaypointSymbol: underConstructionGate.symbol,
+    step: "CHECK_CONSTRUCTION",
+  };
+
+  const task = createFleetTask({
+    type: "CONSTRUCT_JUMP_GATE",
+    metadata: meta,
+    priority: 10,
+  });
+  assignFleetTask(task.id, commandShip.symbol);
+  upsertShipRole(commandShip.symbol, {
+    role: "COMMAND",
+    currentTaskId: task.id,
+  });
+
+  logger.info("CONSTRUCT_JUMP_GATE task created", {
+    shipSymbol: commandShip.symbol,
+    taskId: task.id,
+    gateSymbol: underConstructionGate.symbol,
+    unmetMaterials,
+    purchasePlanStops: purchasePlan.length,
+  });
+
+  return true;
+}
 
 // ─── Expansion readiness check ────────────────────────────────────────────────
 
@@ -128,40 +274,21 @@ export async function tryLaunchExpansion(params: {
   const gate = findUsableJumpGate(homeWaypoints);
 
   if (!gate) {
-    // Check if a gate exists but is under construction. If so, the cached
-    // waypoint data may be stale — the gate could have completed construction
-    // since the cache was populated. Invalidate the cache every 30 minutes so
-    // prewarmWaypointCaches re-fetches fresh status on the next tick.
+    // If a gate exists but is still under construction, tryLaunchConstruction
+    // handles that path. Here we just log and return.
     const underConstructionGate = homeWaypoints.find(
       (wp) => wp.type === "JUMP_GATE" && wp.isUnderConstruction
     );
-
     if (underConstructionGate) {
-      const RECHECK_INTERVAL_MS = 30 * 60 * 1000; // 30 minutes
-      const lastRecheck = getLastGateConstructionRecheck(commandShip.nav.systemSymbol);
-      const now = Date.now();
-
-      if (now - lastRecheck >= RECHECK_INTERVAL_MS) {
-        invalidateCachedSystemWaypoints(commandShip.nav.systemSymbol);
-        markGateConstructionRecheck(commandShip.nav.systemSymbol);
-        logger.info("Jump gate under construction — invalidated waypoint cache for re-fetch", {
-          homeSystem: commandShip.nav.systemSymbol,
-          gateSymbol: underConstructionGate.symbol,
-          nextRecheckInMs: RECHECK_INTERVAL_MS,
-        });
-      } else {
-        logger.info("Jump gate under construction — waiting for next recheck window", {
-          homeSystem: commandShip.nav.systemSymbol,
-          gateSymbol: underConstructionGate.symbol,
-          recheckInMs: RECHECK_INTERVAL_MS - (now - lastRecheck),
-        });
-      }
+      logger.info("Jump gate under construction — expansion deferred to tryLaunchConstruction", {
+        homeSystem: commandShip.nav.systemSymbol,
+        gateSymbol: underConstructionGate.symbol,
+      });
     } else {
       logger.info("No jump gate found in home system — expansion not possible via jump", {
         homeSystem: commandShip.nav.systemSymbol,
       });
     }
-
     return false;
   }
 

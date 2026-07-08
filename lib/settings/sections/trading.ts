@@ -93,6 +93,38 @@ export interface TradingSettings {
    * Default: 5 000 cr.
    */
   minCircuitNetProfit: number;
+
+  // ─── BURN flight mode ──────────────────────────────────────────────────────
+
+  /**
+   * Enable BURN flight mode for short, high-margin trade routes.
+   *
+   * BURN uses 2× the fuel of CRUISE but travels at 2× the speed. On routes
+   * where fuel cost is a small fraction of gross profit, using BURN roughly
+   * doubles the number of trips per hour and therefore credits earned.
+   *
+   * Routes are evaluated in both CRUISE and BURN; the flight mode that
+   * produces the higher creditsPerSecond score wins the ranking.
+   *
+   * Gated by burnModeMaxFuelCostFraction: BURN is only considered when the
+   * extra fuel spend stays below that fraction of gross profit, preventing
+   * BURN from wiping out margin on fuel-heavy routes.
+   *
+   * Default: false (off by default — enable once you have stable fuel coverage).
+   */
+  burnModeEnabled: boolean;
+
+  /**
+   * Maximum fraction of gross profit that BURN round-trip fuel cost may
+   * consume before BURN is skipped for that route.
+   *
+   * Example: 0.15 = only use BURN when BURN fuel cost < 15% of gross profit.
+   * Raise toward 1.0 to allow BURN on more routes; lower toward 0 to restrict
+   * it to only the most fuel-efficient routes.
+   *
+   * Default: 0.15.
+   */
+  burnModeMaxFuelCostFraction: number;
 }
 
 export const TRADING_DEFAULTS: TradingSettings = {
@@ -106,4 +138,6 @@ export const TRADING_DEFAULTS: TradingSettings = {
   circuitModeCargoThreshold: 60,
   maxCircuitStops: 4,
   minCircuitNetProfit: 5_000,
+  burnModeEnabled: false,
+  burnModeMaxFuelCostFraction: 0.15,
 };

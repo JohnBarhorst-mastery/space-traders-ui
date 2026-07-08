@@ -23,6 +23,7 @@ import { tickAcquirePricingData } from "./tasks/acquire-pricing-data";
 import { tickSell } from "./tasks/sell";
 import { tickTrade } from "./tasks/trade";
 import { tickEstablishSystem } from "./tasks/establish-system";
+import { tickConstructJumpGate } from "./tasks/construct-jump-gate";
 import type { Ship } from "./types";
 
 const tickShipLogger = createAutomationLogger("tickShip");
@@ -68,6 +69,8 @@ export async function tickShip(
         return await tickTrade({ ship, task, ctx });
       case "ESTABLISH_SYSTEM":
         return await tickEstablishSystem({ ship, task, ctx });
+      case "CONSTRUCT_JUMP_GATE":
+        return await tickConstructJumpGate({ ship, task, ctx });
       default: {
         const exhaustiveCheck: never = task.type;
         tickShipLogger.error("Unknown task type", {

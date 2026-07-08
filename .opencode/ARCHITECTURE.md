@@ -95,8 +95,41 @@ space-traders-ui/
 │   │   ├── jump-gates.ts           # getCachedJumpGate, setCachedJumpGate
 │   │   └── mining-jobs.ts          # getActiveMiningJob, createMiningJob, stopMiningJobById, incrementJobExtractions
 │   ├── routing.ts                  # findRoute() — Dijkstra routing engine (server-only)
-│   ├── nav-estimates.ts            # pure client-safe travel time + fuel math
-│   └── ship-capabilities.ts        # pure functions: canExtract, canWarp, canJump, etc.
+│   ├── nav-estimates.ts            # pure: calcDistance, calcFuelCost, calcTravelTime, formatDuration
+│   ├── ship-capabilities.ts        # pure functions: canExtract, canWarp, canJump, etc.
+│   └── automation/                 # background fleet automation (server-only)
+│       ├── automation-loop.ts      # 5-second tick driver; calls FleetOrchestrator.tick()
+│       ├── logger.ts               # shared structured logger (createAutomationLogger)
+│       ├── types.ts                # all shared types: TradeTaskMeta, TaskRouteState, TradeLeg, TickContext, …
+│       ├── market-intelligence.ts  # snapshot-backed helpers: getBestFuelPrice, estimateFuelBetween,
+│       │                           #   getFuelSourcesInSystem, getBestNetSellMarketForCargo, …
+│       ├── navigation/
+│       │   ├── route-planner.ts    # planSameSystemRoute() — 4-tier route planner
+│       │   └── route-policy.ts     # decideRouteStep() — pure state machine for route execution
+│       ├── tasks/
+│       │   ├── trade-route-policy.ts  # rankTradeRoutes(), enrichRouteWithSupplementals()
+│       │   ├── circuit-planner.ts     # planTradingCircuit() — multi-stop circuit trade planner
+│       │   ├── refuel-policy.ts       # decideRefuelStep() — REFUEL task state machine
+│       │   ├── sell-policy.ts         # decideSellStep()
+│       │   ├── repair-policy.ts       # decideRepairStep()
+│       │   └── …                      # other task policies
+│       ├── fleet-orchestrator/
+│       │   ├── index.ts            # FleetOrchestrator — tick(), assignTradeRoutes()
+│       │   ├── trader-assignment.ts# assignTradeRoutes() — per-system route→task assignment
+│       │   ├── maintenance.ts      # checkMaintenance() — fuel/condition preemption
+│       │   ├── task-assigners.ts   # helpers: createSellTask, createRefuelTask, …
+│       │   └── tick-ships.ts       # tickShips() — iterates ships, dispatches tickShip()
+│       └── ship-state-machine/
+│           ├── index.ts            # tickShip() — routes task type to per-task handler
+│           ├── shared/
+│           │   ├── navigation.ts   # executeTaskRouteStep(), ensureShipStatusAtWaypoint()
+│           │   ├── route-state.ts  # updateTaskRouteState(), clearTaskRouteStateIfPresent()
+│           │   └── waypoints.ts    # estimateFuelToWaypoint()
+│           └── tasks/
+│               ├── trade.ts        # tickTrade() — main TRADE task executor (1000+ lines)
+│               ├── refuel.ts       # tickRefuel()
+│               ├── sell.ts         # tickSell()
+│               └── …              # other task executors
 ├── data/
 │   └── cache.db                    # SQLite file (gitignored)
 └── space-traders-oas.json          # OpenAPI 3.0.1 spec — source of truth for types
@@ -868,3 +901,219 @@ required.
     single call — the API will return a "trade volume" error. Rerouting is appropriate when the
     market does not list the good as IMPORT or EXCHANGE; it is **not** the right response to a
     trade volume error.
+
+---
+
+## Automation System
+
+The fleet automation system runs in the background as a persistent 5-second ticker started
+from `instrumentation.ts`. It is entirely `server-only` and never touches React rendering.
+
+### Tick loop — `lib/automation/automation-loop.ts`
+
+```
+Every 5s:
+  1. Fetch all ships (live API call)
+  2. FleetOrchestrator.tick(ships)
+     a. checkMaintenance()       — preempt tasks for REFUEL / REPAIR
+     b. tickShips()              — advance each ship's active task one step
+     c. assignIdleShips()        — assign SELL / DELIVER_CONTRACT / JETTISON tasks
+     d. assignTradeRoutes()      — assign TRADE tasks to idle TRADER ships
+  3. Sleep until next tick
+```
+
+`nextTickAt` on each `ship_roles` row allows individual ships to sleep through ticks when
+in-transit. `tickShip` returns early if `Date.now() < nextTickAt`.
+
+---
+
+### Task lifecycle
+
+Tasks live in the `fleet_tasks` SQLite table:
+
+```
+PENDING → ASSIGNED → IN_PROGRESS → COMPLETE
+                              ↘ FAILED
+```
+
+Each task has a `type` (e.g. `TRADE`, `SELL`, `REFUEL`) and a JSON `metadata` blob. The
+structure of metadata is type-specific and defined in `lib/automation/types.ts`.
+
+**One task per ship at a time.** The ship's `current_task_id` FK points to the active task.
+
+---
+
+### Trade assignment pipeline — `lib/automation/fleet-orchestrator/trader-assignment.ts`
+
+For each system with idle TRADER-eligible ships:
+
+```
+1. buildActiveRouteKeys()           — one ship per (buy|sell|good) triplet
+2. rankTradeRoutes()                — score every EXPORT→IMPORT pair
+3. enrichRouteWithSupplementals()   — fill spare cargo with same-destination goods
+4. (if circuitModeEnabled) planTradingCircuit()  — extend to multi-stop circuit
+5. Credit budget check              — skip if estimated purchase cost > remaining budget
+6. createFleetTask("TRADE", meta)   — persist task with leg array + flight mode
+```
+
+---
+
+### Route ranking — `lib/automation/tasks/trade-route-policy.ts`
+
+`rankTradeRoutes` evaluates every EXPORT→IMPORT market pairing in the system.
+
+**Filters applied in order:**
+1. Buy snapshot missing or older than 2 hours → skip
+2. Sell snapshot missing or older than 2 hours → skip
+3. No IMPORT at sell market for this good → skip
+4. `sellPrice ≤ purchasePrice` → skip
+5. Fuel feasibility (`canShipCompleteRoundTrip`) — three scenarios:
+   - Scenario 1: ship has fuel for full round trip without stopping
+   - Scenario 2: buy market sells fuel → only need to reach buy, refuel, then capacity covers buy→sell + sell→buy
+   - Scenario 3: sell market sells fuel → need fuel for current→buy→sell, refuel at sell, then capacity covers sell→buy
+6. Margin below `minProfitMarginPercent` → skip
+7. `confidence ≤ 0` → skip (data older than 2 hours)
+8. Route key already active → skip
+
+**Scoring:**
+```
+confidence = max(0, 1 - snapshotAgeMs / 2hr)     — linear decay over 2 hours
+score = (netProfit / estimatedRoundTripSeconds) × confidence
+```
+
+`netProfit = grossProfit - roundTripFuelCostCredits`
+`estimatedRoundTripSeconds` uses `calcTravelTime(dist, CRUISE, ship.engine.speed)` for all legs.
+
+Scoring by credits/second (rather than absolute net profit) normalises routes across the
+system: a 5-minute trade earning 500 cr beats a 30-minute trade earning 800 cr because it
+produces more income per unit of time.
+
+**BURN mode (settings-gated):**
+When `settings.trading.burnModeEnabled = true`, each route is also evaluated in BURN mode.
+BURN uses 2× fuel but travels at 2× speed. If the BURN version has a higher `creditsPerSecond`
+AND the BURN fuel cost fraction stays below `burnModeMaxFuelCostFraction`, the BURN variant
+replaces the CRUISE one. The route's `flightMode` field propagates to the task so navigation
+uses the correct mode end-to-end.
+
+---
+
+### Route planner — `lib/automation/navigation/route-planner.ts`
+
+`planSameSystemRoute` plans a same-system route. It proceeds through four tiers:
+
+| Tier | Strategy | When used |
+|------|----------|-----------|
+| 1 | Direct preferred mode | Current fuel covers `ship → destination` |
+| 2 | Refuel at current waypoint | Ship is already at a fuel source |
+| 3 | Single intermediate fuel stop | Scan all known fuel sources; pick lowest total fuel cost |
+| 3b | Two fuel stops | Single stop couldn't bridge the gap; try all F² pairs |
+| 4 | Direct DRIFT | Last resort when no CRUISE path exists (DRIFT costs 1 fuel unit) |
+| — | BLOCKED | Even DRIFT is impossible (ship has 0 fuel, no sources known) |
+
+**Re-plan trigger:** `decideRouteStep` (`route-policy.ts`) re-plans a DRIFT route if
+`ship.fuel.current > routeState.fuelAtPlanTime` — the ship has gained fuel since planning
+and may now be able to CRUISE.
+
+**Zero-fuel ships** (probes, `fuelCapacity = 0`) skip the tier logic entirely and always
+plan a single DRIFT leg.
+
+---
+
+### Fuel management
+
+#### Proactive refuel (at trade stops)
+Every time a TRADE task ship docks at a waypoint, before buy/sell actions:
+- If `ship.fuel.current / ship.fuel.capacity < settings.maintenance.proactiveRefuelMinFuelPercent`
+  AND the market sells FUEL → issue a refuel API call.
+- Non-fatal: if the call fails, navigation will insert a refuel stop as needed.
+- Default threshold: **40%** — scales correctly for all ship sizes. A 400-capacity ship
+  refuels below 160 fuel units; a 100-capacity ship refuels below 40 units. Both stay
+  well above the 20% maintenance threshold that would preempt the task.
+
+#### Emergency maintenance refuel
+`checkMaintenance()` runs at the top of every orchestrator tick. If
+`fuel.current / fuel.capacity < settings.maintenance.fuelLowThreshold` (default 0.2):
+- The current task is `failFleetTask()`-ed.
+- A high-priority `REFUEL` task is created targeting the nearest reachable fuel source
+  (by Euclidean distance from current position).
+- If no fuel source is reachable AND the ship carries FUEL in cargo, the ship's current
+  waypoint is used (cargo refuel fallback).
+
+#### REFUEL task
+`tickRefuel()` in `lib/automation/ship-state-machine/tasks/refuel.ts`:
+1. Navigate to the refuel target using `decideRefuelStep` (not the shared route planner).
+   Falls back to DRIFT mode if insufficient fuel for the current mode.
+2. Attempts `fromCargo: true` refuel first (consume FUEL barrels in cargo).
+3. Falls back to standard market refuel.
+4. After successful refuel, if ship was in DRIFT, restores CRUISE flight mode.
+
+---
+
+### Flight mode ladder
+
+| Mode | Fuel cost (per unit distance) | Speed multiplier | When selected |
+|------|-------------------------------|------------------|---------------|
+| BURN | `max(2, 2 × round(dist))` | 12.5 (2× faster than CRUISE) | If `burnModeEnabled` and fuel cost fraction is below threshold |
+| CRUISE | `max(1, round(dist))` | 25 | Default for all tasks |
+| STEALTH | same as CRUISE | 30 | Not used in automation |
+| DRIFT | 1 (always) | 250 (10× slower than CRUISE) | Last resort: low fuel, unknown fuel sources, bootstrap mode |
+
+**DRIFT is a significant performance penalty.** A 100-unit route takes ~35s in CRUISE but
+~350s in DRIFT. The proactive refuel threshold (40%) and multi-hop route planner (tier 3b)
+exist specifically to reduce incidence of unintentional DRIFT travel.
+
+---
+
+### Settings reference
+
+| Setting | Default | Description |
+|---------|---------|-------------|
+| `maintenance.fuelLowThreshold` | `0.2` | Fuel fraction below which a REFUEL task preempts work |
+| `maintenance.proactiveRefuelMinFuelPercent` | `0.4` | Fuel fraction below which proactive top-up fires at trade stops |
+| `maintenance.conditionLowThreshold` | `0.5` | Component condition below which REPAIR is scheduled |
+| `trading.minProfitMarginPercent` | `20` | Minimum net margin % for a route to be considered |
+| `trading.supplementalCargoEnabled` | `true` | Fill spare cargo with same-route secondary goods |
+| `trading.maxDetourRatio` | `0.25` | Max extra distance fraction allowed for a supplemental detour stop |
+| `trading.circuitModeEnabled` | `false` | Enable multi-stop circuit trading for large ships |
+| `trading.circuitModeCargoThreshold` | `60` | Min cargo capacity (units) required for circuit mode |
+| `trading.burnModeEnabled` | `false` | Enable BURN flight mode for high-margin short routes |
+| `trading.burnModeMaxFuelCostFraction` | `0.15` | BURN only used when BURN fuel cost < 15% of gross profit |
+| `credits.tradeCreditFloor` | `10000` | Credits below which no new trade purchases are made |
+
+---
+
+### Key automation gotchas
+
+1. **`proactiveRefuelMinFuelPercent` must be above `fuelLowThreshold`.** If proactive refueling
+   never fires, ships routinely arrive at non-fuel waypoints below the 20% threshold, triggering
+   maintenance preemption and DRIFT refuel tasks.
+
+2. **`canShipCompleteRoundTrip` is evaluated at assignment time, not execution time.** By the
+   time the ship executes the trade, fuel may be lower than when assigned. Proactive refueling
+   at each trade stop compensates.
+
+3. **DRIFT re-plan on fuel improvement.** `decideRouteStep` forces a re-plan when
+   `ship.fuel.current > routeState.fuelAtPlanTime`. If a ship acquires fuel between ticks
+   (e.g. via proactive refuel at a prior stop), a DRIFT route is discarded and replanned
+   — potentially upgrading to CRUISE.
+
+4. **`flightMode` on `TradeTaskMeta`.** Set to `"BURN"` when the route was scored in BURN
+   mode, `"DRIFT"` for bootstrap credit-recovery mode, absent/undefined for normal CRUISE.
+   Passed as `preferredFlightMode` into `executeTaskRouteStep` which hands it to the route
+   planner. After DRIFT task completion, `tickTrade` restores CRUISE mode before returning
+   `"complete"`.
+
+5. **Snapshot confidence now decays over 2 hours** (changed from 30 minutes). Data aged
+   0–2 hours participates in route ranking at linearly reduced weight. The hard exclusion
+   gate (`MAX_SNAPSHOT_AGE_MS = 2 hours`) is now the meaningful cut-off.
+
+6. **Route scoring is credits/second, not absolute profit.** `score = creditsPerSecond × confidence`.
+   This prevents ships from being sent to distant markets when nearby routes yield comparable
+   hourly income.
+
+7. **Two fuel stops in route planner (tier 3b).** After the single-stop scan fails, the planner
+   tries all pairs of fuel sources for a two-stop route. This allows CRUISE on legs so long
+   that no single refuel stop bridges the gap.
+
+8. **Do not call `cacheTag`/`cacheLife` from automation code.** These require a React `"use cache"`
+   context. Use `getLive*` variants (e.g. `getLiveShipyard`) from automation paths.

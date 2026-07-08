@@ -5,8 +5,9 @@ import type { TradeLeg, TradeGoodAction } from "@/lib/automation/types";
 import type { TradingSettings } from "@/lib/settings/sections/trading";
 import type { EnrichedTradeRoute } from "./trade-route-policy";
 import { createAutomationLogger } from "@/lib/automation/logger";
+import { estimateFuelBetween, getBestFuelPrice } from "@/lib/automation/market-intelligence";
 import { getLatestMarketSnapshot, getMarketSnapshotAge } from "@/lib/db/market";
-import { calcDistance, calcFuelCost, SHIP_FUEL_UNITS_PER_MARKET_UNIT } from "@/lib/nav-estimates";
+import { SHIP_FUEL_UNITS_PER_MARKET_UNIT } from "@/lib/nav-estimates";
 import { rankTradeRoutes, enrichRouteWithSupplementals } from "./trade-route-policy";
 
 const logger = createAutomationLogger("circuitPlanner");
@@ -19,37 +20,6 @@ const MAX_SNAPSHOT_AGE_MS = 2 * 60 * 60 * 1000; // 2 hours
 
 // ─── Internal helpers ─────────────────────────────────────────────────────────
 
-function calcFuelBetween(
-  from: Waypoint,
-  to: Waypoint,
-  mode: components["schemas"]["ShipNavFlightMode"]
-): number {
-  if (from.symbol === to.symbol) return 0;
-  const dist = calcDistance(from.x, from.y, to.x, to.y);
-  return calcFuelCost(dist, mode);
-}
-
-/**
- * Find the cheapest FUEL purchase price across all fresh marketplace snapshots.
- * Returns 0 if no fuel pricing data is available (fuel cost treated as zero).
- */
-function getBestFuelPrice(waypoints: Waypoint[], resetDate: Date): number {
-  let best = 0;
-  for (const wp of waypoints) {
-    if (!wp.traits.some((t) => t.symbol === "MARKETPLACE")) continue;
-    const snap = getLatestMarketSnapshot(wp.symbol, resetDate);
-    if (!snap?.tradeGoods) continue;
-    const fuel = snap.tradeGoods.find(
-      (g) => g.symbol === "FUEL" && (g.type === "EXPORT" || g.type === "EXCHANGE")
-    );
-    if (!fuel) continue;
-    const price = Number(fuel.purchasePrice);
-    if (Number.isFinite(price) && price > 0 && (best === 0 || price < best)) {
-      best = price;
-    }
-  }
-  return best;
-}
 
 /** True if the waypoint's latest snapshot shows FUEL available for purchase. */
 function waypointSellsFuel(wpSymbol: string, resetDate: Date): boolean {
@@ -179,7 +149,7 @@ function findRebuyCandidates(params: {
       if (!Number.isFinite(sellPrice) || sellPrice <= purchasePrice) continue;
 
       // Check fuel reachability
-      const fuelUnits = calcFuelBetween(atWaypoint, sellWp, flightMode);
+      const fuelUnits = estimateFuelBetween(atWaypoint, sellWp, flightMode);
       if (
         shipFuelCapacity > 0 &&
         fuelUnits > fuelBudgetUnits &&
@@ -324,7 +294,7 @@ export function planTradingCircuit(params: {
     }
     fuelBudgetUnits = Math.max(
       0,
-      fuelBudgetUnits - calcFuelBetween(buyWp, primarySellWp, flightMode)
+      fuelBudgetUnits - estimateFuelBetween(buyWp, primarySellWp, flightMode)
     );
   }
 

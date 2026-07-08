@@ -1,11 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { orbitShip, dockShip, refuelShip } from "@/lib/actions/ships";
 import { formatApiError } from "@/lib/api/error";
 import type { components } from "@/lib/api/types";
+import ShipETACountdown from "@/components/ships/ShipETACountdown";
 
 type Ship = components["schemas"]["Ship"];
 type ShipNavStatus = components["schemas"]["ShipNavStatus"];
@@ -81,65 +82,6 @@ function ActionButton({
     >
       {pending ? pendingLabel : label}
     </button>
-  );
-}
-
-// ─── Compact ETA ──────────────────────────────────────────────────────────────
-
-function formatCountdown(ms: number): string {
-  if (ms <= 0) return "0:00";
-  const totalSec = Math.ceil(ms / 1000);
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  if (h > 0) {
-    return `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
-  }
-  return `${m}:${String(s).padStart(2, "0")}`;
-}
-
-function CompactETA({
-  arrival,
-  origin,
-  destination,
-}: {
-  arrival: string;
-  origin: string;
-  destination: string;
-}) {
-  const router = useRouter();
-  const arrivalMs = new Date(arrival).getTime();
-  const [remaining, setRemaining] = useState(() =>
-    Math.max(0, arrivalMs - Date.now())
-  );
-  const refreshedRef = useRef(false);
-
-  useEffect(() => {
-    refreshedRef.current = false;
-    const tick = () => {
-      const rem = Math.max(0, arrivalMs - Date.now());
-      setRemaining(rem);
-      if (rem === 0 && !refreshedRef.current) {
-        refreshedRef.current = true;
-        setTimeout(() => router.refresh(), 500);
-      }
-    };
-    tick();
-    const id = setInterval(tick, 1000);
-    return () => clearInterval(id);
-  }, [arrivalMs, router]);
-
-  return (
-    <div className="flex items-center justify-between gap-2 rounded bg-yellow-400/5 border border-yellow-400/20 px-3 py-2">
-      <span className="font-mono text-xs text-zinc-400 truncate">
-        {origin} → {destination}
-      </span>
-      <span className="font-mono text-sm font-semibold text-yellow-400 tabular-nums shrink-0">
-        {remaining > 0 ? formatCountdown(remaining) : (
-          <span className="animate-pulse text-xs">Arriving…</span>
-        )}
-      </span>
-    </div>
   );
 }
 
@@ -431,10 +373,12 @@ export default function FleetShipCard({ ship }: { ship: Ship }) {
 
       {/* ── Compact ETA for in-transit ships ─────────────────────────── */}
       {status === "IN_TRANSIT" && (
-        <CompactETA
+        <ShipETACountdown
+          variant="compact"
           arrival={nav.route.arrival}
           origin={nav.route.origin.symbol}
           destination={nav.route.destination.symbol}
+          onComplete={() => router.refresh()}
         />
       )}
 

@@ -12,17 +12,19 @@ export interface MaintenanceSettings {
    */
   fuelLowThreshold: number;
   /**
-   * Minimum ship-fuel-unit deficit required before a proactive top-up refuel
-   * is attempted at a trade waypoint. Because the market sells fuel in units
-   * of 100 ship-fuel-units each, buying when the deficit is tiny wastes money
-   * (e.g. paying 72 credits to add 5 fuel units to a nearly-full tank).
+   * Fuel fraction (0–1) below which a proactive top-up refuel is attempted at
+   * every trade waypoint. Fires before buy/sell actions so the ship departs
+   * fully fuelled.
    *
-   * Default 100 = only refuel if at least one full market unit's worth of
-   * fuel is missing. Raise the value (e.g. 200) to refuel less frequently;
-   * lower it toward 1 to approach the old "any shortfall triggers a refuel"
-   * behaviour if you find routing suffers with the default.
+   * Percentage-based so the threshold scales correctly across all ship sizes:
+   * a 400-capacity ship refuels when below 160 units (40%); a 100-capacity
+   * ship refuels when below 40 units — keeping both well above the 20%
+   * maintenance threshold that would preempt the trade task entirely.
+   *
+   * Default 0.4 = proactively refuel when below 40% fuel.
+   * Must be higher than fuelLowThreshold (0.2) to be useful.
    */
-  proactiveRefuelMinDeficit: number;
+  proactiveRefuelMinFuelPercent: number;
   /**
    * Component condition (0–1) below which a REPAIR task is scheduled.
    * Default 0.5 = repair when any component drops below 50% condition.
@@ -37,7 +39,7 @@ export interface MaintenanceSettings {
 
 export const MAINTENANCE_DEFAULTS: MaintenanceSettings = {
   fuelLowThreshold: 0.2,
-  proactiveRefuelMinDeficit: 100,
+  proactiveRefuelMinFuelPercent: 0.4,
   conditionLowThreshold: 0.5,
   minerHandoffThreshold: 0.9,
 };

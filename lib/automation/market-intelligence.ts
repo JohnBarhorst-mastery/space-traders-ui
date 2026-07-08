@@ -37,7 +37,14 @@ function estimateFuelRequired(ship: Ship, waypoint: Waypoint): number {
   return calcFuelCost(dist, ship.nav.flightMode);
 }
 
-function estimateFuelBetweenWaypoints(
+/**
+ * Estimate the fuel cost (ship-fuel-units) to travel between two waypoints in
+ * the given flight mode. Returns 0 if from and to are the same waypoint.
+ *
+ * Canonical helper — used across trade ranking, circuit planning, and market
+ * intelligence. Import from here instead of duplicating locally.
+ */
+export function estimateFuelBetween(
   from: Waypoint,
   to: Waypoint,
   mode: components["schemas"]["ShipNavFlightMode"]
@@ -47,7 +54,15 @@ function estimateFuelBetweenWaypoints(
   return calcFuelCost(dist, mode);
 }
 
-function getBestFuelUnitPurchasePrice(
+/**
+ * Find the cheapest FUEL purchase price across all fresh marketplace snapshots
+ * in the provided waypoint list. Returns 0 if no fuel pricing data is available
+ * (fuel cost is treated as free when price is unknown).
+ *
+ * Canonical helper — used across trade ranking, circuit planning, and market
+ * intelligence. Import from here instead of duplicating locally.
+ */
+export function getBestFuelPrice(
   waypoints: Waypoint[],
   resetDate: Date
 ): number {
@@ -167,7 +182,7 @@ export function getBestNetSellMarketForCargo(params: {
   const returnWaypoint = returnWaypointSymbol
     ? waypointBySymbol.get(returnWaypointSymbol)
     : undefined;
-  const fuelUnitPrice = getBestFuelUnitPurchasePrice(waypoints, resetDate);
+  const fuelUnitPrice = getBestFuelPrice(waypoints, resetDate);
 
   let best: NetSellMarketMatch | null = null;
 
@@ -197,7 +212,7 @@ export function getBestNetSellMarketForCargo(params: {
     const outboundFuel = estimateFuelRequired(ship, waypoint);
     const returnFuel =
       returnWaypoint && waypoint.symbol !== returnWaypoint.symbol
-        ? estimateFuelBetweenWaypoints(waypoint, returnWaypoint, ship.nav.flightMode)
+        ? estimateFuelBetween(waypoint, returnWaypoint, ship.nav.flightMode)
         : 0;
     const fuelRequired = outboundFuel + returnFuel;
     const fuelCostCredits = (fuelRequired / SHIP_FUEL_UNITS_PER_MARKET_UNIT) * fuelUnitPrice;

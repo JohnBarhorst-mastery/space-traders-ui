@@ -4,11 +4,13 @@ import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import type { components } from "@/lib/api/types";
 import type { DaemonState, FleetTask, ShipRole } from "@/lib/automation/types";
+import ShipETACountdown from "@/components/ships/ShipETACountdown";
 
 type ActiveTab = ShipRole | "ALL";
 
 type Ship = components["schemas"]["Ship"];
 type ShipNavStatus = components["schemas"]["ShipNavStatus"];
+type ShipNavFlightMode = components["schemas"]["ShipNavFlightMode"];
 
 const PAGE_SIZE = 20;
 
@@ -49,6 +51,13 @@ const NAV_STATUS_STYLES: Record<ShipNavStatus, string> = {
   DOCKED: "text-green-400 bg-green-400/10 border border-green-400/20",
   IN_ORBIT: "text-blue-400 bg-blue-400/10 border border-blue-400/20",
   IN_TRANSIT: "text-yellow-400 bg-yellow-400/10 border border-yellow-400/20",
+};
+
+const FLIGHT_MODE_STYLES: Record<ShipNavFlightMode, string> = {
+  DRIFT: "text-zinc-400 bg-zinc-800 border border-zinc-700",
+  CRUISE: "text-cyan-400 bg-cyan-400/10 border border-cyan-400/20",
+  BURN: "text-orange-400 bg-orange-400/10 border border-orange-400/20",
+  STEALTH: "text-violet-400 bg-violet-400/10 border border-violet-400/20",
 };
 
 const ROLE_STYLES: Record<ShipRole, string> = {
@@ -142,41 +151,53 @@ function ShipRow({ entry }: { entry: LiveShipEntry }) {
           </Link>
           <p className="font-mono text-[11px] text-zinc-500 truncate">{ship.symbol}</p>
         </div>
-        <div className="flex items-center gap-2 flex-wrap justify-end">
-          <span
-            className={`font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full ${
-              automationEnabled
-                ? "text-green-400 bg-green-400/10 border border-green-400/20"
-                : "text-zinc-500 bg-zinc-800 border border-zinc-700"
-            }`}
-          >
-            {automationEnabled ? "AUTO ON" : "AUTO OFF"}
-          </span>
-          <span
-            className={`font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full ${ROLE_STYLES[automationRole]}`}
-          >
-            {automationRole}
-          </span>
-          {teamName && (
-            <span className="font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full text-emerald-300 bg-emerald-300/10 border border-emerald-300/20">
-              {teamName}
+        <div className="flex flex-col items-end gap-1">
+          {/* Row 1 — Automation */}
+          <div className="flex items-center gap-2 flex-wrap justify-end">
+            <span
+              className={`font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full ${
+                automationEnabled
+                  ? "text-green-400 bg-green-400/10 border border-green-400/20"
+                  : "text-zinc-500 bg-zinc-800 border border-zinc-700"
+              }`}
+            >
+              {automationEnabled ? "AUTO ON" : "AUTO OFF"}
             </span>
-          )}
-          {teamStatus && (
-            <span className="font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full text-cyan-300 bg-cyan-300/10 border border-cyan-300/20">
-              {teamStatus}
+            <span
+              className={`font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full ${ROLE_STYLES[automationRole]}`}
+            >
+              {automationRole}
             </span>
-          )}
-          <span className="font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full text-zinc-300 bg-zinc-800 border border-zinc-700/60">
-            {ship.registration.role}
-          </span>
-          <span
-            className={`font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full ${
-              NAV_STATUS_STYLES[ship.nav.status]
-            }`}
-          >
-            {ship.nav.status.replace("_", " ")}
-          </span>
+          </div>
+          {/* Row 2 — Flight info */}
+          <div className="flex items-center gap-2 flex-wrap justify-end">
+            <span
+              className={`font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full ${NAV_STATUS_STYLES[ship.nav.status]}`}
+            >
+              {ship.nav.status.replace(/_/g, " ")}
+            </span>
+            <span
+              className={`font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full ${FLIGHT_MODE_STYLES[ship.nav.flightMode]}`}
+            >
+              {ship.nav.flightMode}
+            </span>
+          </div>
+          {/* Row 3 — Ship identity */}
+          <div className="flex items-center gap-2 flex-wrap justify-end">
+            {teamName && (
+              <span className="font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full text-emerald-300 bg-emerald-300/10 border border-emerald-300/20">
+                {teamName}
+              </span>
+            )}
+            {teamStatus && (
+              <span className="font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full text-cyan-300 bg-cyan-300/10 border border-cyan-300/20">
+                {teamStatus}
+              </span>
+            )}
+            <span className="font-mono text-[10px] tracking-widest uppercase px-2 py-0.5 rounded-full text-zinc-300 bg-zinc-800 border border-zinc-700/60">
+              {ship.registration.role}
+            </span>
+          </div>
         </div>
       </div>
 
@@ -219,6 +240,14 @@ function ShipRow({ entry }: { entry: LiveShipEntry }) {
         <div className="flex flex-col gap-1">
           <span className="font-mono text-[11px] text-green-400/60">Location</span>
           <span className="font-mono text-xs text-zinc-300 truncate">{ship.nav.waypointSymbol}</span>
+          {ship.nav.status === "IN_TRANSIT" && (
+            <ShipETACountdown
+              variant="inline"
+              arrival={ship.nav.route.arrival}
+              origin={ship.nav.route.origin.symbol}
+              destination={ship.nav.route.destination.symbol}
+            />
+          )}
         </div>
       </div>
 

@@ -552,6 +552,24 @@ export default function SettingsForm({
           </FieldRow>
 
           <FieldRow
+            label="Jump Gate Construction Floor"
+            hint="Minimum balance to maintain when purchasing jump gate construction materials. Only evaluated against cached snapshot prices before each supply run."
+          >
+            <NumberInput
+              value={settings.credits.jumpGateCreditFloor}
+              onChange={(v) =>
+                patchSettings(
+                  "credits",
+                  { ...settings.credits, jumpGateCreditFloor: v },
+                  () => setDirtyCredits(true)
+                )
+              }
+              min={0}
+              step={100000}
+            />
+          </FieldRow>
+
+          <FieldRow
             label="Contract Profit Multiplier"
             hint="Minimum ratio of contract payout to free-market value. 1.0 = accept at break-even; 1.2 = require 20% premium."
           >
@@ -580,7 +598,7 @@ export default function SettingsForm({
         dirty={dirtyMaintenance}
         saving={savingSection === "maintenance"}
       >
-        <div className="grid gap-4 sm:grid-cols-3">
+        <div className="grid gap-4 sm:grid-cols-2">
           <FieldRow
             label="Fuel Low Threshold"
             hint="Fuel fraction (0–1) below which a REFUEL task preempts work. Default 0.2."
@@ -591,6 +609,25 @@ export default function SettingsForm({
                 patchSettings(
                   "maintenance",
                   { ...settings.maintenance, fuelLowThreshold: v },
+                  () => setDirtyMaintenance(true)
+                )
+              }
+              min={0}
+              max={1}
+              step={0.05}
+            />
+          </FieldRow>
+
+          <FieldRow
+            label="Proactive Refuel Threshold"
+            hint="Fuel fraction (0–1) below which a ship tops up at every trade stop. Default 0.4. Must be above Fuel Low Threshold."
+          >
+            <NumberInput
+              value={settings.maintenance.proactiveRefuelMinFuelPercent}
+              onChange={(v) =>
+                patchSettings(
+                  "maintenance",
+                  { ...settings.maintenance, proactiveRefuelMinFuelPercent: v },
                   () => setDirtyMaintenance(true)
                 )
               }
@@ -720,6 +757,43 @@ export default function SettingsForm({
               step={30}
             />
           </FieldRow>
+        </div>
+
+        <div className="border-t border-zinc-800 pt-3 flex flex-col gap-3">
+          <Toggle
+            checked={settings.trading.burnModeEnabled}
+            savedValue={savedSettings.trading.burnModeEnabled}
+            onChange={(v) =>
+              patchSettings(
+                "trading",
+                { ...settings.trading, burnModeEnabled: v },
+                () => setDirtyTrading(true)
+              )
+            }
+            label="Enable BURN flight mode for short high-margin routes"
+          />
+          {settings.trading.burnModeEnabled && (
+            <div className="pl-2">
+              <FieldRow
+                label="BURN Max Fuel Cost Fraction"
+                hint="BURN is only used when fuel cost is below this fraction of gross profit. Default 0.15 (15%)."
+              >
+                <NumberInput
+                  value={settings.trading.burnModeMaxFuelCostFraction}
+                  onChange={(v) =>
+                    patchSettings(
+                      "trading",
+                      { ...settings.trading, burnModeMaxFuelCostFraction: v },
+                      () => setDirtyTrading(true)
+                    )
+                  }
+                  min={0}
+                  max={1}
+                  step={0.05}
+                />
+              </FieldRow>
+            </div>
+          )}
         </div>
       </SectionCard>
 

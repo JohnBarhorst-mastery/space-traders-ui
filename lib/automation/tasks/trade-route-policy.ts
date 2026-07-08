@@ -4,8 +4,9 @@ import type { components } from "@/lib/api/types";
 import type { TradeLeg, TradeGoodAction } from "@/lib/automation/types";
 import type { TradingSettings } from "@/lib/settings/sections/trading";
 import { createAutomationLogger } from "@/lib/automation/logger";
+import { estimateFuelBetween, getBestFuelPrice } from "@/lib/automation/market-intelligence";
 import { getLatestMarketSnapshot, getMarketSnapshotAge } from "@/lib/db/market";
-import { calcDistance, calcFuelCost, SHIP_FUEL_UNITS_PER_MARKET_UNIT } from "@/lib/nav-estimates";
+import { calcDistance, calcFuelCost, calcTravelTime, SHIP_FUEL_UNITS_PER_MARKET_UNIT } from "@/lib/nav-estimates";
 
 const logger = createAutomationLogger("tradeRoutePolicy");
 
@@ -16,16 +17,25 @@ type MarketTradeGood = components["schemas"]["MarketTradeGood"];
 // ─── Constants ────────────────────────────────────────────────────────────────
 
 /**
- * Snapshot age at which confidence starts fading (30 minutes in ms).
- * Routes with fresher data are weighted more heavily.
- */
-const CONFIDENCE_FADE_MS = 30 * 60 * 1000;
-
-/**
  * Snapshot age at which a route is excluded entirely (2 hours in ms).
  * Stale data is too unreliable to commit cargo capital to.
  */
 const MAX_SNAPSHOT_AGE_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * Snapshot age at which confidence starts fading (same as MAX_SNAPSHOT_AGE_MS).
+ *
+ * Routes with fresher data are weighted more heavily, fading linearly from 1.0
+ * at age 0 down to 0.0 at MAX_SNAPSHOT_AGE_MS (2 hours). This matches the
+ * hard exclusion gate, so data aged 30–90 minutes participates in route
+ * ranking at reduced weight rather than being silently excluded.
+ *
+ * Previously this was 30 minutes, which caused the zeroConfidence filter to
+ * silently exclude all data older than 30 min even though the hard gate was
+ * 2 hours. With both values aligned, confidence decays smoothly over the full
+ * usable data window.
+ */
+const CONFIDENCE_FADE_MS = MAX_SNAPSHOT_AGE_MS; // 2 hours
 
 /** Price tolerance before a BUY is abandoned at the gate (10%). */
 export const BUY_PRICE_TOLERANCE = 1.1;
@@ -40,11 +50,16 @@ export interface TradeRoute {
   tradeVolume: number;
   purchasePrice: number;
   sellPrice: number;
-  /** Estimated one-way fuel units: buy market → sell market (CRUISE). */
+  /**
+   * The flight mode this route is optimised for (CRUISE or BURN).
+   * Passed through to the TRADE task so navigation uses the correct mode.
+   */
+  flightMode: "CRUISE" | "BURN";
+  /** Estimated one-way fuel units: buy market → sell market. */
   outboundFuelUnits: number;
-  /** Estimated one-way fuel units: sell market → buy market (CRUISE, return leg). */
+  /** Estimated one-way fuel units: sell market → buy market (return leg). */
   returnFuelUnits: number;
-  /** Total fuel cost in credits for the round trip using CRUISE flight mode. */
+  /** Total fuel cost in credits for the round trip. */
   roundTripFuelCostCredits: number;
   /** Total fuel cost in credits for the round trip using DRIFT flight mode (last-resort fallback). */
   roundTripDriftFuelCostCredits: number;
@@ -54,11 +69,15 @@ export interface TradeRoute {
   netProfit: number;
   /** Net profit as a fraction of capital invested (0–1). */
   marginFraction: number;
+  /** Estimated round-trip travel time in seconds (CRUISE or BURN, ship engine speed). */
+  estimatedRoundTripSeconds: number;
+  /** Expected net credits per second; normalises profit across short and long routes. */
+  creditsPerSecond: number;
   /** Age (ms) of the older of the two snapshots used for pricing. */
   snapshotAgeMs: number;
   /** 0–1 confidence multiplier derived from snapshot age. */
   confidence: number;
-  /** Final score used for ranking: netProfit × confidence. */
+  /** Final score used for ranking: creditsPerSecond × confidence. */
   score: number;
 }
 
@@ -79,21 +98,6 @@ function getShipPosition(ship: Ship): { x: number; y: number } {
   };
 }
 
-function estimateFuelBetween(
-  fromWaypoint: Waypoint,
-  toWaypoint: Waypoint,
-  flightMode: components["schemas"]["ShipNavFlightMode"]
-): number {
-  if (fromWaypoint.symbol === toWaypoint.symbol) return 0;
-  const dist = calcDistance(
-    fromWaypoint.x,
-    fromWaypoint.y,
-    toWaypoint.x,
-    toWaypoint.y
-  );
-  return calcFuelCost(dist, flightMode);
-}
-
 function estimateFuelFromShip(
   ship: Ship,
   waypoint: Waypoint,
@@ -105,33 +109,26 @@ function estimateFuelFromShip(
   return calcFuelCost(dist, mode ?? ship.nav.flightMode);
 }
 
+function estimateTravelTimeFromShip(ship: Ship, waypoint: Waypoint): number {
+  if (ship.nav.waypointSymbol === waypoint.symbol) return 0;
+  const pos = getShipPosition(ship);
+  const dist = calcDistance(pos.x, pos.y, waypoint.x, waypoint.y);
+  return calcTravelTime(dist, "CRUISE", ship.engine.speed);
+}
+
+function estimateTravelTimeBetween(
+  from: Waypoint,
+  to: Waypoint,
+  engineSpeed: number
+): number {
+  if (from.symbol === to.symbol) return 0;
+  const dist = calcDistance(from.x, from.y, to.x, to.y);
+  return calcTravelTime(dist, "CRUISE", engineSpeed);
+}
+
 function calcConfidence(snapshotAgeMs: number): number {
   if (snapshotAgeMs >= MAX_SNAPSHOT_AGE_MS) return 0;
   return Math.max(0, 1 - snapshotAgeMs / CONFIDENCE_FADE_MS);
-}
-
-/**
- * Find the best known FUEL purchase price across all marketplace snapshots.
- * Used to convert fuel units into credit cost for route scoring.
- * Returns 0 if no fuel pricing data is available (fuel cost treated as free).
- */
-function getBestFuelPrice(waypoints: Waypoint[], resetDate: Date): number {
-  let best = 0;
-  for (const wp of waypoints) {
-    const hasMarket = wp.traits.some((t) => t.symbol === "MARKETPLACE");
-    if (!hasMarket) continue;
-    const snap = getLatestMarketSnapshot(wp.symbol, resetDate);
-    if (!snap?.tradeGoods) continue;
-    const fuel = snap.tradeGoods.find(
-      (g) => g.symbol === "FUEL" && (g.type === "EXPORT" || g.type === "EXCHANGE")
-    );
-    if (!fuel) continue;
-    const price = Number(fuel.purchasePrice);
-    if (Number.isFinite(price) && price > 0 && (best === 0 || price < best)) {
-      best = price;
-    }
-  }
-  return best;
 }
 
 /**
@@ -151,12 +148,15 @@ function waypointSellsFuel(waypoint: Waypoint, resetDate: Date): boolean {
 /**
  * True when the ship can complete the route given its current fuel.
  *
- * Two scenarios are accepted:
+ * Three scenarios are accepted:
  *  1. No refueling needed — ship has enough fuel for the full round trip.
  *  2. Buy market sells fuel — ship only needs enough fuel to reach the buy
  *     market. After refueling there it departs on the sell leg with a full
  *     tank; the remaining legs (buy→sell + sell→buy) must each fit within
  *     the ship's fuel capacity.
+ *  3. Sell market sells fuel — ship needs enough fuel for current→buy + buy→sell.
+ *     After selling it refuels to full; the return leg (sell→buy) must fit
+ *     within a full tank.
  *
  * Ships with capacity <= 0 (solar-powered probes) are always considered capable.
  */
@@ -170,8 +170,10 @@ function canShipCompleteRoundTrip(params: {
   returnFuelUnits: number;
   /** True if the buy waypoint's latest snapshot shows FUEL available to purchase. */
   buyWpSellsFuel: boolean;
+  /** True if the sell waypoint's latest snapshot shows FUEL available to purchase. */
+  sellWpSellsFuel: boolean;
 }): boolean {
-  const { ship, fuelToReachBuy, fuelBuyToSell, returnFuelUnits, buyWpSellsFuel } = params;
+  const { ship, fuelToReachBuy, fuelBuyToSell, returnFuelUnits, buyWpSellsFuel, sellWpSellsFuel } = params;
   if (ship.fuel.capacity <= 0) return true;
 
   // Scenario 1: enough current fuel to cover the entire round trip without stopping.
@@ -183,6 +185,15 @@ function canShipCompleteRoundTrip(params: {
     return (
       ship.fuel.current >= fuelToReachBuy &&
       ship.fuel.capacity >= fuelBuyToSell + returnFuelUnits
+    );
+  }
+
+  // Scenario 3: sell market sells fuel — need enough fuel for current→buy→sell;
+  // refuel at sell before the return. Return leg must fit within a full tank.
+  if (sellWpSellsFuel) {
+    return (
+      ship.fuel.current >= fuelToReachBuy + fuelBuyToSell &&
+      ship.fuel.capacity >= returnFuelUnits
     );
   }
 
@@ -305,6 +316,7 @@ export function rankTradeRoutes(params: {
         const fuelBuyToSell = estimateFuelBetween(buyWp, sellWp, ship.nav.flightMode);
         const returnFuelUnits = estimateFuelBetween(sellWp, buyWp, ship.nav.flightMode);
         const outboundFuelUnits = fuelToReachBuy + fuelBuyToSell;
+        const sellWpSellsFuelFlag = waypointSellsFuel(sellWp, resetDate);
 
         if (!canShipCompleteRoundTrip({
           ship,
@@ -312,6 +324,7 @@ export function rankTradeRoutes(params: {
           fuelBuyToSell,
           returnFuelUnits,
           buyWpSellsFuel: buyWpSellsFuelFlag,
+          sellWpSellsFuel: sellWpSellsFuelFlag,
         })) {
           excluded.fuelInsufficient++;
           continue;
@@ -347,13 +360,25 @@ export function rankTradeRoutes(params: {
           continue;
         }
 
-        routes.push({
+        // Estimate round-trip travel time in CRUISE mode using the ship's engine speed.
+        // Scoring by credits/second normalises profit across long and short routes:
+        // a 5-minute trade earning 500 cr beats a 30-minute trade earning 800 cr.
+        const cruiseTripSeconds = Math.max(
+          1,
+          estimateTravelTimeFromShip(ship, buyWp) +
+          estimateTravelTimeBetween(buyWp, sellWp, ship.engine.speed) +
+          estimateTravelTimeBetween(sellWp, buyWp, ship.engine.speed)
+        );
+        const creditsPerSecond = netProfit / cruiseTripSeconds;
+
+        const cruiseCandidate: TradeRoute = {
           buyWaypoint: buyWp.symbol,
           sellWaypoint: sellWp.symbol,
           tradeSymbol: String(buyGood.symbol),
           tradeVolume,
           purchasePrice,
           sellPrice,
+          flightMode: "CRUISE",
           outboundFuelUnits,
           returnFuelUnits,
           roundTripFuelCostCredits,
@@ -361,10 +386,68 @@ export function rankTradeRoutes(params: {
           grossProfit,
           netProfit,
           marginFraction,
+          estimatedRoundTripSeconds: cruiseTripSeconds,
+          creditsPerSecond,
           snapshotAgeMs,
           confidence,
-          score: netProfit * confidence,
-        });
+          score: creditsPerSecond * confidence,
+        };
+
+        // ── BURN mode evaluation (settings-gated) ────────────────────────────
+        // BURN uses 2× fuel but 2× speed. Consider it when enabled and when the
+        // extra fuel spend stays within the configured fraction of gross profit.
+        let bestCandidate = cruiseCandidate;
+
+        if (settings.burnModeEnabled && grossProfit > 0) {
+          const burnFuelBuyToSell = estimateFuelBetween(buyWp, sellWp, "BURN");
+          const burnReturnFuelUnits = estimateFuelBetween(sellWp, buyWp, "BURN");
+          const burnOutboundFuelUnits = estimateFuelFromShip(ship, buyWp, "BURN") + burnFuelBuyToSell;
+          const burnRoundTripFuelCostCredits =
+            ((burnOutboundFuelUnits + burnReturnFuelUnits) / SHIP_FUEL_UNITS_PER_MARKET_UNIT) * fuelUnitPrice;
+
+          const burnFuelFraction = grossProfit > 0 ? burnRoundTripFuelCostCredits / grossProfit : 1;
+
+          if (
+            burnFuelFraction <= settings.burnModeMaxFuelCostFraction &&
+            canShipCompleteRoundTrip({
+              ship,
+              fuelToReachBuy: estimateFuelFromShip(ship, buyWp, "BURN"),
+              fuelBuyToSell: burnFuelBuyToSell,
+              returnFuelUnits: burnReturnFuelUnits,
+              buyWpSellsFuel: buyWpSellsFuelFlag,
+              sellWpSellsFuel: sellWpSellsFuelFlag,
+            })
+          ) {
+            const burnNetProfit = grossProfit - burnRoundTripFuelCostCredits;
+            const burnMarginFraction = capital > 0 ? burnNetProfit / capital : 0;
+
+            // Use BURN travel time (2× faster than CRUISE)
+            const burnTripSeconds = Math.max(
+              1,
+              estimateTravelTimeFromShip(ship, buyWp) * (12.5 / 25) +
+              estimateTravelTimeBetween(buyWp, sellWp, ship.engine.speed) * (12.5 / 25) +
+              estimateTravelTimeBetween(sellWp, buyWp, ship.engine.speed) * (12.5 / 25)
+            );
+            const burnCreditsPerSecond = burnNetProfit / burnTripSeconds;
+
+            if (burnCreditsPerSecond > creditsPerSecond) {
+              bestCandidate = {
+                ...cruiseCandidate,
+                flightMode: "BURN",
+                outboundFuelUnits: burnOutboundFuelUnits,
+                returnFuelUnits: burnReturnFuelUnits,
+                roundTripFuelCostCredits: burnRoundTripFuelCostCredits,
+                netProfit: burnNetProfit,
+                marginFraction: burnMarginFraction,
+                estimatedRoundTripSeconds: burnTripSeconds,
+                creditsPerSecond: burnCreditsPerSecond,
+                score: burnCreditsPerSecond * confidence,
+              };
+            }
+          }
+        }
+
+        routes.push(bestCandidate);
       }
     }
   }

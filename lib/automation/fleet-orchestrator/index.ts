@@ -73,6 +73,8 @@ import { createApiClient } from "@/lib/api/client";
 import {
   isExpansionReady,
   tryLaunchExpansion,
+  tryLaunchConstruction,
+  commandIsAlreadyConstructing,
   getActiveSystems,
 } from "@/lib/automation/fleet-orchestrator/expansion-trigger";
 import { getEffectiveSettings } from "@/lib/settings";
@@ -250,12 +252,38 @@ export class FleetOrchestrator {
 
     await this.assignIdleShips(ships);
 
+    // If expansion is enabled and the jump gate is under construction, try to
+    // assign COMMAND to supply construction materials. This runs before trade
+    // assignment so COMMAND is pulled off TRADE when materials are affordable.
+    if (commandShip && this.ctx.settings.expansion.enabled) {
+      const launched = await tryLaunchConstruction({
+        ctx: this.ctx,
+        ships,
+        automatedSymbols,
+        commandShip,
+      });
+      if (launched) {
+        // COMMAND was assigned construction — skip further assignment this tick.
+        await this.assignTradeRoutes(ships, automatedSymbols);
+        const evalTickCounter = incrementEvalTickCounter();
+        if (evalTickCounter % CONTRACT_EVAL_INTERVAL === 0) {
+          await this.evaluateContracts(ships);
+        }
+        return;
+      }
+    }
+
     // Assign trade routes to idle TRADER-eligible ships.
     await this.assignTradeRoutes(ships, automatedSymbols);
 
     // Check expansion trigger: if enough SHUTTLEs are trading and expansion is
-    // enabled, launch COMMAND on an ESTABLISH_SYSTEM mission.
-    if (commandShip && isExpansionReady(this.ctx, ships, automatedSymbols)) {
+    // enabled, launch COMMAND on an ESTABLISH_SYSTEM mission. Skip if COMMAND
+    // is actively constructing the jump gate.
+    if (
+      commandShip &&
+      isExpansionReady(this.ctx, ships, automatedSymbols) &&
+      !commandIsAlreadyConstructing(ships, automatedSymbols)
+    ) {
       await tryLaunchExpansion({
         ctx: this.ctx,
         ships,

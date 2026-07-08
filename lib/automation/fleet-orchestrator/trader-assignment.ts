@@ -253,6 +253,9 @@ export function assignTradeRoutes(params: {
       snapshotAgeMs: enriched.maxSnapshotAgeMs,
       fuelCostCredits: bestRoute.roundTripFuelCostCredits,
       driftFuelCostCredits: bestRoute.roundTripDriftFuelCostCredits,
+      // Propagate the flight mode the route was scored for (CRUISE or BURN).
+      // DRIFT is reserved for bootstrap mode (set separately in credit-limited paths).
+      ...(bestRoute.flightMode === "BURN" ? { flightMode: "BURN" as const } : {}),
       ...(isCircuitRoute ? { circuitMode: true } : {}),
     };
 
@@ -285,10 +288,13 @@ export function assignTradeRoutes(params: {
       shipSymbol: ship.symbol,
       taskId: task.id,
       circuitMode: isCircuitRoute,
+      flightMode: bestRoute.flightMode,
       primaryGood: bestRoute.tradeSymbol,
       buyWaypoint: bestRoute.buyWaypoint,
       sellWaypoint: bestRoute.sellWaypoint,
       netProfit: bestRoute.netProfit,
+      creditsPerSecond: bestRoute.creditsPerSecond,
+      estimatedRoundTripSeconds: bestRoute.estimatedRoundTripSeconds,
       confidence: bestRoute.confidence,
       legCount: enriched.legs.length,
       snapshotAgeMs: enriched.maxSnapshotAgeMs,

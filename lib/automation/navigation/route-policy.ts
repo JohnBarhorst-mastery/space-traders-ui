@@ -75,6 +75,16 @@ export function decideRouteStep(params: {
 
   const leg = routeState.legs[routeState.legIndex];
 
+  // If the planned leg is DRIFT but the ship now has more fuel than when the
+  // route was planned, a CRUISE route may have become viable — replan.
+  if (
+    leg.flightMode === "DRIFT" &&
+    routeState.fuelAtPlanTime !== undefined &&
+    shipFuelCurrent > routeState.fuelAtPlanTime
+  ) {
+    return { kind: "PLAN_ROUTE", destinationWaypoint };
+  }
+
   if (shipWaypointSymbol === leg.waypointSymbol) {
     if (leg.legType === "REFUEL_STOP") {
       if (shipNavStatus !== "DOCKED") {
