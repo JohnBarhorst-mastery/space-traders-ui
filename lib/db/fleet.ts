@@ -310,6 +310,40 @@ export function setShipCurrentTask(
   upsertShipRole(shipSymbol, { currentTaskId: taskId });
 }
 
+/**
+ * Assign a task to a ship *and* clear its idle tracking in one write.
+ *
+ * Use this whenever a ship transitions from idle → working. It replaces the
+ * common two-step of `upsertShipRole({ role, currentTaskId })` followed by
+ * `clearShipIdleTracking(...)` — and importantly, it does not silently leave
+ * `idle_reason` populated when only `upsertShipRole` was called.
+ *
+ * Optional `role` matches the same field on `upsertShipRole`. Omit it to
+ * leave the role unchanged.
+ *
+ * Optional `automationEnabled` matches the same field on `upsertShipRole`.
+ * Omit it to leave the flag unchanged.
+ */
+export function assignTaskToShip(
+  shipSymbol: string,
+  params: {
+    taskId: number;
+    role?: ShipRole;
+    automationEnabled?: boolean;
+  }
+): void {
+  upsertShipRole(shipSymbol, {
+    currentTaskId: params.taskId,
+    ...(params.role !== undefined ? { role: params.role } : {}),
+    ...(params.automationEnabled !== undefined
+      ? { automationEnabled: params.automationEnabled }
+      : {}),
+    idleTicks: 0,
+    idleReason: null,
+    idleSince: null,
+  });
+}
+
 // ─── nextTickAt helpers ───────────────────────────────────────────────────────
 
 /**

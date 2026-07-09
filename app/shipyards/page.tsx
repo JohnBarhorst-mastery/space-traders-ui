@@ -14,20 +14,30 @@ function ShipyardsOverviewSkeleton() {
   );
 }
 
-export default async function ShipyardsPage({
+async function ShipyardsPageContent({
+  searchParamsPromise,
+}: {
+  searchParamsPromise: Promise<{
+    [key: string]: string | string[] | undefined;
+  }>;
+}) {
+  const params = await searchParamsPromise;
+  const systemFilter =
+    typeof params.system === "string" ? params.system : undefined;
+
+  return <ShipyardsOverview systemFilter={systemFilter} />;
+}
+
+export default function ShipyardsPage({
   searchParams,
 }: {
   searchParams: Promise<{ [key: string]: string | string[] | undefined }>;
 }) {
-  const params = await searchParams;
-  const systemFilter =
-    typeof params.system === "string" ? params.system : undefined;
-
   return (
     <main className="flex-1 px-6 py-8 max-w-5xl w-full mx-auto">
       <PanelErrorBoundary label="Shipyards">
         <Suspense fallback={<ShipyardsOverviewSkeleton />}>
-          <ShipyardsOverview systemFilter={systemFilter} />
+          <ShipyardsPageContent searchParamsPromise={searchParams} />
         </Suspense>
       </PanelErrorBoundary>
     </main>

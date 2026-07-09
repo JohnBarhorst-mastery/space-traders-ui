@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 
-import { decideRouteStep } from "@/lib/automation/navigation/route-policy";
+import {
+  computeNextReplanAttempts,
+  decideRouteStep,
+  isSameStateReplan,
+} from "@/lib/automation/navigation/route-policy";
 
 describe("decideRouteStep", () => {
   it("waits while in transit", () => {
@@ -479,5 +483,148 @@ describe("decideRouteStep", () => {
 
     // Probe should proceed to SET_FLIGHT_MODE or NAVIGATE, not FAIL_BLOCKED.
     expect(decision.kind).not.toBe("FAIL_BLOCKED");
+  });
+});
+
+describe("isSameStateReplan", () => {
+  it("returns false when there is no previous route state (first plan)", () => {
+    expect(
+      isSameStateReplan({
+        previousRouteState: undefined,
+        currentOriginWaypoint: "X1-TEST-A",
+        currentFuel: 100,
+        destinationWaypoint: "X1-TEST-B",
+      })
+    ).toBe(false);
+  });
+
+  it("returns false when the destination has changed since last plan", () => {
+    expect(
+      isSameStateReplan({
+        previousRouteState: {
+          destinationWaypoint: "X1-TEST-B",
+          originWaypoint: "X1-TEST-A",
+          fuelAtPlanTime: 100,
+          legs: [],
+          legIndex: 0,
+          plannedAt: Date.now(),
+        },
+        currentOriginWaypoint: "X1-TEST-A",
+        currentFuel: 100,
+        destinationWaypoint: "X1-TEST-C",
+      })
+    ).toBe(false);
+  });
+
+  it("returns false when the ship has moved to a different waypoint", () => {
+    expect(
+      isSameStateReplan({
+        previousRouteState: {
+          destinationWaypoint: "X1-TEST-B",
+          originWaypoint: "X1-TEST-A",
+          fuelAtPlanTime: 100,
+          legs: [],
+          legIndex: 0,
+          plannedAt: Date.now(),
+        },
+        currentOriginWaypoint: "X1-TEST-FUEL",
+        currentFuel: 100,
+        destinationWaypoint: "X1-TEST-B",
+      })
+    ).toBe(false);
+  });
+
+  it("returns false when fuel changed (refueled or spent)", () => {
+    expect(
+      isSameStateReplan({
+        previousRouteState: {
+          destinationWaypoint: "X1-TEST-B",
+          originWaypoint: "X1-TEST-A",
+          fuelAtPlanTime: 100,
+          legs: [],
+          legIndex: 0,
+          plannedAt: Date.now(),
+        },
+        currentOriginWaypoint: "X1-TEST-A",
+        currentFuel: 246,
+        destinationWaypoint: "X1-TEST-B",
+      })
+    ).toBe(false);
+  });
+
+  it("returns true when destination + origin + fuel all match previous plan", () => {
+    expect(
+      isSameStateReplan({
+        previousRouteState: {
+          destinationWaypoint: "X1-TEST-B",
+          originWaypoint: "X1-TEST-A",
+          fuelAtPlanTime: 246,
+          legs: [],
+          legIndex: 0,
+          plannedAt: Date.now(),
+        },
+        currentOriginWaypoint: "X1-TEST-A",
+        currentFuel: 246,
+        destinationWaypoint: "X1-TEST-B",
+      })
+    ).toBe(true);
+  });
+
+  it("returns false when previous route state is a legacy record without originWaypoint", () => {
+    // A legacy TaskRouteState (from before this feature) won't have
+    // originWaypoint. We can't decide whether the ship moved — err on the
+    // side of resetting the counter so we don't unfairly penalise mid-flight
+    // routes that predate the replan-loop guard.
+    expect(
+      isSameStateReplan({
+        previousRouteState: {
+          destinationWaypoint: "X1-TEST-B",
+          fuelAtPlanTime: 246,
+          legs: [],
+          legIndex: 0,
+          plannedAt: Date.now(),
+        },
+        currentOriginWaypoint: "X1-TEST-A",
+        currentFuel: 246,
+        destinationWaypoint: "X1-TEST-B",
+      })
+    ).toBe(false);
+  });
+
+  it("returns false when previous route state is missing fuelAtPlanTime", () => {
+    expect(
+      isSameStateReplan({
+        previousRouteState: {
+          destinationWaypoint: "X1-TEST-B",
+          originWaypoint: "X1-TEST-A",
+          legs: [],
+          legIndex: 0,
+          plannedAt: Date.now(),
+        },
+        currentOriginWaypoint: "X1-TEST-A",
+        currentFuel: 246,
+        destinationWaypoint: "X1-TEST-B",
+      })
+    ).toBe(false);
+  });
+});
+
+describe("computeNextReplanAttempts", () => {
+  it("returns 1 on the first plan (no previous attempts)", () => {
+    expect(computeNextReplanAttempts(undefined, false)).toBe(1);
+  });
+
+  it("returns 1 on the first plan even if isSameState=true (nothing to bump from)", () => {
+    expect(computeNextReplanAttempts(undefined, true)).toBe(1);
+  });
+
+  it("resets to 1 when the new plan is not a same-state replan", () => {
+    expect(computeNextReplanAttempts(4, false)).toBe(1);
+  });
+
+  it("increments when the new plan is a same-state replan", () => {
+    expect(computeNextReplanAttempts(1, true)).toBe(2);
+    expect(computeNextReplanAttempts(4, true)).toBe(5);
+    expect(computeNextReplanAttempts(10, true)).toBe(11);
   });
 });

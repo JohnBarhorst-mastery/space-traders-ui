@@ -1,5 +1,9 @@
 import type { components } from "@/lib/api/types";
-import { decideRouteStep } from "@/lib/automation/navigation/route-policy";
+import {
+  computeNextReplanAttempts,
+  decideRouteStep,
+  isSameStateReplan,
+} from "@/lib/automation/navigation/route-policy";
 import type { TickContext, TickFailureResult } from "@/lib/automation/types";
 import {
   buildSystemGraph,
@@ -75,6 +79,41 @@ export async function executeTaskRouteStep<T extends RouteMetaCarrier>(params: {
       return "continue";
 
     case "PLAN_ROUTE": {
+      // ── Replan-loop guard ─────────────────────────────────────────────────
+      // If we've already replanned this same route N times from the same
+      // ship state without any real progress, the planner is spinning on an
+      // infeasible plan. Fail the task so the orchestrator can escalate
+      // (SELL fallback, JETTISON, REFUEL, or manual rescue) instead of
+      // silently ticking forever. See
+      // `.opencode/plans/stalled-ships-diagnosis.md` root cause A.
+      const sameStateReplan = isSameStateReplan({
+        previousRouteState: meta.routeState,
+        currentOriginWaypoint: ship.nav.waypointSymbol,
+        currentFuel: ship.fuel.current,
+        destinationWaypoint,
+      });
+      const nextReplanAttempts = computeNextReplanAttempts(
+        meta.routeState?.replanAttempts,
+        sameStateReplan
+      );
+      if (nextReplanAttempts > ctx.settings.routing.maxReplanAttempts) {
+        logger.warn("route replan loop — failing task", {
+          shipSymbol,
+          destination: destinationWaypoint,
+          replanAttempts: nextReplanAttempts,
+          maxReplanAttempts: ctx.settings.routing.maxReplanAttempts,
+          currentFuel: ship.fuel.current,
+          currentWaypoint: ship.nav.waypointSymbol,
+          plannedLeg:
+            meta.routeState &&
+            meta.routeState.legs[meta.routeState.legIndex],
+          taskLabel,
+        });
+        return failedTick(
+          `${taskLabel} route replan loop: no progress after ${nextReplanAttempts} attempts (dest=${destinationWaypoint}, at=${ship.nav.waypointSymbol}, fuel=${ship.fuel.current})`
+        );
+      }
+
       const waypoints = getCachedSystemWaypoints(ship.nav.systemSymbol, ctx.resetDate);
 
       if (!waypoints) {
@@ -91,6 +130,8 @@ export async function executeTaskRouteStep<T extends RouteMetaCarrier>(params: {
           legIndex: 0,
           plannedAt: Date.now(),
           fuelAtPlanTime: ship.fuel.current,
+          originWaypoint: ship.nav.waypointSymbol,
+          replanAttempts: nextReplanAttempts,
         });
         return "continue";
       }
@@ -140,7 +181,11 @@ export async function executeTaskRouteStep<T extends RouteMetaCarrier>(params: {
         return "arrived";
       }
 
-      updateTaskRouteState(taskId, meta, taskState);
+      updateTaskRouteState(taskId, meta, {
+        ...taskState,
+        originWaypoint: ship.nav.waypointSymbol,
+        replanAttempts: nextReplanAttempts,
+      });
       return "continue";
     }
 
@@ -261,9 +306,13 @@ export async function executeTaskRouteStep<T extends RouteMetaCarrier>(params: {
         return failedTick(`${taskLabel} route progression error`);
       }
 
+      // Advancing to the next leg is real progress — reset the replan
+      // counter so a legitimate future PLAN_ROUTE (e.g. after a refuel
+      // stop) doesn't inherit stale attempts.
       updateTaskRouteState(taskId, meta, {
         ...meta.routeState,
         legIndex: decision.nextLegIndex,
+        replanAttempts: 0,
       });
       return "continue";
     }

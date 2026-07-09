@@ -10,8 +10,8 @@ import { createAutomationLogger } from "@/lib/automation/logger";
 import {
   createFleetTask,
   assignFleetTask,
+  assignTaskToShip,
   getShipRoleRow,
-  upsertShipRole,
   getFleetTask,
 } from "@/lib/db/fleet";
 import {
@@ -163,9 +163,9 @@ export async function tryLaunchConstruction(params: {
     priority: 10,
   });
   assignFleetTask(task.id, commandShip.symbol);
-  upsertShipRole(commandShip.symbol, {
+  assignTaskToShip(commandShip.symbol, {
+    taskId: task.id,
     role: "COMMAND",
-    currentTaskId: task.id,
   });
 
   logger.info("CONSTRUCT_JUMP_GATE task created", {
@@ -337,9 +337,9 @@ export async function tryLaunchExpansion(params: {
     priority: 10, // high priority — expansion is intentional
   });
   assignFleetTask(task.id, commandShip.symbol);
-  upsertShipRole(commandShip.symbol, {
+  assignTaskToShip(commandShip.symbol, {
+    taskId: task.id,
     role: "COMMAND",
-    currentTaskId: task.id,
   });
 
   logger.info("ESTABLISH_SYSTEM task created", {

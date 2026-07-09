@@ -16,8 +16,8 @@ import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 import {
   createFleetTask,
   assignFleetTask,
+  assignTaskToShip,
   updateFleetTaskMetadata,
-  upsertShipRole,
   enableAutomation,
 } from "@/lib/db/fleet";
 import {
@@ -524,7 +524,7 @@ export async function tickEstablishSystem(params: {
           metadata: intelMeta,
         });
         assignFleetTask(intelTask.id, probeSymbol);
-        upsertShipRole(probeSymbol, { role: "BEACON", currentTaskId: intelTask.id });
+        assignTaskToShip(probeSymbol, { taskId: intelTask.id, role: "BEACON" });
 
         logger.info("Deployed probe to waypoint", {
           shipSymbol,

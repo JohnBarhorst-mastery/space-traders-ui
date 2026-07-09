@@ -7,12 +7,12 @@ import { getNearestShipyard } from "@/lib/automation/market-intelligence";
 import { getLatestMarketSnapshot } from "@/lib/db/market";
 import {
   assignFleetTask,
+  assignTaskToShip,
   createFleetTask,
   failFleetTask,
   getFleetTask,
   getShipRoleRow,
   updateNextTickAt,
-  upsertShipRole,
 } from "@/lib/db/fleet";
 import {
   assignProbeToWaypoint,
@@ -208,9 +208,9 @@ export function deployProbesWithWaypoints(params: {
     assignFleetTask(intelTask.id, probe.symbol);
 
     const roleRow = getShipRoleRow(probe.symbol);
-    upsertShipRole(probe.symbol, {
+    assignTaskToShip(probe.symbol, {
+      taskId: intelTask.id,
       role: "BEACON",
-      currentTaskId: intelTask.id,
       automationEnabled: roleRow?.automationEnabled ?? true,
     });
 

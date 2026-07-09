@@ -103,6 +103,33 @@ export interface TaskRouteState {
    * i.e., the ship has since refuelled and a CRUISE route may now be viable.
    */
   fuelAtPlanTime?: number;
+  /**
+   * Ship waypoint at the time the route was planned. Combined with
+   * `fuelAtPlanTime` this lets the replan-loop guard tell whether a
+   * `PLAN_ROUTE` decision is "same ship, same problem, still stuck" versus
+   * "ship progressed, legitimate new plan".
+   *
+   * Absent on legacy route states — treated as "unknown origin", which
+   * makes the guard err on the side of not bumping the counter.
+   */
+  originWaypoint?: string;
+  /**
+   * How many times in a row the planner has replanned this route from the
+   * same origin waypoint / same fuel level, without any real leg-progressing
+   * action in between.
+   *
+   * When this counter exceeds `routing.maxReplanAttempts`, `executeTaskRouteStep`
+   * fails the task with a `route replan loop` reason. Prevents ships from
+   * silently spinning forever when the planner keeps producing an infeasible
+   * plan (e.g. `fuelCost > shipFuel` on leg 0, but the closest fuel source
+   * is unreachable in DRIFT). See `.opencode/plans/stalled-ships-diagnosis.md`
+   * root cause A.
+   *
+   * Reset to 1 whenever the ship makes real progress (leg index advances,
+   * successful REFUEL, or ship position/fuel changes meaningfully between
+   * plans). Absent on legacy route states — treated as 0.
+   */
+  replanAttempts?: number;
 }
 
 /**

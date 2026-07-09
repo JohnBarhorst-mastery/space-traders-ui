@@ -396,7 +396,7 @@ function RoutePlannerStatusPanel() {
               {driftUsage.totalShipsInDrift}
             </span>
             <span className="text-sm text-zinc-500">
-              / {driftUsage.totalShips} automated ships
+              / {driftUsage.totalShips} non-probe automated ships
             </span>
             {driftUsage.totalShipsInDrift > 0 && (
               <span className="ml-auto text-xs text-zinc-400">

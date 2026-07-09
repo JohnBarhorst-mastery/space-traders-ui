@@ -16,6 +16,7 @@ import {
 import { createAutomationLogger } from "@/lib/automation/logger";
 import {
   assignFleetTask,
+  assignTaskToShip,
   createFleetTask,
   recordShipTaskFailure,
   upsertShipRole,
@@ -69,9 +70,9 @@ export async function createAndAssignDeliverContractTask(
 
     const task = createFleetTask({ type: "DELIVER_CONTRACT", metadata: meta });
     assignFleetTask(task.id, ship.symbol);
-    upsertShipRole(ship.symbol, {
+    assignTaskToShip(ship.symbol, {
+      taskId: task.id,
       role: deps.getRoleForAssignment(ship.symbol, "TRADER"),
-      currentTaskId: task.id,
     });
 
     orchestratorLogger.info("Assigned DELIVER_CONTRACT task", {
@@ -213,9 +214,9 @@ export async function createAndAssignSellTask(
           priority: REFUEL_PRIORITY,
         });
         assignFleetTask(task.id, ship.symbol);
-        upsertShipRole(ship.symbol, {
+        assignTaskToShip(ship.symbol, {
+          taskId: task.id,
           role: deps.getRoleForAssignment(ship.symbol, "TRADER"),
-          currentTaskId: task.id,
         });
 
         recordShipTaskFailure({
@@ -270,9 +271,9 @@ export async function createAndAssignSellTask(
   };
   const task = createFleetTask({ type: "SELL", metadata: meta });
   assignFleetTask(task.id, ship.symbol);
-  upsertShipRole(ship.symbol, {
+  assignTaskToShip(ship.symbol, {
+    taskId: task.id,
     role: deps.getRoleForAssignment(ship.symbol, "TRADER"),
-    currentTaskId: task.id,
   });
 
   const unsoldSymbols = tradeSymbols.filter(
@@ -317,9 +318,9 @@ export async function createAndAssignJettisonTask(
 
   const task = createFleetTask({ type: "JETTISON", metadata: meta });
   assignFleetTask(task.id, ship.symbol);
-  upsertShipRole(ship.symbol, {
+  assignTaskToShip(ship.symbol, {
+    taskId: task.id,
     role: deps.getRoleForAssignment(ship.symbol, "TRADER"),
-    currentTaskId: task.id,
   });
 
   orchestratorLogger.info("Assigned JETTISON task", {
@@ -345,9 +346,9 @@ export function createAndAssignScrapTask(
   const meta: ScrapTaskMeta = { targetWaypoint: targetShipyard };
   const task = createFleetTask({ type: "SCRAP", metadata: meta });
   assignFleetTask(task.id, ship.symbol);
-  upsertShipRole(ship.symbol, {
+  assignTaskToShip(ship.symbol, {
+    taskId: task.id,
     role: "BEACON",
-    currentTaskId: task.id,
   });
 
   orchestratorLogger.info("Assigned SCRAP task", {

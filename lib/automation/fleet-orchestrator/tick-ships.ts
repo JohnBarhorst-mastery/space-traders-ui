@@ -4,6 +4,7 @@ import { tickShip } from "@/lib/automation/ship-state-machine";
 import {
   completeFleetTask,
   clearShipFailureTracking,
+  clearShipIdleTracking,
   failFleetTask,
   getAutomatedShips,
   getFleetTask,
@@ -52,6 +53,11 @@ export async function tickShips(ctx: TickContext, ships: Ship[]): Promise<TickSh
 
     if (task.status === "ASSIGNED") {
       updateFleetTaskStatus(task.id, "IN_PROGRESS");
+      // Belt-and-suspenders: any historical idle_reason from the prior idle
+      // window should be gone the moment the ship starts real work. Assigners
+      // already do this via assignTaskToShip, but clearing here catches any
+      // legacy assignment paths and admin-created tasks.
+      clearShipIdleTracking(ship.symbol);
     }
 
     try {

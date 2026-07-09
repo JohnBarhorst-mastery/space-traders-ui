@@ -2,6 +2,7 @@ import "server-only";
 
 import type { components } from "@/lib/api/types";
 import { createAutomationLogger } from "@/lib/automation/logger";
+import { isProbe } from "@/lib/ship-capabilities";
 
 import { classifyFuelSources } from "./fuel-sources";
 import type { Waypoint } from "./types";
@@ -108,11 +109,15 @@ export function getLastDriftUsageSnapshot(): DriftUsageSnapshot | null {
 }
 
 function buildDriftUsageSnapshot(ships: Ship[]): DriftUsageSnapshot {
+  // Probes have no engines and never move after initial deployment, so they
+  // are excluded from both the numerator and the denominator of the drift
+  // usage metric.
+  const eligible = ships.filter((s) => !isProbe(s));
   let driftInTransit = 0;
   let driftIdle = 0;
   const shipSymbols: string[] = [];
 
-  for (const ship of ships) {
+  for (const ship of eligible) {
     if (ship.nav.flightMode !== "DRIFT") continue;
     shipSymbols.push(ship.symbol);
     if (ship.nav.status === "IN_TRANSIT") driftInTransit++;
@@ -124,7 +129,7 @@ function buildDriftUsageSnapshot(ships: Ship[]): DriftUsageSnapshot {
     totalShipsInDrift: shipSymbols.length,
     driftInTransit,
     driftIdle,
-    totalShips: ships.length,
+    totalShips: eligible.length,
     shipSymbols,
   };
 }

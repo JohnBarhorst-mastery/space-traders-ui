@@ -28,6 +28,7 @@ const routingSettings: RoutingSettings = {
   driftPenaltySeconds: 3600,
   plausibleFuelCostMultiplier: 1.1,
   cacheMaxEntries: 512,
+  maxReplanAttempts: 5,
 };
 
 const systemWaypoints = [

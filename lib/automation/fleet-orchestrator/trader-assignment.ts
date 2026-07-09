@@ -15,9 +15,9 @@ import {
 } from "@/lib/automation/routing";
 import {
   assignFleetTask,
+  assignTaskToShip,
   createFleetTask,
   getShipRoleRow,
-  upsertShipRole,
 } from "@/lib/db/fleet";
 import { isTraderEligible } from "@/lib/ship-capabilities";
 
@@ -290,9 +290,9 @@ export function assignTradeRoutes(params: {
     assignFleetTask(task.id, ship.symbol);
 
     const roleRow = getShipRoleRow(ship.symbol);
-    upsertShipRole(ship.symbol, {
+    assignTaskToShip(ship.symbol, {
+      taskId: task.id,
       role: "TRADER",
-      currentTaskId: task.id,
     });
 
     // Mark this route as active so the next ship in the loop doesn't grab it

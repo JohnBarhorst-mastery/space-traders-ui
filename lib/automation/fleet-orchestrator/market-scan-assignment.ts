@@ -3,9 +3,8 @@ import { createAutomationLogger } from "@/lib/automation/logger";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 import {
   assignFleetTask,
+  assignTaskToShip,
   createFleetTask,
-  getShipRoleRow,
-  upsertShipRole,
 } from "@/lib/db/fleet";
 import { getProbeAssignmentsInSystem } from "@/lib/db/probe-assignments";
 import { getLatestMarketSnapshotsForWaypoints } from "@/lib/db/market";
@@ -130,9 +129,9 @@ export async function assignMarketScanTask({
     ? (roleHint as ShipRole)
     : "IDLE";
 
-  upsertShipRole(ship.symbol, {
+  assignTaskToShip(ship.symbol, {
+    taskId: task.id,
     role,
-    currentTaskId: task.id,
   });
 
   orchestratorLogger.info("Assigned ACQUIRE_PRICING_DATA market scan task", {

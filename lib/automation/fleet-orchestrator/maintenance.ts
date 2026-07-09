@@ -6,12 +6,12 @@ import {
 } from "@/lib/automation/market-intelligence";
 import {
   assignFleetTask,
+  assignTaskToShip,
   createFleetTask,
   failFleetTask,
   getAutomatedShips,
   getFleetTask,
   getShipRoleRow,
-  upsertShipRole,
 } from "@/lib/db/fleet";
 import { getCachedSystemWaypoints } from "@/lib/db/waypoints";
 
@@ -75,7 +75,7 @@ export async function checkMaintenance(
         priority: REFUEL_PRIORITY,
       });
       assignFleetTask(task.id, ship.symbol);
-      upsertShipRole(ship.symbol, { currentTaskId: task.id });
+      assignTaskToShip(ship.symbol, { taskId: task.id });
 
       orchestratorLogger.info("Maintenance assigned REFUEL task", {
         shipSymbol: ship.symbol,
@@ -113,7 +113,7 @@ export async function checkMaintenance(
         priority: REPAIR_PRIORITY,
       });
       assignFleetTask(task.id, ship.symbol);
-      upsertShipRole(ship.symbol, { currentTaskId: task.id });
+      assignTaskToShip(ship.symbol, { taskId: task.id });
 
       orchestratorLogger.info("Maintenance assigned REPAIR task", {
         shipSymbol: ship.symbol,

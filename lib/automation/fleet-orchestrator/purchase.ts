@@ -9,12 +9,12 @@ import { getNearestShipyard } from "@/lib/automation/market-intelligence";
 import { createApiClient } from "@/lib/api/client";
 import {
   assignFleetTask,
+  assignTaskToShip,
   createFleetTask,
   failFleetTask,
   getFleetTask,
   getShipRoleRow,
   isShipTaskInBackoff,
-  upsertShipRole,
 } from "@/lib/db/fleet";
 import {
   getCoveredWaypointCountInSystem,
@@ -259,9 +259,9 @@ function assignCommandShipyardIntelTask(params: {
     metadata: intelMeta,
   });
   assignFleetTask(intelTask.id, commandShip.symbol);
-  upsertShipRole(commandShip.symbol, {
+  assignTaskToShip(commandShip.symbol, {
+    taskId: intelTask.id,
     role: getRoleForAssignment(commandShip.symbol, fallbackRole),
-    currentTaskId: intelTask.id,
   });
 
   orchestratorLogger.info("Assigned COMMAND shipyard intel task", {
@@ -480,9 +480,9 @@ export async function tryPurchaseNextShip({
 
     const task = createFleetTask({ type: "PURCHASE", metadata: meta, priority: 8 });
     assignFleetTask(task.id, stationedProbe.symbol);
-    upsertShipRole(stationedProbe.symbol, {
+    assignTaskToShip(stationedProbe.symbol, {
+      taskId: task.id,
       role: "BEACON", // Probes retain BEACON role
-      currentTaskId: task.id,
     });
 
     orchestratorLogger.info("Assigned PURCHASE task to stationed probe", {
@@ -510,9 +510,9 @@ export async function tryPurchaseNextShip({
 
   const task = createFleetTask({ type: "PURCHASE", metadata: meta, priority: 8 });
   assignFleetTask(task.id, commandFrigate.symbol);
-  upsertShipRole(commandFrigate.symbol, {
+  assignTaskToShip(commandFrigate.symbol, {
+    taskId: task.id,
     role: getRoleForAssignment(commandFrigate.symbol, roleRow?.role ?? "IDLE"),
-    currentTaskId: task.id,
   });
 
   orchestratorLogger.info("Assigned PURCHASE task", {

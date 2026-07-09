@@ -9,7 +9,7 @@ import {
   updateFleetTaskStatus,
   createFleetTask,
   assignFleetTask,
-  setShipCurrentTask,
+  assignTaskToShip,
 } from "@/lib/db/fleet";
 import { pauseDaemon, resumeDaemon } from "@/lib/automation/daemon-state";
 import type { FleetTaskType, FleetTaskMeta } from "@/lib/automation/types";
@@ -135,7 +135,7 @@ export async function overrideShipTask(
     const task = createFleetTask({ type: taskType, metadata, shipSymbol });
     assignFleetTask(task.id, shipSymbol);
     updateFleetTaskStatus(task.id, "ASSIGNED");
-    setShipCurrentTask(shipSymbol, task.id);
+    assignTaskToShip(shipSymbol, { taskId: task.id });
 
     return { taskId: task.id };
   } catch (err) {

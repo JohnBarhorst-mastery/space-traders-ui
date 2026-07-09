@@ -17,6 +17,7 @@ import {
   getFleetTask,
   getShipRoleRow,
   upsertShipRole,
+  assignTaskToShip,
   bumpShipIdleTracking,
   clearShipIdleTracking,
   getAutomatedShips,
@@ -810,8 +811,7 @@ export class FleetOrchestrator {
       metadata: sentinelMeta,
     });
     assignFleetTask(task.id, ship.symbol);
-    upsertShipRole(ship.symbol, { role: "BEACON", currentTaskId: task.id });
-    clearShipIdleTracking(ship.symbol);
+    assignTaskToShip(ship.symbol, { taskId: task.id, role: "BEACON" });
 
     orchestratorLogger.info("Assigned beacon sentinel task", {
       shipSymbol: ship.symbol,

@@ -192,3 +192,67 @@ export function decideRouteStep(params: {
     waypointSymbol: leg.waypointSymbol,
   };
 }
+
+// ─── Replan-loop guard ────────────────────────────────────────────────────────
+//
+// When Guard 2 (leg-affordability) trips every tick and the unified planner
+// keeps producing the same infeasible plan (e.g. fuelCost > shipFuel on leg 0
+// with no closer fuel source), `executeTaskRouteStep` silently returns
+// "continue" forever. The trader never fails, never yields, and never emits a
+// credit event — the ship falls off the revenue-page radar even though the
+// state machine is ticking it every 5 seconds.
+//
+// The replan-loop guard breaks that spin. Every PLAN_ROUTE decision consults
+// `isSameStateReplan` against the previous plan. If nothing about the ship
+// has changed since last time, `replanAttempts` bumps. Once it exceeds
+// `routing.maxReplanAttempts` the task fails with a `route replan loop`
+// reason — the orchestrator's normal failure path then takes over
+// (SELL fallback, JETTISON, REFUEL escalation, or manual rescue).
+
+/**
+ * Does the upcoming replan look identical to the previous plan's starting
+ * conditions? "Identical" means same destination, same ship origin, same
+ * fuel level. If any of those changed, the ship made real progress (or fuel
+ * intel arrived) and the guard should reset the counter.
+ *
+ * Returns false when there's no previous route state, when the destination
+ * changed, when either origin/fuel differs, or when the previous state is
+ * missing the tracking fields (legacy record) — in all those cases we're
+ * seeing a "fresh" plan and shouldn't penalise it.
+ */
+export function isSameStateReplan(params: {
+  previousRouteState: TaskRouteState | undefined;
+  currentOriginWaypoint: string;
+  currentFuel: number;
+  destinationWaypoint: string;
+}): boolean {
+  const prev = params.previousRouteState;
+  if (!prev) return false;
+  if (prev.destinationWaypoint !== params.destinationWaypoint) return false;
+
+  // Legacy route states won't have originWaypoint or fuelAtPlanTime — treat
+  // them as "unknown state" and reset the counter rather than punishing them.
+  if (prev.originWaypoint === undefined) return false;
+  if (prev.fuelAtPlanTime === undefined) return false;
+
+  if (prev.originWaypoint !== params.currentOriginWaypoint) return false;
+  if (prev.fuelAtPlanTime !== params.currentFuel) return false;
+
+  return true;
+}
+
+/**
+ * Compute the next replan-attempts counter given whether this replan is a
+ * "same-state" repeat (bump) or a legitimate new plan (reset to 1).
+ *
+ * Returns 1 on the first plan (previousAttempts undefined or 0) — the plan
+ * itself counts as attempt 1. Guard failures use `> maxReplanAttempts`, so a
+ * `maxReplanAttempts` of 5 gives 5 free plans before the 6th triggers a fail.
+ */
+export function computeNextReplanAttempts(
+  previousAttempts: number | undefined,
+  isSameState: boolean
+): number {
+  if (!isSameState) return 1;
+  return (previousAttempts ?? 0) + 1;
+}
