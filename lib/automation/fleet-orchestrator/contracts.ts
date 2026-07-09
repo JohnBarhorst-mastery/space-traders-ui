@@ -1,6 +1,8 @@
 import type { TickContext } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import { createApiClient } from "@/lib/api/client";
+import { getMutatingApiClient } from "@/lib/automation/tick-context";
 import { formatApiError } from "@/lib/api/error";
 import { getAutomatedShips, recordCreditEvent } from "@/lib/db/fleet";
 import { safeRevalidateTag } from "@/lib/cache/safe-revalidate-tag";
@@ -12,9 +14,18 @@ import {
   reconcileFromServer,
 } from "@/lib/automation/contract-state";
 import { listContractsByStatus } from "@/lib/db/contracts";
+import {
+  deleteContractIntent,
+  listContractIntents,
+  upsertContractIntent,
+} from "@/lib/db/contract-intents";
 import { evaluateContract } from "@/lib/automation/contracts/valuation";
 
-import { markContractSnapshotDirty, getContractSnapshotCache, setContractSnapshotCache } from "@/lib/automation/fleet-orchestrator/state";
+import {
+  markContractSnapshotDirty,
+  getContractSnapshotCache,
+  setContractSnapshotCache,
+} from "@/lib/automation/fleet-orchestrator/state";
 import type {
   ContractSnapshot,
   OutstandingContractTerm,
@@ -41,6 +52,10 @@ export function markContractCacheDirty(ctx: TickContext): void {
   ctx.onContractStateChanged?.();
 }
 
+/**
+ * Cached contract snapshot fetch. GET is allowed in Plan phases because it
+ * doesn't mutate server state — the cache prevents repeated fetches.
+ */
 export async function getContractsSnapshot(ctx: TickContext): Promise<ContractSnapshot> {
   const now = Date.now();
   const cache = getContractSnapshotCache();
@@ -107,9 +122,21 @@ export async function getOutstandingContractTermsBySymbol(
   return termsBySymbol;
 }
 
-export async function evaluateContracts(ctx: TickContext, ships: Ship[]): Promise<void> {
-  const client = createApiClient(ctx.token);
+// ─── Plan phase: planContractOps ──────────────────────────────────────────────
 
+/**
+ * Plan phase: read the contract snapshot, decide what to accept / reject /
+ * fulfill, and write intent rows to `contract_intents` for the Execute phase
+ * to POST.
+ *
+ * Pure planning — no API mutations. Reconciliation and rejection persistence
+ * are DB writes only (allowed in Plan). Actual accept/fulfill POSTs happen in
+ * `executeContractOps` on the same tick.
+ */
+export async function planContractOps(
+  ctx: TickContext,
+  ships: Ship[]
+): Promise<void> {
   let contracts: ContractSnapshot;
   try {
     contracts = await getContractsSnapshot(ctx);
@@ -121,8 +148,7 @@ export async function evaluateContracts(ctx: TickContext, ships: Ship[]): Promis
   }
 
   // Sync local `contract_state` rows to the server snapshot every tick that
-  // hits contract evaluation. Cheap DB operation, no API cost. This gives
-  // Phase 3+ consumers a durable, deadline-aware view without polling.
+  // hits contract evaluation. Cheap DB operation, no API cost.
   try {
     reconcileFromServer(contracts);
     markExpiredIfPastDeadline(Date.now());
@@ -132,20 +158,22 @@ export async function evaluateContracts(ctx: TickContext, ships: Ship[]): Promis
     });
   }
 
-  // Safety net: reap any accepted contracts whose delivery terms are already met
-  // but which never got a fulfill call (e.g. process crash between deliver and
-  // fulfill, historical deliveries prior to the fulfill-in-loop change, manual
-  // deliveries via the UI, etc.). Runs unconditionally — this is a bug fix.
-  await sweepFulfillableContracts(ctx, contracts);
+  // Queue fulfill intents for accepted-but-not-fulfilled contracts whose
+  // deliver terms are already met (e.g. process crash between deliver and
+  // fulfill, or manual UI deliveries).
+  for (const contract of contracts) {
+    if (contract.accepted && !contract.fulfilled && contractIsFullyDelivered(contract)) {
+      upsertContractIntent({
+        contractId: contract.id,
+        action: "FULFILL",
+      });
+    }
+  }
 
   const offeredContracts = contracts.filter((c) => !c.accepted && !c.fulfilled);
   if (offeredContracts.length === 0) return;
 
   // Phase 3 gate: smart accept requires both master toggle and autoAccept.
-  // When either is off we do not auto-accept — users still accept manually via
-  // the UI. This replaces the previous mineable-goods-based path entirely
-  // (mining was removed July 6; the old `shouldAcceptContract` heuristic no
-  // longer models reality).
   if (!shouldRunAutoAccept(ctx)) {
     return;
   }
@@ -157,15 +185,13 @@ export async function evaluateContracts(ctx: TickContext, ships: Ship[]): Promis
   const systemSymbol = firstAutomatedShip.nav.systemSymbol;
 
   // Skip contracts we have locally-recorded REJECTED — avoids re-evaluating
-  // the same contract on every tick. Rejected rows are cleared when the
-  // server withdraws the offer (see reconcileFromServer's orphan prune).
+  // the same contract on every tick.
   const rejectedIds = new Set(
     listContractsByStatus(["REJECTED"]).map((r) => r.contractId)
   );
   const evaluable = filterEvaluableOffered(offeredContracts, rejectedIds);
 
   for (const contract of evaluable) {
-
     const decision = evaluateContract(contract, ctx, systemSymbol);
 
     if (decision.kind === "REJECT") {
@@ -184,144 +210,194 @@ export async function evaluateContracts(ctx: TickContext, ships: Ship[]): Promis
       continue;
     }
 
-    const { data: acceptData, error: acceptError } = await client.POST(
-      "/my/contracts/{contractId}/accept",
-      { params: { path: { contractId: contract.id } } }
-    );
-
-    if (acceptError) {
-      orchestratorLogger.error("Failed to accept contract", {
-        contractId: contract.id,
-        message: formatApiError(acceptError),
-      });
-      continue;
-    }
-
-    markContractCacheDirty(ctx);
-    const acceptedContract = acceptData?.data.contract ?? contract;
-    const agentCreditsAfter = acceptData?.data.agent.credits;
-
     if (decision.kind === "ACCEPT_FOR_FULFILL") {
-      orchestratorLogger.info("Accepted contract (FULFILL)", {
+      upsertContractIntent({
         contractId: contract.id,
+        action: "ACCEPT",
+        strategy: "FULFILL",
         projectedNetProfit: decision.projectedNetProfit,
         projectedCost: decision.projectedCost,
-        onAcceptedCredits: contract.terms.payment.onAccepted,
       });
-      try {
-        recordAcceptState({
-          contract: acceptedContract,
-          strategy: "FULFILL",
-          projectedNetProfit: decision.projectedNetProfit,
-          projectedCost: decision.projectedCost,
-        });
-      } catch (err) {
-        orchestratorLogger.warn("Failed to persist local accept state", {
-          contractId: contract.id,
-          message: err instanceof Error ? err.message : String(err),
-        });
-      }
     } else {
       // ACCEPT_UPFRONT_ONLY — take upfront, let expire, no delivery attempt.
-      orchestratorLogger.info("Accepted contract (UPFRONT_ONLY)", {
+      upsertContractIntent({
         contractId: contract.id,
+        action: "ACCEPT",
+        strategy: "UPFRONT_ONLY",
+        projectedNetProfit: decision.onAcceptedCredits,
+        projectedCost: 0,
         onAcceptedCredits: decision.onAcceptedCredits,
-        expiresAt: new Date(decision.expiresAt).toISOString(),
+        expiresAt: decision.expiresAt,
       });
-      try {
-        recordAcceptState({
-          contract: acceptedContract,
-          strategy: "UPFRONT_ONLY",
-          projectedNetProfit: decision.onAcceptedCredits,
-          projectedCost: 0,
-        });
-      } catch (err) {
-        orchestratorLogger.warn("Failed to persist local accept state", {
-          contractId: contract.id,
-          message: err instanceof Error ? err.message : String(err),
-        });
-      }
-    }
-
-    // Observability: log the onAccepted upfront credit event. We use the
-    // "CONTRACT" sentinel for shipSymbol since no specific ship is
-    // attributable to a contract accept.
-    if (typeof agentCreditsAfter === "number") {
-      try {
-        recordCreditEvent({
-          resetDate: ctx.resetDate.toISOString(),
-          shipSymbol: "CONTRACT",
-          eventType: "CONTRACT",
-          creditDelta: contract.terms.payment.onAccepted,
-          creditsAfter: agentCreditsAfter,
-        });
-      } catch (err) {
-        orchestratorLogger.warn("Failed to record contract accept credit event", {
-          contractId: contract.id,
-          message: err instanceof Error ? err.message : String(err),
-        });
-      }
     }
   }
 }
 
+// ─── Execute phase: executeContractOps ───────────────────────────────────────
+
 /**
- * Finds accepted-but-not-fulfilled contracts whose deliver terms are all satisfied
- * and POSTs /my/contracts/{id}/fulfill for each. Safe to call repeatedly; the
- * server rejects re-fulfillment with an error which we log at warn.
+ * Execute phase: read pending contract intents written by `planContractOps`,
+ * perform accept/fulfill POSTs, persist outcomes, and clear intents.
  *
- * This exists because deliveries and fulfillment are separate API calls; this
- * function catches any drift between them (e.g. a crash between the two, or
- * historical deliveries made before auto-fulfill was wired into the loop).
+ * On success: DELETE the intent row.
+ * On failure: LOG and leave the row for retry on the next tick.
  */
-export async function sweepFulfillableContracts(
-  ctx: TickContext,
-  contracts: ContractSnapshot
-): Promise<void> {
-  const fulfillable = contracts.filter(
-    (c) => c.accepted && !c.fulfilled && contractIsFullyDelivered(c)
-  );
-  if (fulfillable.length === 0) return;
+export async function executeContractOps(ctx: ExecuteContext): Promise<void> {
+  const intents = listContractIntents();
+  if (intents.length === 0) return;
 
-  const client = createApiClient(ctx.token);
+  const client = getMutatingApiClient(ctx);
+  const contracts = await getContractsSnapshot(ctx);
+  const contractsById = new Map(contracts.map((c) => [c.id, c]));
 
-  for (const contract of fulfillable) {
-    const { data, error } = await client.POST(
-      "/my/contracts/{contractId}/fulfill",
-      { params: { path: { contractId: contract.id } } }
-    );
-
-    if (error) {
-      orchestratorLogger.warn("Sweep fulfill failed", {
-        contractId: contract.id,
-        message: formatApiError(error),
-      });
+  for (const intent of intents) {
+    const contract = contractsById.get(intent.contractId);
+    if (!contract) {
+      // Contract disappeared from snapshot (may have been withdrawn or cache
+      // is stale). Drop the intent — we'll re-plan on the next tick.
+      deleteContractIntent(intent.contractId);
       continue;
     }
 
-    const onFulfilledCredits =
-      data?.data.contract.terms.payment.onFulfilled ?? 0;
-    orchestratorLogger.info("Sweep fulfilled contract", {
-      contractId: contract.id,
-      onFulfilledCredits,
-    });
-
-    // Mirror to local state so downstream consumers see FULFILLED immediately.
-    if (data?.data.contract) {
-      try {
-        recordFulfillState(data.data.contract);
-      } catch (err) {
-        orchestratorLogger.warn("Failed to persist local fulfill state (sweep)", {
-          contractId: contract.id,
-          message: err instanceof Error ? err.message : String(err),
-        });
-      }
+    if (intent.action === "ACCEPT") {
+      await executeAccept(ctx, client, contract, intent);
+    } else {
+      await executeFulfill(ctx, client, contract);
     }
-
-    markContractCacheDirty(ctx);
-    safeRevalidateTag("my-contracts");
-    safeRevalidateTag("my-agent");
   }
+}
+
+async function executeAccept(
+  ctx: ExecuteContext,
+  client: ReturnType<typeof createApiClient>,
+  contract: ContractSnapshot[number],
+  intent: import("@/lib/db/contract-intents").ContractIntent
+): Promise<void> {
+  const { data: acceptData, error: acceptError } = await client.POST(
+    "/my/contracts/{contractId}/accept",
+    { params: { path: { contractId: contract.id } } }
+  );
+
+  if (acceptError) {
+    orchestratorLogger.error("Failed to accept contract", {
+      contractId: contract.id,
+      message: formatApiError(acceptError),
+    });
+    return;
+  }
+
+  markContractCacheDirty(ctx);
+  const acceptedContract = acceptData?.data.contract ?? contract;
+  const agentCreditsAfter = acceptData?.data.agent.credits;
+
+  const strategy = intent.strategy ?? "FULFILL";
+
+  if (strategy === "FULFILL") {
+    orchestratorLogger.info("Accepted contract (FULFILL)", {
+      contractId: contract.id,
+      projectedNetProfit: intent.projectedNetProfit,
+      projectedCost: intent.projectedCost,
+      onAcceptedCredits: contract.terms.payment.onAccepted,
+    });
+    try {
+      recordAcceptState({
+        contract: acceptedContract,
+        strategy: "FULFILL",
+        projectedNetProfit: intent.projectedNetProfit ?? 0,
+        projectedCost: intent.projectedCost ?? 0,
+      });
+    } catch (err) {
+      orchestratorLogger.warn("Failed to persist local accept state", {
+        contractId: contract.id,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  } else {
+    orchestratorLogger.info("Accepted contract (UPFRONT_ONLY)", {
+      contractId: contract.id,
+      onAcceptedCredits: intent.onAcceptedCredits,
+      expiresAt: intent.expiresAt
+        ? new Date(intent.expiresAt).toISOString()
+        : undefined,
+    });
+    try {
+      recordAcceptState({
+        contract: acceptedContract,
+        strategy: "UPFRONT_ONLY",
+        projectedNetProfit: intent.projectedNetProfit ?? 0,
+        projectedCost: intent.projectedCost ?? 0,
+      });
+    } catch (err) {
+      orchestratorLogger.warn("Failed to persist local accept state", {
+        contractId: contract.id,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  // Observability: log the onAccepted upfront credit event.
+  if (typeof agentCreditsAfter === "number") {
+    try {
+      recordCreditEvent({
+        resetDate: ctx.resetDate.toISOString(),
+        shipSymbol: "CONTRACT",
+        eventType: "CONTRACT",
+        creditDelta: contract.terms.payment.onAccepted,
+        creditsAfter: agentCreditsAfter,
+      });
+    } catch (err) {
+      orchestratorLogger.warn("Failed to record contract accept credit event", {
+        contractId: contract.id,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  deleteContractIntent(intent.contractId);
+}
+
+async function executeFulfill(
+  ctx: ExecuteContext,
+  client: ReturnType<typeof createApiClient>,
+  contract: ContractSnapshot[number]
+): Promise<void> {
+  const { data, error } = await client.POST(
+    "/my/contracts/{contractId}/fulfill",
+    { params: { path: { contractId: contract.id } } }
+  );
+
+  if (error) {
+    orchestratorLogger.warn("Sweep fulfill failed", {
+      contractId: contract.id,
+      message: formatApiError(error),
+    });
+    return;
+  }
+
+  const onFulfilledCredits =
+    data?.data.contract.terms.payment.onFulfilled ?? 0;
+  orchestratorLogger.info("Sweep fulfilled contract", {
+    contractId: contract.id,
+    onFulfilledCredits,
+  });
+
+  // Mirror to local state so downstream consumers see FULFILLED immediately.
+  if (data?.data.contract) {
+    try {
+      recordFulfillState(data.data.contract);
+    } catch (err) {
+      orchestratorLogger.warn("Failed to persist local fulfill state (sweep)", {
+        contractId: contract.id,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  markContractCacheDirty(ctx);
+  safeRevalidateTag("my-contracts");
+  safeRevalidateTag("my-agent");
+
+  deleteContractIntent(contract.id);
 }
 
 /**

@@ -114,7 +114,7 @@ function estimatePurchaseCost(enriched: EnrichedTradeRoute): number {
  * The COMMAND ship is included as a trader when it has no higher-priority
  * task pending (purchase, pricing data, etc.).
  */
-export function assignTradeRoutes(params: {
+export async function assignTradeRoutes(params: {
   ctx: TickContext;
   ships: Ship[];
   waypoints: Waypoint[];
@@ -129,7 +129,7 @@ export function assignTradeRoutes(params: {
    * preventing more simultaneous BUYs than available capital can support.
    */
   creditBudget: { remaining: number };
-}): void {
+}): Promise<void> {
   const {
     ctx,
     waypoints,
@@ -158,7 +158,18 @@ export function assignTradeRoutes(params: {
     resetDate: ctx.resetDate,
   });
 
-  for (const ship of idleTraderShips) {
+  for (const [shipIndex, ship] of idleTraderShips.entries()) {
+    // Cooperative yield to the Node event loop between ships. `rankTradeRoutes`
+    // is expensive (~784 planner calls per invocation in a 28-market system);
+    // ranking many idle ships back-to-back in a single tick — e.g. after a
+    // full-fleet rescue — can pin the CPU for minutes and starve incoming UI
+    // requests. See `.opencode/plans/route-planner-refactor.md`.
+    //
+    // The first iteration doesn't yield (it already runs post-tick-boundary).
+    if (shipIndex > 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+
     // The COMMAND ship may carry a mining laser from early-game but should
     // still trade as its fallback. Weaponry check is bypassed for COMMAND.
     const isCommandShip = getShipRoleRow(ship.symbol)?.role === "COMMAND";

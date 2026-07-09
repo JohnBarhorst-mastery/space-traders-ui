@@ -3,9 +3,10 @@ import { createAutomationLogger } from "@/lib/automation/logger";
 import type {
   FleetTask,
   RefuelTaskMeta,
-  TickContext,
   TickResult,
 } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
+import { getMutatingApiClient } from "@/lib/automation/tick-context";
 import { getServerResetDate } from "@/lib/api/queries/server-status";
 import { recordCreditEvent } from "@/lib/db/fleet";
 import { updateFleetTaskMetadata } from "@/lib/db/fleet";
@@ -26,11 +27,11 @@ const tickShipLogger = createAutomationLogger("tickShip");
 export async function tickRefuel(params: {
   ship: Ship;
   task: FleetTask;
-  ctx: TickContext;
+  ctx: ExecuteContext;
 }): Promise<TickResult> {
   const { ship, task, ctx } = params;
   const meta = JSON.parse(task.metadata) as RefuelTaskMeta;
-  const client = createApiClient(ctx.token);
+  const client = getMutatingApiClient(ctx);
   const { symbol: shipSymbol } = ship;
 
   // REFUEL travel goes through `executeTaskRouteStep`. Dijkstra finds a
@@ -101,6 +102,29 @@ async function performRefuel(params: {
     taskId,
     metaBeforeCompletion,
   } = params;
+
+  // Short-circuit when the tank is already full. The route planner can insert
+  // REFUEL_STOP legs mid-route, so a ship can arrive at `meta.targetWaypoint`
+  // already at capacity. Without this guard, both refuel API calls below fail
+  // with error 4217 ("ship fuel tank is already full") → the task is marked
+  // FAILED → failure tracking gets an unrelated REFUEL:4217 key that pollutes
+  // the SELL:MEDICINE backoff. Treat "already full" as trivially complete.
+  if (ship.fuel.capacity > 0 && ship.fuel.current >= ship.fuel.capacity) {
+    if (ship.nav.flightMode !== "CRUISE") {
+      await client.PATCH("/my/ships/{shipSymbol}/nav", {
+        params: { path: { shipSymbol } },
+        body: { flightMode: "CRUISE" },
+      });
+    }
+    if (metaBeforeCompletion.routeState) {
+      const cleared: RefuelTaskMeta = {
+        ...metaBeforeCompletion,
+        routeState: undefined,
+      };
+      updateFleetTaskMetadata(taskId, cleared);
+    }
+    return "complete";
+  }
 
   const { error: cargoRefuelErr } = await client.POST(
     "/my/ships/{shipSymbol}/refuel",

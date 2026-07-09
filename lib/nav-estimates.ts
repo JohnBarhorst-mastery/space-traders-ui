@@ -47,7 +47,14 @@ export function calcFuelCost(dist: number, mode: ShipNavFlightMode): number {
 // Returns seconds.
 // Formula: round(round(max(1, dist)) * (multiplier / engineSpeed) + 15)
 
-const TRAVEL_MULTIPLIERS: Record<ShipNavFlightMode, number> = {
+/**
+ * Per-mode travel-time coefficient. Multiplied by `distance / engineSpeed`
+ * to produce raw travel seconds before the per-hop `+15` overhead is added.
+ *
+ * Exported so route-planner heuristics (A*) can build admissible lower
+ * bounds without going through the rounded `calcTravelTime` output.
+ */
+export const TRAVEL_MULTIPLIERS: Record<ShipNavFlightMode, number> = {
   CRUISE: 25,
   DRIFT: 250,
   BURN: 12.5,

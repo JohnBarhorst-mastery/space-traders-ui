@@ -5,6 +5,7 @@ import type {
   ShipRole,
   AcquirePricingDataTaskMeta,
 } from "@/lib/automation/types";
+import { makeExecuteContext } from "@/lib/automation/tick-context";
 import {
   IDLE_ESCALATE_TICKS,
   IDLE_ESCALATE_TICKS_SPECIALIZED,
@@ -51,7 +52,8 @@ import {
   tickShips as tickShipsFlow,
 } from "@/lib/automation/fleet-orchestrator/tick-ships";
 import {
-  evaluateContracts as evaluateContractsFlow,
+  executeContractOps as executeContractOpsFlow,
+  planContractOps as planContractOpsFlow,
   getOutstandingContractTermsBySymbol as getOutstandingContractTermsBySymbolFlow,
 } from "@/lib/automation/fleet-orchestrator/contracts";
 import {
@@ -75,7 +77,6 @@ import {
   logFuelSourceInventory,
   summarizeFuelSourceInventory,
 } from "@/lib/automation/routing/diagnostics";
-import { createApiClient } from "@/lib/api/client";
 import {
   isExpansionReady,
   tryLaunchExpansion,
@@ -114,16 +115,35 @@ const CONTRACT_EVAL_INTERVAL = 20;
 /**
  * Orchestrates the entire automated fleet for one tick.
  *
- * Called once per automation loop iteration with the live snapshot of all ships.
- * Does NOT perform API calls itself — that is the ship state machine's job.
- * All decisions are stored in SQLite and executed by tickShip() on the next pass.
+ * Called once per automation loop iteration with the top-of-tick snapshot
+ * (built in `automation-loop.ts`). The orchestrator enforces a strict
+ * **Snapshot → Plan → Execute** discipline:
  *
- * Order of operations per tick:
- *   1. checkMaintenance  — preempt tasks if fuel/condition thresholds are breached
- *   2. tickShips         — advance each assigned ship task one step
- *   3. tryPurchaseNextShip — command priority for fleet expansion
- *   4. assignIdleShips   — hand out new tasks to ships with no current work
- *   5. evaluateContracts — periodically accept profitable offered contracts
+ *   - **Plan phases** read `ctx.snapshot.ships` / `ctx.snapshot.agent` and
+ *     write DB task assignments. They MUST NOT make API mutations.
+ *   - **Execute phases** (`tickShips`, `executeContractOps`) receive an
+ *     `ExecuteContext` and are the only phases allowed to POST/PATCH/DELETE.
+ *
+ * Ships that become idle during Execute are NOT reassigned in the same tick —
+ * they wait for the next tick's fresh snapshot. See
+ * `.opencode/plans/phase-separated-tick-refactor.md`.
+ *
+ * Order of operations per tick (both `growthTick` and `bootstrapTick`):
+ *   Plan:
+ *     - prewarmWaypointCaches
+ *     - emitRoutingDiagnostics
+ *     - electCommandShip
+ *     - detectPhase
+ *     - checkMaintenance
+ *     - deployProbes
+ *     - assignIdleShips  (uses `snapshot.topOfTickBusyShips`)
+ *     - tryPurchaseNextShip
+ *     - tryLaunchConstruction (optional; expansion-gated)
+ *     - assignTradeRoutes
+ *     - tryLaunchExpansion (optional; expansion-gated)
+ *   Execute:
+ *     - tickShips
+ *     - evaluateContracts (every N ticks; will split in Phase 2 refactor)
  */
 export class FleetOrchestrator {
   constructor(private ctx: TickContext) {}
@@ -276,55 +296,44 @@ export class FleetOrchestrator {
     automatedSymbols: Set<string>,
     commandShip: Ship | null
   ): Promise<void> {
+    // ── PLAN phase ─────────────────────────────────────────────────────────
+    //
+    // All decision-making runs against the top-of-tick snapshot. Every phase
+    // here reads from `this.ctx.snapshot` / DB and writes DB task assignments
+    // only. No API mutations happen in Plan.
+    //
+    // `tryPurchaseNextShip` used to run AFTER `tickShips` and needed a
+    // `purchaseCompletedThisTick` flag to avoid double-purchasing before the
+    // new ship appeared in the fleet list. Under the new discipline it runs
+    // in Plan (before any execution) and always sees pre-execution state, so
+    // no such flag is needed.
     await this.checkMaintenance(ships);
-    const { purchaseCompletedThisTick } = await this.tickShips(ships);
-    // Skip purchase evaluation on any tick where a purchase just completed.
-    // This prevents the stationed probe from being immediately re-assigned a
-    // second PURCHASE task before the new ship appears in the fleet list or its
-    // probe_assignments row is written — which would cause the credit floor
-    // check to run against a stale balance and trigger an unintended purchase.
-    if (!purchaseCompletedThisTick) {
-      await this.tryPurchaseNextShip(
-        ships,
-        automatedSymbols,
-        commandShip,
-        "GROWTH"
-      );
-    }
-
-    // Deploy probes to uncovered markets.
     this.deployProbes(ships);
-
     await this.assignIdleShips(ships);
+    await this.tryPurchaseNextShip(ships, automatedSymbols, commandShip, "GROWTH");
 
     // If expansion is enabled and the jump gate is under construction, try to
-    // assign COMMAND to supply construction materials. This runs before trade
+    // assign COMMAND to supply construction materials. Runs before trade
     // assignment so COMMAND is pulled off TRADE when materials are affordable.
-    if (commandShip && this.ctx.settings.expansion.enabled) {
-      const launched = await tryLaunchConstruction({
-        ctx: this.ctx,
-        ships,
-        automatedSymbols,
-        commandShip,
-      });
-      if (launched) {
-        // COMMAND was assigned construction — skip further assignment this tick.
-        await this.assignTradeRoutes(ships, automatedSymbols);
-        const evalTickCounter = incrementEvalTickCounter();
-        if (evalTickCounter % CONTRACT_EVAL_INTERVAL === 0) {
-          await this.evaluateContracts(ships);
-        }
-        return;
-      }
-    }
+    const constructionLaunched =
+      commandShip && this.ctx.settings.expansion.enabled
+        ? await tryLaunchConstruction({
+            ctx: this.ctx,
+            ships,
+            automatedSymbols,
+            commandShip,
+          })
+        : false;
 
     // Assign trade routes to idle TRADER-eligible ships.
     await this.assignTradeRoutes(ships, automatedSymbols);
 
     // Check expansion trigger: if enough SHUTTLEs are trading and expansion is
-    // enabled, launch COMMAND on an ESTABLISH_SYSTEM mission. Skip if COMMAND
-    // is actively constructing the jump gate.
+    // enabled, launch COMMAND on an ESTABLISH_SYSTEM mission. Skipped when
+    // construction just launched (COMMAND is unavailable) or when COMMAND is
+    // already constructing the jump gate.
     if (
+      !constructionLaunched &&
       commandShip &&
       isExpansionReady(this.ctx, ships, automatedSymbols) &&
       !commandIsAlreadyConstructing(ships, automatedSymbols)
@@ -337,10 +346,23 @@ export class FleetOrchestrator {
       });
     }
 
+    // Contract Plan half — decide which contracts to accept/fulfill.
+    // Runs every N ticks (contracts change slowly).
     const evalTickCounter = incrementEvalTickCounter();
     if (evalTickCounter % CONTRACT_EVAL_INTERVAL === 0) {
-      await this.evaluateContracts(ships);
+      await this.planContractOps(ships);
     }
+
+    // ── EXECUTE phase ──────────────────────────────────────────────────────
+    //
+    // API mutations happen here. `tickShips` receives an `ExecuteContext` so
+    // the type system enforces that downstream helpers requiring mutation
+    // capability can only be reached from this phase.
+    await this.tickShips(ships);
+
+    // Contract Execute half — read intents queued above (or from previous
+    // Plan ticks) and perform the accept/fulfill POSTs.
+    await this.executeContractOps();
   }
 
   private async bootstrapTick(
@@ -348,33 +370,20 @@ export class FleetOrchestrator {
     automatedSymbols: Set<string>,
     commandShip: Ship | null
   ): Promise<void> {
-    // Bootstrap aggressively evaluates contracts each tick.
-    await this.evaluateContracts(ships);
-
-    // Deploy probes to uncovered markets/shipyards as permanent sentinels.
-    this.deployProbes(ships);
-
-    // Normal maintenance + task progression.
+    // ── PLAN phase ─────────────────────────────────────────────────────────
     await this.checkMaintenance(ships);
-    const { purchaseCompletedThisTick } = await this.tickShips(ships);
-
-    // Skip purchase evaluation on any tick where a purchase just completed.
-    // Same reasoning as growthTick — prevents immediate re-assignment before
-    // the new ship is visible in the fleet list or probe_assignments.
-    if (!purchaseCompletedThisTick) {
-      // Use the command frigate to expand the fleet whenever affordable.
-      await this.tryPurchaseNextShip(
-        ships,
-        automatedSymbols,
-        commandShip,
-        "BOOTSTRAP"
-      );
-    }
-
+    this.deployProbes(ships);
     await this.assignIdleShips(ships);
-
-    // Assign trade routes to idle TRADER-eligible ships.
+    await this.tryPurchaseNextShip(ships, automatedSymbols, commandShip, "BOOTSTRAP");
     await this.assignTradeRoutes(ships, automatedSymbols);
+
+    // Bootstrap aggressively evaluates contracts each tick (not gated by
+    // CONTRACT_EVAL_INTERVAL). Plan half runs before Execute.
+    await this.planContractOps(ships);
+
+    // ── EXECUTE phase ──────────────────────────────────────────────────────
+    await this.tickShips(ships);
+    await this.executeContractOps();
   }
 
   private async tryPurchaseNextShip(
@@ -478,17 +487,13 @@ export class FleetOrchestrator {
       }
     }
 
-    // Fetch current credit balance once to budget route assignments for this tick.
-    // Shared across all systems so home + secondary assignments don't double-spend.
-    // If the fetch fails, allow all assignments (best-effort — the BUY-time check
-    // still enforces the floor at execution time).
-    const client = createApiClient(this.ctx.token);
-    const { data: agentData } = await client.GET("/my/agent");
+    // Credit budget for trade route assignments this tick — comes from the
+    // top-of-tick snapshot. Shared across all systems so home + secondary
+    // assignments don't double-spend. The BUY-time check inside `tickTrade`
+    // still enforces the floor at execution time as a mid-execute safety.
     const creditFloor = this.ctx.settings.credits.tradeCreditFloor;
     const creditBudget = {
-      remaining: agentData
-        ? Math.max(0, agentData.data.credits - creditFloor)
-        : Number.MAX_SAFE_INTEGER,
+      remaining: Math.max(0, this.ctx.snapshot.agent.credits - creditFloor),
     };
 
     // Run trade assignment for home system + all established secondary systems
@@ -532,7 +537,7 @@ export class FleetOrchestrator {
       // Respect per-system cap: only assign up to slotsRemaining ships
       const idleTraderShips = allIdleTraderShips.slice(0, slotsRemaining);
 
-      assignTradeRoutes({
+      await assignTradeRoutes({
         ctx: { ...this.ctx, settings: effectiveSettings },
         ships,
         waypoints,
@@ -547,15 +552,18 @@ export class FleetOrchestrator {
   // ─── tickShips ─────────────────────────────────────────────────────────────
 
   /**
-   * Advance each automated ship's active task by one step.
+   * Advance each automated ship's active task by one step. **Execute phase** —
+   * receives an `ExecuteContext` so downstream API-mutating helpers can be
+   * reached.
    *
    * 'complete' → mark task COMPLETE, clear ship's currentTaskId
    * 'failed'   → mark task FAILED, clear ship's currentTaskId (assignIdleShips
-   *               will reassign next tick after seeing the ship is idle)
+   *               will reassign next tick after seeing the ship is idle in the
+   *               next fresh snapshot)
    * 'continue' → transition ASSIGNED → IN_PROGRESS on first tick; otherwise no-op
    */
-  private async tickShips(ships: Ship[]): Promise<import("./tick-ships").TickShipsResult> {
-    return tickShipsFlow(this.ctx, ships);
+  private async tickShips(ships: Ship[]): Promise<void> {
+    await tickShipsFlow(makeExecuteContext(this.ctx), ships);
   }
 
   // ─── assignIdleShips ───────────────────────────────────────────────────────
@@ -572,12 +580,22 @@ export class FleetOrchestrator {
     const automatedSymbols = new Set(getAutomatedShips());
     const contractTermsBySymbol = await this.getOutstandingContractTermsBySymbol();
 
+    let processedShipIndex = 0;
     for (const ship of ships) {
       if (!automatedSymbols.has(ship.symbol)) continue;
 
       const roleRow = getShipRoleRow(ship.symbol);
       // Use loose inequality so both null and undefined are treated as "no task".
       if (roleRow?.currentTaskId != null) continue;
+
+      // Cooperative yield between ships that actually get processed. Sell/jettison
+      // decisions call `getBestNetSellMarketForCargo`, which runs ~56 planner
+      // calls per candidate market — enough to matter when many ships are idle at
+      // once. See `.opencode/plans/route-planner-refactor.md`.
+      if (processedShipIndex > 0) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      processedShipIndex++;
 
       const localContractTermsBySymbol = this.buildLocalContractTermsForShip(
         ship,
@@ -886,15 +904,21 @@ export class FleetOrchestrator {
   // ─── evaluateContracts ─────────────────────────────────────────────────────
 
   /**
-   * Fetch offered contracts and accept any that are more profitable than
-   * free-market selling of the required goods.
+   * Plan half: fetch offered contracts, decide which to accept/reject, queue
+   * fulfill intents for accepted-but-not-yet-fulfilled contracts. No API
+   * mutations — those happen in `executeContractOps`.
    *
-   * V1 behaviour: accepts profitable contracts only.
-   * Contract-targeted MINE tasks are a v2 concern.
-   *
-   * Runs once every CONTRACT_EVAL_INTERVAL ticks.
+   * Runs every N ticks in growth, every tick in bootstrap.
    */
-  private async evaluateContracts(ships: Ship[]): Promise<void> {
-    await evaluateContractsFlow(this.ctx, ships);
+  private async planContractOps(ships: Ship[]): Promise<void> {
+    await planContractOpsFlow(this.ctx, ships);
+  }
+
+  /**
+   * Execute half: read pending contract intents queued by `planContractOps`,
+   * perform accept/fulfill POSTs, persist outcomes, clear intents.
+   */
+  private async executeContractOps(): Promise<void> {
+    await executeContractOpsFlow(makeExecuteContext(this.ctx));
   }
 }

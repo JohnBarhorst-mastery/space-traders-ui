@@ -532,19 +532,22 @@ export interface ShipRoleRow {
 // ─── Orchestrator context ─────────────────────────────────────────────────────
 
 /**
- * Immutable context passed into every orchestrator and state-machine tick.
- * Constructed once per loop iteration and threaded through all calls.
+ * @deprecated Use `PlanContext` or `ExecuteContext` from
+ * `@/lib/automation/tick-context` instead. Kept as a transitional alias while
+ * the phase-separated tick architecture rolls out.
+ *
+ * See `.opencode/plans/phase-separated-tick-refactor.md` for background.
+ *
+ * `TickContext` is currently aliased to `PlanContext`, which means:
+ * - Existing code that reads `ctx.token`, `ctx.resetDate`, `ctx.settings`
+ *   continues to work unchanged
+ * - Existing code that performs API mutations still compiles at the call site,
+ *   BUT any new function should explicitly declare `PlanContext` or
+ *   `ExecuteContext` per the mutation-vs-read intent
+ * - Once every automation module is migrated to the split contexts, this alias
+ *   will be removed
  */
-export interface TickContext {
-  /** Bearer token for the SpaceTraders API. */
-  token: string;
-  /** Post-reset date used to reject stale SQLite cache entries. */
-  resetDate: Date;
-  /** Automation settings loaded once per tick. */
-  settings: AutomationSettings;
-  /** Optional callback for event-driven contract-cache invalidation. */
-  onContractStateChanged?: () => void;
-}
+export type TickContext = import("@/lib/automation/tick-context").PlanContext;
 
 // ─── State machine tick result ────────────────────────────────────────────────
 

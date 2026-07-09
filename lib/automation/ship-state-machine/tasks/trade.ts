@@ -10,9 +10,10 @@ import type {
   TradeLeg,
   TradeGoodAction,
   TradeTaskMeta,
-  TickContext,
   TickResult,
 } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
+import { getMutatingApiClient } from "@/lib/automation/tick-context";
 import { getLatestMarketSnapshot } from "@/lib/db/market";
 import { saveMarketSnapshot } from "@/lib/db/market";
 import { recordCreditEvent, updateFleetTaskMetadata, updateNextTickAt } from "@/lib/db/fleet";
@@ -104,7 +105,7 @@ function nextPendingSellAction(leg: TradeLeg, ship: Ship): TradeGoodAction | nul
 async function refuelAtCurrentWaypoint(params: {
   ship: Ship;
   client: ReturnType<typeof createApiClient>;
-  ctx: TickContext;
+  ctx: ExecuteContext;
   shipSymbol: string;
   taskId: number;
 }): Promise<"continue" | null> {
@@ -173,7 +174,7 @@ async function refuelAtCurrentWaypoint(params: {
 export async function tickTrade(params: {
   ship: Ship;
   task: FleetTask;
-  ctx: TickContext;
+  ctx: ExecuteContext;
 }): Promise<TickResult> {
   const result = await _tickTrade(params);
   if (result === "complete") {
@@ -181,7 +182,7 @@ export async function tickTrade(params: {
     if (ship.nav.flightMode !== "CRUISE") {
       // A prior DRIFT-bootstrap trade or refuel task may have left the ship in
       // DRIFT mode. Restore CRUISE here so the next task doesn't inherit it.
-      const client = createApiClient(ctx.token);
+      const client = getMutatingApiClient(ctx);
       await client.PATCH("/my/ships/{shipSymbol}/nav", {
         params: { path: { shipSymbol: ship.symbol } },
         body: { flightMode: "CRUISE" },
@@ -199,11 +200,11 @@ export async function tickTrade(params: {
 async function _tickTrade(params: {
   ship: Ship;
   task: FleetTask;
-  ctx: TickContext;
+  ctx: ExecuteContext;
 }): Promise<TickResult> {
   const { ship, task, ctx } = params;
   const meta = JSON.parse(task.metadata) as TradeTaskMeta;
-  const client = createApiClient(ctx.token);
+  const client = getMutatingApiClient(ctx);
   const { symbol: shipSymbol } = ship;
 
   // ── Guard: no legs left ────────────────────────────────────────────────────
@@ -374,7 +375,7 @@ async function executeBuyAction(params: {
   meta: TradeTaskMeta;
   action: TradeGoodAction;
   client: ReturnType<typeof createApiClient>;
-  ctx: TickContext;
+  ctx: ExecuteContext;
   shipSymbol: string;
 }): Promise<TickResult> {
   const { ship, task, meta, action, client, ctx, shipSymbol } = params;
@@ -468,7 +469,7 @@ async function executeBuyOrder(params: {
   meta: TradeTaskMeta;
   action: TradeGoodAction;
   client: ReturnType<typeof createApiClient>;
-  ctx: TickContext;
+  ctx: ExecuteContext;
   shipSymbol: string;
   /** Live (or estimated) purchase price per unit — used for credit affordability checks. */
   unitPrice: number;
@@ -743,7 +744,7 @@ async function executeSellAction(params: {
   meta: TradeTaskMeta;
   action: TradeGoodAction;
   client: ReturnType<typeof createApiClient>;
-  ctx: TickContext;
+  ctx: ExecuteContext;
   shipSymbol: string;
 }): Promise<TickResult> {
   const { ship, task, meta, action, client, ctx, shipSymbol } = params;
@@ -860,7 +861,7 @@ async function handleUnsellableGood(params: {
   task: FleetTask;
   meta: TradeTaskMeta;
   action: TradeGoodAction;
-  ctx: TickContext;
+  ctx: ExecuteContext;
   shipSymbol: string;
   units: number;
 }): Promise<TickResult> {

@@ -11,7 +11,6 @@ import {
   getBestNetSellMarketForCargo,
   getKnownSellMarketsForSymbol,
   getNearestReachableFuelSource,
-  isWaypointReachableWithCurrentFuel,
 } from "@/lib/automation/market-intelligence";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import {
@@ -125,36 +124,35 @@ export async function createAndAssignSellTask(
     });
 
     if (match) {
-      // getBestNetSellMarketForCargo doesn't strictly enforce current-fuel
-      // reachability on the legacy path (only under the unified planner).
-      // Belt-and-braces: only use this market if we can actually reach it
-      // with current fuel; otherwise fall through to the recovery ladder
-      // below (JETTISON / REFUEL / backoff).
-      const waypoints =
-        getCachedSystemWaypoints(ship.nav.systemSymbol, deps.ctx.resetDate) ?? [];
-      const wp = waypoints.find((w) => w.symbol === match.waypointSymbol);
-      const reachable = wp
-        ? isWaypointReachableWithCurrentFuel(ship, wp)
-        : false;
+      // Trust the route planner. `getBestNetSellMarketForCargo` uses A* with
+      // full multi-hop routing that already accounts for the ship's origin
+      // being a fuel source (starts planning with full tank if at a CONFIRMED
+      // or PLAUSIBLE fuel source) and rejects any route that requires DRIFT.
+      //
+      // The old belt-and-braces `isWaypointReachableWithCurrentFuel` check
+      // was a single-hop straight-line estimate against stale
+      // `ship.fuel.current` that could reject valid multi-hop CRUISE routes,
+      // causing the REFUEL recovery loop diagnosed in
+      // `.opencode/plans/refuel-recovery-loop-diagnosis.md`. Removed as part
+      // of the phase-separated tick refactor — Plan phases now decide on the
+      // basis of the route planner alone, and Execute phases (`tickShips`)
+      // are the only place fresh state matters.
+      const snapshot = getLatestMarketSnapshot(
+        match.waypointSymbol,
+        deps.ctx.resetDate
+      );
+      acceptedAtBestMarket = tradeSymbols.filter((sym) =>
+        snapshot?.tradeGoods?.some(
+          (g) =>
+            g.symbol === sym &&
+            (g.type === "IMPORT" || g.type === "EXCHANGE")
+        )
+      );
 
-      if (reachable) {
-        const snapshot = getLatestMarketSnapshot(
-          match.waypointSymbol,
-          deps.ctx.resetDate
-        );
-        acceptedAtBestMarket = tradeSymbols.filter((sym) =>
-          snapshot?.tradeGoods?.some(
-            (g) =>
-              g.symbol === sym &&
-              (g.type === "IMPORT" || g.type === "EXCHANGE")
-          )
-        );
-
-        // Guard: refuse to point the task at a market that accepts none of
-        // the cargo. Falls through to the recovery ladder.
-        if (acceptedAtBestMarket.length > 0) {
-          bestMarket = match.waypointSymbol;
-        }
+      // Guard: refuse to point the task at a market that accepts none of
+      // the cargo. Falls through to the recovery ladder.
+      if (acceptedAtBestMarket.length > 0) {
+        bestMarket = match.waypointSymbol;
       }
     }
   }

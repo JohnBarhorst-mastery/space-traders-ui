@@ -1,4 +1,5 @@
-import type { TickContext, FleetTaskMeta } from "@/lib/automation/types";
+import type { FleetTaskMeta } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import { tickShip } from "@/lib/automation/ship-state-machine";
 import {
@@ -23,14 +24,19 @@ import type { Ship } from "@/lib/automation/fleet-orchestrator/types";
 
 const orchestratorLogger = createAutomationLogger("orchestrator");
 
-export interface TickShipsResult {
-  /** True when at least one PURCHASE task completed during this tick's ship processing. */
-  purchaseCompletedThisTick: boolean;
-}
-
-export async function tickShips(ctx: TickContext, ships: Ship[]): Promise<TickShipsResult> {
+/**
+ * Execute phase: advance each automated ship's task by one step.
+ *
+ * Receives an `ExecuteContext` — the type-level marker that gates API
+ * mutations. Downstream helpers (task handlers, navigation shared, etc.)
+ * that need to POST/PATCH/DELETE receive the same context and are only
+ * reachable from this call path.
+ */
+export async function tickShips(
+  ctx: ExecuteContext,
+  ships: Ship[]
+): Promise<void> {
   const automatedSymbols = new Set(getAutomatedShips());
-  let purchaseCompletedThisTick = false;
 
   for (const ship of ships) {
     if (!automatedSymbols.has(ship.symbol)) continue;
@@ -72,9 +78,6 @@ export async function tickShips(ctx: TickContext, ships: Ship[]): Promise<TickSh
         // toward saturation checks on subsequent ticks.
         if (task.type === "SCRAP") {
           deleteProbeAssignment(ship.symbol);
-        }
-        if (task.type === "PURCHASE") {
-          purchaseCompletedThisTick = true;
         }
         orchestratorLogger.info("Completed task", {
           shipSymbol: ship.symbol,
@@ -138,6 +141,4 @@ export async function tickShips(ctx: TickContext, ships: Ship[]): Promise<TickSh
       upsertShipRole(ship.symbol, { currentTaskId: null });
     }
   }
-
-  return { purchaseCompletedThisTick };
 }

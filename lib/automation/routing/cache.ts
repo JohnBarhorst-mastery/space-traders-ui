@@ -18,7 +18,7 @@ function requestKey(request: RouteRequest): string {
     request.ship.fuelCapacity,
     request.ship.engineSpeed,
     modeMask,
-    request.driftPenaltySeconds ?? "",
+    request.driftPenaltyMultiplier ?? "",
     request.plausibleFuelCostMultiplier ?? "",
     request.allowZeroFuelDrift ? "1" : "0",
   ].join("|");

@@ -3,7 +3,7 @@ import "server-only";
 import type { createApiClient } from "@/lib/api/client";
 import type { components } from "@/lib/api/types";
 import { createAutomationLogger } from "@/lib/automation/logger";
-import type { TickContext } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
 import { getLatestMarketSnapshot, saveMarketSnapshot } from "@/lib/db/market";
 import { recordCreditEvent } from "@/lib/db/fleet";
 
@@ -111,7 +111,7 @@ export type SellOutcome =
 export async function sellCargoAtCurrentWaypoint(params: {
   ship: Ship;
   client: ReturnType<typeof createApiClient>;
-  ctx: TickContext;
+  ctx: ExecuteContext;
   taskId: number;
   taskLabel: "TRADE" | "SELL";
   shipSymbol: string;

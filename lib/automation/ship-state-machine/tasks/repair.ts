@@ -4,9 +4,10 @@ import { decideRepairStep } from "@/lib/automation/tasks/repair-policy";
 import type {
   FleetTask,
   RepairTaskMeta,
-  TickContext,
   TickResult,
 } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
+import { getMutatingApiClient } from "@/lib/automation/tick-context";
 import { createAutomationLogger } from "@/lib/automation/logger";
 
 import {
@@ -24,11 +25,11 @@ const tickShipLogger = createAutomationLogger("tickShip");
 export async function tickRepair(params: {
   ship: Ship;
   task: FleetTask;
-  ctx: TickContext;
+  ctx: ExecuteContext;
 }): Promise<TickResult> {
   const { ship, task, ctx } = params;
   const meta = JSON.parse(task.metadata) as RepairTaskMeta;
-  const client = createApiClient(ctx.token);
+  const client = getMutatingApiClient(ctx);
   const { symbol: shipSymbol } = ship;
 
   const decision = decideRepairStep({ ship, meta });

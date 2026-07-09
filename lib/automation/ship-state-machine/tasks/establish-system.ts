@@ -5,10 +5,11 @@ import type {
   EstablishSystemTaskMeta,
   EstablishSystemStep,
   FleetTask,
-  TickContext,
   TickResult,
   AcquirePricingDataTaskMeta,
 } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
+import { getMutatingApiClient } from "@/lib/automation/tick-context";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import { getSystemWaypoints } from "@/lib/api/queries/systems";
 import { getMarketSnapshotAge } from "@/lib/db/market";
@@ -94,12 +95,12 @@ function persist(
 export async function tickEstablishSystem(params: {
   ship: Ship;
   task: FleetTask;
-  ctx: TickContext;
+  ctx: ExecuteContext;
 }): Promise<TickResult> {
   const { ship, task, ctx } = params;
   const meta = JSON.parse(task.metadata) as EstablishSystemTaskMeta;
   const { symbol: shipSymbol } = ship;
-  const client = createApiClient(ctx.token);
+  const client = getMutatingApiClient(ctx);
 
   logger.info("ESTABLISH_SYSTEM tick", {
     shipSymbol,

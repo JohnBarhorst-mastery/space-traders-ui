@@ -4,7 +4,8 @@ import {
   decideRouteStep,
   isSameStateReplan,
 } from "@/lib/automation/navigation/route-policy";
-import type { TickContext, TickFailureResult } from "@/lib/automation/types";
+import type { TickFailureResult } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
 import {
   buildSystemGraph,
   planRoute,
@@ -36,7 +37,7 @@ const logger = createAutomationLogger("taskRouteStep");
 export async function executeTaskRouteStep<T extends RouteMetaCarrier>(params: {
   ship: Ship;
   client: ReturnType<typeof createApiClient>;
-  ctx: TickContext;
+  ctx: ExecuteContext;
   taskId: number;
   meta: T;
   destinationWaypoint: string;
@@ -157,7 +158,7 @@ export async function executeTaskRouteStep<T extends RouteMetaCarrier>(params: {
         },
         destinationSymbol: destinationWaypoint,
         graph,
-        driftPenaltySeconds: ctx.settings.routing.driftPenaltySeconds,
+        driftPenaltyMultiplier: ctx.settings.routing.driftPenaltyMultiplier,
         plausibleFuelCostMultiplier:
           ctx.settings.routing.plausibleFuelCostMultiplier,
       });

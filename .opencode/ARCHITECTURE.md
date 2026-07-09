@@ -911,19 +911,65 @@ from `instrumentation.ts`. It is entirely `server-only` and never touches React 
 
 ### Tick loop — `lib/automation/automation-loop.ts`
 
+The tick loop follows a strict **Snapshot → Plan → Execute** discipline. See
+`.opencode/plans/phase-separated-tick-refactor.md` for the full rationale.
+
 ```
 Every 5s:
-  1. Fetch all ships (live API call)
-  2. FleetOrchestrator.tick(ships)
-     a. checkMaintenance()       — preempt tasks for REFUEL / REPAIR
-     b. tickShips()              — advance each ship's active task one step
-     c. assignIdleShips()        — assign SELL / DELIVER_CONTRACT / JETTISON tasks
-     d. assignTradeRoutes()      — assign TRADE tasks to idle TRADER ships
-  3. Sleep until next tick
+  1. SNAPSHOT
+     - GET /my/ships (all pages)
+     - GET /my/agent
+     - Record which ships had a currentTaskId at top-of-tick
+     - Build immutable `TickSnapshot { ships, agent, topOfTickBusyShips }`
+     - Wrap in a `PlanContext` (no `canMutate` marker) and pass to orchestrator
+
+  2. PLAN — orchestrator runs read/decision phases, DB writes only, NO API mutations
+     - checkMaintenance()      — preempt tasks below fuel/condition thresholds
+     - deployProbes()          — assign uncovered market probes
+     - assignIdleShips()       — SELL / DELIVER_CONTRACT / JETTISON / MARKET_SCAN tasks
+     - tryPurchaseNextShip()   — decide whether to queue a PURCHASE task
+     - tryLaunchConstruction() — jump-gate construction (expansion-gated)
+     - assignTradeRoutes()     — TRADE tasks to idle TRADER ships
+     - tryLaunchExpansion()    — ESTABLISH_SYSTEM (expansion-gated)
+     - planContractOps()       — decide accept/reject/fulfill, queue rows to contract_intents
+
+  3. EXECUTE — API mutations happen here; ExecuteContext required
+     - tickShips()             — advance each ship's assigned task by one step
+     - executeContractOps()    — process rows from contract_intents (accept/fulfill POSTs)
+
+  4. Sleep until next tick
 ```
+
+**Why this ordering matters:** any Plan phase that reads ship state must see the top-of-tick
+snapshot, never state mutated during Execute. Ships whose tasks complete during Execute do
+NOT get reassigned in the same tick — they are picked up on the next tick's fresh Snapshot.
+This ~5s latency per task transition is the trade for eliminating an entire class of
+stale-state bugs.
 
 `nextTickAt` on each `ship_roles` row allows individual ships to sleep through ticks when
 in-transit. `tickShip` returns early if `Date.now() < nextTickAt`.
+
+### Plan vs Execute — type-level enforcement
+
+Two context types live in `lib/automation/tick-context.ts`:
+
+- **`PlanContext`** — has `token`, `resetDate`, `settings`, `snapshot`. Plan phases accept
+  this. GET-only API reads are allowed (contracts snapshot, waypoints, etc.); POST/PATCH/
+  DELETE are not.
+- **`ExecuteContext extends PlanContext`** — adds a `canMutate: true` marker. Execute phases
+  accept this. Only functions typed with `ExecuteContext` can call `getMutatingApiClient(ctx)`
+  — the choke point for all mutating API access.
+
+Because `ExecuteContext` is a strict subtype of `PlanContext`, Execute code can call any
+Plan-typed helper freely. The reverse is NOT true: Plan-typed code cannot obtain an
+`ExecuteContext` and therefore cannot reach mutating helpers. This is the compile-time
+enforcement of the phase boundary.
+
+The single grep-able mutation choke point:
+
+```bash
+git grep getMutatingApiClient   # lists every API-mutating call site in automation code
+```
 
 ---
 
@@ -940,6 +986,10 @@ Each task has a `type` (e.g. `TRADE`, `SELL`, `REFUEL`) and a JSON `metadata` bl
 structure of metadata is type-specific and defined in `lib/automation/types.ts`.
 
 **One task per ship at a time.** The ship's `current_task_id` FK points to the active task.
+
+Contract accept/fulfill intents live in a separate `contract_intents` table, written by
+`planContractOps` and consumed/deleted by `executeContractOps` on the same tick. Retries
+on failure are automatic — a failed Execute leaves the row for the next tick.
 
 ---
 

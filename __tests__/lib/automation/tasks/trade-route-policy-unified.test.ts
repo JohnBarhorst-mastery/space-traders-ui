@@ -40,7 +40,7 @@ const defaultTradingSettings: TradingSettings = {
 };
 
 const routingSettings: RoutingSettings = {
-  driftPenaltySeconds: 3600,
+  driftPenaltyMultiplier: 10,
   plausibleFuelCostMultiplier: 1.1,
   cacheMaxEntries: 512,
   maxReplanAttempts: 5,

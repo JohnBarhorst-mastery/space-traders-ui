@@ -327,3 +327,35 @@ export const contractTermState = sqliteTable("contract_term_state", {
   lastSyncedAt:     integer("last_synced_at").notNull(),
 });
 
+/**
+ * Pending contract API operations queued by the Plan phase and executed by
+ * the Execute phase within the same tick.
+ *
+ * Introduced by the phase-separated tick refactor to split the old Hybrid
+ * `evaluateContracts` (which mixed decision + API POST) into a Plan half
+ * (`planContractOps` — writes rows here) and an Execute half
+ * (`executeContractOps` — reads rows here, performs POST, deletes rows on
+ * success). See `.opencode/plans/phase-separated-tick-refactor.md`.
+ *
+ * Only one intent per contract at a time — a contract must be ACCEPT-ed
+ * before it can be FULFILL-ed, so the two never coexist.
+ */
+export const contractIntents = sqliteTable("contract_intents", {
+  /** SpaceTraders contract id — PK ensures at most one pending intent per contract. */
+  contractId: text("contract_id").primaryKey(),
+  /** "ACCEPT" | "FULFILL" */
+  action: text("action").notNull(),
+  /** "FULFILL" | "UPFRONT_ONLY" — only meaningful for ACCEPT actions. */
+  strategy: text("strategy"),
+  /** Informational: projected net profit at decision time (for post-mortem). */
+  projectedNetProfit: integer("projected_net_profit"),
+  /** Informational: projected acquisition cost at decision time. */
+  projectedCost: integer("projected_cost"),
+  /** Informational: upfront credits (for UPFRONT_ONLY intents). */
+  onAcceptedCredits: integer("on_accepted_credits"),
+  /** Informational: fulfill deadline in ms (for UPFRONT_ONLY intents). */
+  expiresAt: integer("expires_at"),
+  /** Unix ms when the intent was written by the Plan phase. */
+  createdAt: integer("created_at").notNull(),
+});
+

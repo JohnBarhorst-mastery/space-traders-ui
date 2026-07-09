@@ -3,9 +3,9 @@ import { createAutomationLogger } from "@/lib/automation/logger";
 import type {
   FleetTask,
   JettisonTaskMeta,
-  TickContext,
   TickResult,
 } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
 
 import type { Ship } from "../types";
 
@@ -14,7 +14,7 @@ const tickJettisonLogger = createAutomationLogger("tickJettison");
 export async function tickJettison(
   ship: Ship,
   task: FleetTask,
-  _ctx: TickContext
+  _ctx: ExecuteContext
 ): Promise<TickResult> {
   void _ctx;
   const meta = JSON.parse(task.metadata) as JettisonTaskMeta;

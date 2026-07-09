@@ -1166,20 +1166,20 @@ export default function SettingsForm({
       >
         <div className="grid gap-4 sm:grid-cols-2">
           <FieldRow
-            label="Drift Penalty Seconds"
-            hint="Additive time penalty applied to DRIFT edges during planning. Higher = DRIFT is more strongly a last resort. Default 3600 (1 hour)."
+            label="Drift Penalty Multiplier"
+            hint="Multiplier applied to DRIFT edge travel time during planning. Higher = DRIFT is more strongly a last resort. Multiplicative (not additive) so engineSpeed scales cost uniformly, letting fast and slow ships share route structure. Default 10."
           >
             <NumberInput
-              value={settings.routing.driftPenaltySeconds}
+              value={settings.routing.driftPenaltyMultiplier}
               onChange={(v) =>
                 patchSettings(
                   "routing",
-                  { ...settings.routing, driftPenaltySeconds: v },
+                  { ...settings.routing, driftPenaltyMultiplier: v },
                   () => setDirtyRouting(true)
                 )
               }
-              min={0}
-              step={60}
+              min={1}
+              step={1}
             />
           </FieldRow>
 

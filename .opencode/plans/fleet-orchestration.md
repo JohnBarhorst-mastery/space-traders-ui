@@ -1,196 +1,162 @@
 # Fleet Orchestration System
 
-## Status: ACTIVE (Phase 4 hardening in progress)
+## Status: ACTIVE — phase-separated tick architecture (2026-07-09)
 
 This document reflects the current automation architecture implemented in:
 
-- `lib/automation/fleet-orchestrator.ts`
-- `lib/automation/ship-state-machine.ts`
 - `lib/automation/automation-loop.ts`
-- `lib/automation/market-intelligence.ts`
-- `lib/db/fleet.ts`
+- `lib/automation/tick-context.ts` — Plan/Execute type separation
+- `lib/automation/fleet-orchestrator/*` (index, maintenance, purchase, tick-ships, contracts, …)
+- `lib/automation/ship-state-machine/**`
+- `lib/db/fleet.ts`, `lib/db/contract-intents.ts`
+
+For the type-level enforcement design, see `.opencode/plans/phase-separated-tick-refactor.md`.
+For task-policy standards, see `.opencode/plans/automation-policy-standards.md`.
 
 ## Core Runtime Model
 
-- Server-side daemon loop ticks every 5s with 15s backoff on loop errors.
-- Orchestrator performs assignment, maintenance preemption, and idle remediation.
-- Ship state machine executes at most one action per tick per ship.
+Server-side daemon loop with a strict per-tick discipline:
+
+```
+SNAPSHOT → PLAN (many phases, DB writes only) → EXECUTE (tickShips + executeContractOps)
+```
+
+- Every tick starts by fetching `GET /my/ships` and `GET /my/agent` and building an
+  immutable `TickSnapshot`.
+- All Plan phases run against that snapshot only — they never re-read state mid-tick.
+- All API mutations happen in Execute phases, which receive an `ExecuteContext` (a
+  compile-time marker that gates access to mutating client helpers).
+- Ships whose task completes during Execute are reassigned on the **next** tick, from
+  a fresh snapshot — never the same tick.
 - API client is centralized and rate-limit aware.
 - Contract state is cached in-memory with event-driven invalidation + TTL refresh.
 
-Team intent references:
+The compile-time enforcement is captured in `lib/automation/tick-context.ts`:
 
-- MINER team contract: `/.opencode/plans/miner-team-system-plan.md`
-- SIPHON team contract: `/.opencode/plans/siphon-team-system-plan.md`
+- `PlanContext` — carries snapshot + token; used by Plan phases; cannot obtain a
+  mutating API client.
+- `ExecuteContext extends PlanContext` — adds a `canMutate: true` marker; the ONLY way
+  to reach `getMutatingApiClient(ctx)`.
 
 ## Hierarchy (Role -> Task -> Action)
 
 - Role layer (strategic):
-  - Persistent `ShipRole` intent (`COMMAND`, `MINER`, `HAULER`, `SURVEYOR`, `SCOUT`, `IDLE`)
+  - Persistent `ShipRole` intent (`COMMAND`, `TRADER`, `HAULER`, `BEACON`, `IDLE`, …)
   - Determines default task families and fallback priorities.
-  - `SCOUT` role is used exclusively by SHIP_PROBE sentinels (set by `deployProbesWithWaypoints`).
+  - `BEACON` role is used exclusively by SHIP_PROBE sentinels stationed at markets/shipyards.
 - Task layer (operational):
-  - `FleetTaskType` objective (`MINE`, `HAUL`, `SELL`, `REFUEL`, `ACQUIRE_PRICING_DATA`, etc.)
+  - `FleetTaskType` objective (`TRADE`, `SELL`, `REFUEL`, `ACQUIRE_PRICING_DATA`, …)
   - Stored in `fleet_tasks` with metadata and lifecycle status.
 - Action layer (atomic):
-  - One concrete mutation/posture step per tick (dock/orbit/navigate/sell/refuel/etc.)
+  - One concrete mutation/posture step per tick (dock/orbit/navigate/sell/refuel/…)
   - Encoded in task policy decisions + state-machine execution.
 
-Current implementation status:
-- ✅ `ACQUIRE_PRICING_DATA` policy implemented in `lib/automation/tasks/scan-market-policy.ts`
-- ✅ `MINE` policy extracted to `lib/automation/tasks/mine-policy.ts`
-- ✅ `HAUL` policy extracted to `lib/automation/tasks/haul-policy.ts`
-- ✅ `SELL` policy extracted to `lib/automation/tasks/sell-policy.ts`
-- ✅ `REFUEL` policy extracted to `lib/automation/tasks/refuel-policy.ts`
-- ✅ `SIPHON` policy extracted to `lib/automation/tasks/siphon-policy.ts`
-- ✅ `SURVEY` policy extracted to `lib/automation/tasks/survey-policy.ts`
-- ✅ `DELIVER_CONTRACT` policy extracted to `lib/automation/tasks/deliver-contract-policy.ts`
-- ✅ `PURCHASE` policy extracted to `lib/automation/tasks/purchase-policy.ts`
-- ✅ `REPAIR` policy extracted to `lib/automation/tasks/repair-policy.ts`
-- ⏳ Remaining tasks still partially inline in `lib/automation/ship-state-machine.ts`
+Task policies live in `lib/automation/tasks/*-policy.ts` — pure decision functions per
+`.opencode/plans/automation-policy-standards.md`.
 
-Target organization for future work:
-- `lib/automation/tasks/*-policy.ts`
-  - Pure decision functions (no API calls, deterministic from inputs).
-- `lib/automation/ship-state-machine.ts`
-  - Executes decisions into API actions and persists side effects.
-- `lib/automation/fleet-orchestrator.ts`
-  - Role/task assignment and fleet-wide coordination only.
+## Tick Phase Ordering
+
+### `growthTick` (post-bootstrap steady state)
+
+Plan (in order):
+
+1. `prewarmWaypointCaches` — fetch waypoints for uncached systems
+2. `emitRoutingDiagnostics` — DRIFT usage + fuel source inventory logging
+3. `electCommandShip` — pick COMMAND if none set
+4. `detectPhase` — decide BOOTSTRAP vs GROWTH (this branch)
+5. `checkMaintenance` — REFUEL/REPAIR preemption
+6. `deployProbes` — station uncovered market probes
+7. `assignIdleShips` — SELL / DELIVER_CONTRACT / JETTISON / MARKET_SCAN
+8. `tryPurchaseNextShip` — queue PURCHASE task (executes next tick via tickShips)
+9. `tryLaunchConstruction` (expansion-gated) — assign CONSTRUCT_JUMP_GATE to COMMAND
+10. `assignTradeRoutes` — TRADE tasks to idle TRADER ships
+11. `tryLaunchExpansion` (expansion-gated, skipped if construction just launched)
+12. `planContractOps` (every 20 ticks) — write accept/fulfill intents to `contract_intents`
+
+Execute:
+
+13. `tickShips` — advance each ship's task by one step (single API mutation per ship)
+14. `executeContractOps` — process rows from `contract_intents` (accept/fulfill POSTs)
+
+### `bootstrapTick` (pre-first-purchase / early growth)
+
+Same phase set, minus the expansion gates, plus `planContractOps` runs every tick
+(contracts change fast during bootstrap).
 
 ## Task Coverage (Implemented)
 
-- `MINE`
-  - Extract flow supports survey-aware extraction.
-  - Handles low-fuel/reachability by failing with structured reasons.
-  - Supports miner hold mode for hauler handoff (`waitingForHauler`).
-  - Full miners classify cargo into self-sell, keep-for-hauler, or jettison.
-  - Decision policy extracted to `tasks/mine-policy.ts`.
-- `HAUL`
-  - Pulls cargo from waiting miners at mining waypoint.
-  - Sells hauled goods and returns to station.
-  - Decision policy extracted to `tasks/haul-policy.ts`.
-- `SELL`
-  - Uses reachable-market routing (fuel-aware).
-  - Distinguishes reachable-after-refuel vs unreachable-even-at-full-tank.
-  - Uses jettison fallback to prevent repeat sell/fail loops for unsellable goods.
-  - Decision policy extracted to `tasks/sell-policy.ts`.
-- `DELIVER_CONTRACT`
-  - Prioritized ahead of non-contract disposal paths.
-  - Marks contract cache dirty on successful delivery.
-- `REFUEL`
-  - Uses reachable fuel source targeting.
-  - Attempts DRIFT mode when current mode cannot reach fuel target.
-  - Restores CRUISE after successful refuel.
-  - Supports local cargo-fuel fallback in maintenance paths.
-  - Decision policy extracted to `tasks/refuel-policy.ts`.
-- `REPAIR`
-  - Navigates and repairs at reachable shipyards.
-- `ACQUIRE_PRICING_DATA`
-  - SHIP_PROBE satellites are permanently stationed one-per-waypoint as market/shipyard sentinels.
-  - Each probe loops a single waypoint forever, keeping pricing data fresh without travel overhead.
-  - Probes stationed at shipyards can be preempted to execute PURCHASE tasks, keeping COMMAND free to trade.
-  - `deployProbesWithWaypoints` handles assignment in both BOOTSTRAP and GROWTH phases (requires `traderTeamsEnabled`).
-  - Probes are prioritised to market waypoints first (by trade volume), then shipyard-only waypoints.
-  - One-per-waypoint safeguard is enforced by the `probe_assignments` DB table (unique constraint on probe_symbol; guarded insert on waypoint/system pair).
-  - Excess probes (more probes than uncovered waypoints) are sent to the nearest shipyard to be scrapped.
-  - Non-probe ships with no better work can still receive a full-system roving ACQUIRE_PRICING_DATA task via `assignScoutFallbackTask` as a last-resort fallback.
-- `PURCHASE`
-  - Automated shipyard purchasing in bootstrap/growth flows.
-- `JETTISON`
-  - Explicit unsellable-cargo disposal for non-contract/non-fuel goods.
+- `TRADE` — buy-and-sell loop; supports supplemental cargo fills and circuit routing.
+- `SELL` — dispose of cargo at best net market; falls back to JETTISON when no market
+  accepts.
+- `JETTISON` — explicit disposal for unsellable non-contract cargo.
+- `DELIVER_CONTRACT` — prioritized ahead of non-contract disposal; marks contract cache
+  dirty on successful delivery.
+- `REFUEL` — maintenance-triggered or route-planned; supports FUEL cargo, market refuel,
+  and short-circuits when the tank is already full.
+- `REPAIR` — navigates and repairs at reachable shipyards.
+- `ACQUIRE_PRICING_DATA` — SHIP_PROBE sentinels stationed one-per-waypoint; also usable
+  as a fallback roving task for stuck haulers.
+- `PURCHASE` — automated shipyard purchasing (delegated to stationed probe when available).
+- `SCAN_MARKET` — one-off market pricing refresh.
+- `ESTABLISH_SYSTEM` — COMMAND jump + probe deployment in a new system.
+- `CONSTRUCT_JUMP_GATE` — COMMAND supplies materials to build the gate.
+- `SCRAP` — dispose of excess probes at a shipyard.
 
 ## Assignment and Policy Highlights
 
 - Maintenance preempts normal work for low fuel/condition.
 - Reachability checks gate mining and selling assignments.
-- Known sell markets that are unreachable at max fuel are treated as unsellable for that ship.
-- Dedicated hauler path allows miners to hold cargo that miners cannot self-sell.
-- Dedicated haulers include:
-  - explicit role `HAULER`, and
-  - threshold-qualified non-miner ships from fleet config.
-- BOOTSTRAP purchasing is phase-aware and uses a reduced credit floor
-  (`BOOTSTRAP_CREDIT_FLOOR`) to prioritize early fleet growth.
-- Team creation is fill-first:
-  - existing MINER teams are filled to target composition before new teams are
-    created,
-  - then new teams follow market saturation and profit-biased placement.
+- The route planner (A*, with Dijkstra fallback) uses fuel-aware multi-hop routing;
+  callers trust the planner's result rather than layering additional single-hop guards
+  on top (the removed belt-and-braces `isWaypointReachableWithCurrentFuel` check).
+- Dedicated hauler path allows miners to hold cargo miners cannot self-sell.
+- Dedicated haulers: explicit role `HAULER`, OR threshold-qualified non-miner ships from
+  fleet config.
+- BOOTSTRAP purchasing is phase-aware and uses `BOOTSTRAP_CREDIT_FLOOR`.
+- Team creation fills existing MINER teams to target composition before creating new
+  ones; new teams follow saturation + profit-biased placement.
 
 ## Failure Telemetry and Backoff
 
-- Ship role rows track bounded failure metadata:
-  - `last_failure_key`
-  - `last_failure_message`
-  - `failure_count`
-  - `last_failure_at`
-  - `failure_backoff_until`
-- Backoff uses exponential delay with config caps:
-  - `TASK_FAILURE_BACKOFF_BASE_MS`
-  - `TASK_FAILURE_BACKOFF_MAX_MS`
-- Failure metadata self-cleans via TTL:
-  - `TASK_FAILURE_TTL_MS`
-- Failures are surfaced through:
-  - `/api/fleet/live`
-  - `/api/automation/status`
-  - `components/dashboard/FleetLivePanel.tsx`
+- Ship role rows track bounded failure metadata (`last_failure_key`, `failure_count`,
+  `last_failure_at`, `failure_backoff_until`).
+- Exponential backoff with `TASK_FAILURE_BACKOFF_BASE_MS` / `TASK_FAILURE_BACKOFF_MAX_MS`.
+- Failure metadata self-cleans via `TASK_FAILURE_TTL_MS`.
+- Surfaced through `/api/fleet/live`, `/api/automation/status`, and
+  `components/dashboard/FleetLivePanel.tsx`.
 
-## Contract Fetch Strategy
+## Contract Handling
 
-- `CONTRACT_CACHE_TTL_MS` controls cache refresh safety window (default 30m).
-- Orchestrator reads contracts from in-memory snapshot by default.
-- Snapshot is invalidated on successful contract-affecting events:
-  - accept
-  - deliver
-- First access and TTL expiry trigger refresh from API.
+- `CONTRACT_CACHE_TTL_MS` (30 min) controls the snapshot refresh window.
+- `getContractsSnapshot` returns a cached snapshot; refreshes when dirty or stale.
+- Cache is invalidated on successful `accept` / `deliver` / `fulfill` events.
+- `planContractOps` (Plan) decides which contracts to accept/reject/fulfill; writes
+  intent rows to `contract_intents`. Never POSTs to the API.
+- `executeContractOps` (Execute) reads those intents, POSTs `/accept` or `/fulfill`,
+  persists local state, and deletes the intent row. On error the row is left for retry.
 
 ## Runtime Safety Notes
 
 - Automation-safe cache invalidation uses `lib/cache/safe-revalidate-tag.ts`.
-- Invalid Next static-store cache calls were removed from automation-executed paths.
 - Loop startup is guarded for idempotence and self-heals via status/live endpoints.
-
-## Current Open Work
-
-- 2026-06-07 naming standardization applied across extracted task policies:
-  - posture action naming now uses `ENSURE_POSTURE` consistently
-  - explicit `desiredStatus` is now included in posture decisions
-  - removes mixed `DOCK` / `ENSURE_ORBIT` naming from policy layer
-- 2026-06-07 travel-action naming standardization applied:
-  - refuel policy now uses shared action vocabulary (`TRAVEL`, `ENSURE_POSTURE`, `SET_FLIGHT_MODE`)
-  - removed task-specific legacy names (`ORBIT_TO_TRAVEL`, `SET_DRIFT_FOR_RANGE`, `NAVIGATE`, `DOCK_AT_TARGET`)
-  - state-machine execution branches now align with the shared policy action terms
-- 2026-06-07 hotfix applied: SCAN_MARKET no longer forces post-scan orbit.
-- 2026-06-07 hotfix applied: SCAN_MARKET now advances rotation from the
-  scanned waypoint index (prevents stale-target re-scan loops).
-- 2026-06-07 refactor applied: SCAN_MARKET decision logic extracted to
-  `lib/automation/tasks/scan-market-policy.ts` with focused unit tests.
-- 2026-06-07 refactor applied: SELL and REFUEL decision logic extracted to
-  `lib/automation/tasks/sell-policy.ts` and
-  `lib/automation/tasks/refuel-policy.ts` with focused unit tests.
-- 2026-06-07 refactor applied: MINE decision logic extracted to
-  `lib/automation/tasks/mine-policy.ts` with focused unit tests.
-- 2026-06-07 refactor applied: HAUL decision logic extracted to
-  `lib/automation/tasks/haul-policy.ts` with focused unit tests.
-- 2026-06-07 refactor applied: SIPHON decision logic extracted to
-  `lib/automation/tasks/siphon-policy.ts` with focused unit tests.
-- 2026-06-07 refactor applied: SURVEY decision logic extracted to
-  `lib/automation/tasks/survey-policy.ts` with focused unit tests.
-- 2026-06-07 refactor applied: DELIVER_CONTRACT decision logic extracted to
-  `lib/automation/tasks/deliver-contract-policy.ts` with focused unit tests.
-- 2026-06-07 refactor applied: PURCHASE decision logic extracted to
-  `lib/automation/tasks/purchase-policy.ts` with focused unit tests.
-- 2026-06-07 refactor applied: REPAIR decision logic extracted to
-  `lib/automation/tasks/repair-policy.ts` with focused unit tests.
-- Validate live behavior that repeated REFUEL failures now increase streaks as expected.
-- Add/expand targeted tests for:
-  - DRIFT-to-refuel and CRUISE restore behavior.
-  - SELL branching for reachable-after-refuel vs unreachable-at-full-tank.
-  - Contract snapshot TTL + dirty refresh behavior.
+- The `PlanContext` / `ExecuteContext` split makes it impossible for a Plan phase to
+  accidentally reach a mutating API helper — the TypeScript compiler catches it at edit
+  time.
 
 ## Operational Checklist for Future Changes
 
-- Keep all thresholds/config in `lib/automation/fleet-config.ts`.
+- Keep thresholds/config in `lib/automation/fleet-config.ts`.
 - Add new task metadata to `lib/automation/types.ts` before assignment/execution logic.
 - Emit structured failure reasons from task ticks for consistent backoff grouping.
 - Update live/status API payloads and dashboard when adding new diagnostics fields.
 - Follow policy naming and extraction standards in
   `.opencode/plans/automation-policy-standards.md`.
+- **When adding a new orchestrator phase:** classify it as Plan or Execute at design time.
+  Plan phases receive `PlanContext`; Execute phases receive `ExecuteContext`. If in doubt,
+  Plan (read snapshot + write DB) is almost always what you want — API mutations should
+  flow through `tickShips` (via a fleet task) or `executeContractOps` (via a contract
+  intent).
+- **Never call `createApiClient(ctx.token)` directly from automation code.** Use
+  `getMutatingApiClient(ctx: ExecuteContext)` for mutations. For GET-only reads from
+  helpers already typed with `PlanContext`, prefer routing through the snapshot; if a
+  fresh GET is truly needed, use `getReadApiClient(ctx)`.

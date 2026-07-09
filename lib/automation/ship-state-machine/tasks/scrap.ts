@@ -4,9 +4,10 @@ import { decideScrapStep } from "@/lib/automation/tasks/scrap-policy";
 import type {
   FleetTask,
   ScrapTaskMeta,
-  TickContext,
   TickResult,
 } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
+import { getMutatingApiClient } from "@/lib/automation/tick-context";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import { recordCreditEvent } from "@/lib/db/fleet";
 
@@ -25,11 +26,11 @@ const tickShipLogger = createAutomationLogger("tickShip");
 export async function tickScrap(params: {
   ship: Ship;
   task: FleetTask;
-  ctx: TickContext;
+  ctx: ExecuteContext;
 }): Promise<TickResult> {
   const { ship, task, ctx } = params;
   const meta = JSON.parse(task.metadata) as ScrapTaskMeta;
-  const client = createApiClient(ctx.token);
+  const client = getMutatingApiClient(ctx);
   const { symbol: shipSymbol } = ship;
 
   const decision = decideScrapStep({ ship, meta });

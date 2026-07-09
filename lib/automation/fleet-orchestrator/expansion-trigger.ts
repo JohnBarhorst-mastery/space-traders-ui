@@ -25,7 +25,6 @@ import { scoreConnectedSystems } from "@/lib/automation/expansion/target-scorer"
 import {
   getCachedSystemWaypoints,
 } from "@/lib/db/waypoints";
-import { createApiClient } from "@/lib/api/client";
 import { getConstructionSite } from "@/lib/api/queries/construction";
 import { planConstructionPurchases } from "@/lib/automation/ship-state-machine/tasks/construct-jump-gate";
 
@@ -126,10 +125,9 @@ export async function tryLaunchConstruction(params: {
   if (unmetMaterials.length === 0) return false;
 
   // Snapshot affordability gate: only proceed if at least one material can be
-  // purchased above the jumpGateCreditFloor per cached market data.
-  const client = createApiClient(ctx.token);
-  const { data: agentData } = await client.GET("/my/agent");
-  const credits = agentData?.data.credits ?? 0;
+  // purchased above the jumpGateCreditFloor per cached market data. Credits
+  // read from the top-of-tick snapshot; see phase-separated-tick-refactor.md.
+  const credits = ctx.snapshot.agent.credits;
   const jumpGateCreditFloor = ctx.settings.credits.jumpGateCreditFloor;
 
   const purchasePlan = planConstructionPurchases({

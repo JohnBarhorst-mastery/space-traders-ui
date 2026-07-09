@@ -7,9 +7,10 @@ import type {
   FleetTask,
   LegacyScanMarketTaskMeta,
   PricingDataRouteTarget,
-  TickContext,
   TickResult,
 } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
+import { getMutatingApiClient } from "@/lib/automation/tick-context";
 import {
   updateFleetTaskMetadata,
   updateNextTickAt,
@@ -32,7 +33,7 @@ const logger = createAutomationLogger("acquirePricingData");
 export async function tickAcquirePricingData(params: {
   ship: Ship;
   task: FleetTask;
-  ctx: TickContext;
+  ctx: ExecuteContext;
 }): Promise<TickResult> {
   const { ship, task, ctx } = params;
   const rawMeta = JSON.parse(task.metadata) as
@@ -69,7 +70,7 @@ export async function tickAcquirePricingData(params: {
       ? rawMeta.rotationIndex
       : 0;
 
-  const client = createApiClient(ctx.token);
+  const client = getMutatingApiClient(ctx);
 
   const decision = decideAcquirePricingDataStep({
     route,

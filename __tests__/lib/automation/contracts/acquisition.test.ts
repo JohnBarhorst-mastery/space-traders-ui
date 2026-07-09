@@ -20,7 +20,7 @@ const mockedSnapshot = vi.mocked(getLatestMarketSnapshot);
 const resetDate = new Date("2026-07-07T00:00:00.000Z");
 
 const routingSettings: RoutingSettings = {
-  driftPenaltySeconds: 3600,
+  driftPenaltyMultiplier: 10,
   plausibleFuelCostMultiplier: 1.1,
   cacheMaxEntries: 512,
   maxReplanAttempts: 5,

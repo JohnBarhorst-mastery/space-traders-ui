@@ -22,7 +22,7 @@ export async function GET() {
 
     return NextResponse.json({
       routing: {
-        driftPenaltySeconds: settings.routing.driftPenaltySeconds,
+        driftPenaltyMultiplier: settings.routing.driftPenaltyMultiplier,
         plausibleFuelCostMultiplier: settings.routing.plausibleFuelCostMultiplier,
       },
       driftUsage,

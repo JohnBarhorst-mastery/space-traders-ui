@@ -29,10 +29,19 @@ export async function checkMaintenance(
 ): Promise<void> {
   const automatedSymbols = new Set(getAutomatedShips());
 
+  let processedShipIndex = 0;
   for (const ship of ships) {
     if (!automatedSymbols.has(ship.symbol)) continue;
 
     if (ship.nav.status === "IN_TRANSIT") continue;
+
+    // Cooperative yield between ships that actually get maintenance checks.
+    // Fuel and shipyard scans invoke market intelligence (which in turn runs
+    // route planning) — small per ship but adds up across a full fleet.
+    if (processedShipIndex > 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    processedShipIndex++;
 
     const systemWaypoints = getCachedSystemWaypoints(
       ship.nav.systemSymbol,

@@ -6,9 +6,10 @@ import { decideSellStep } from "@/lib/automation/tasks/sell-policy";
 import type {
   FleetTask,
   SellTaskMeta,
-  TickContext,
   TickResult,
 } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
+import { getMutatingApiClient } from "@/lib/automation/tick-context";
 import { updateFleetTaskMetadata, updateNextTickAt } from "@/lib/db/fleet";
 import { hasFuelRefinery, hasOreRefinery } from "@/lib/ship-capabilities";
 
@@ -30,11 +31,11 @@ const tickShipLogger = createAutomationLogger("tickShip");
 export async function tickSell(params: {
   ship: Ship;
   task: FleetTask;
-  ctx: TickContext;
+  ctx: ExecuteContext;
 }): Promise<TickResult> {
   const { ship, task, ctx } = params;
   const meta = JSON.parse(task.metadata) as SellTaskMeta;
-  const client = createApiClient(ctx.token);
+  const client = getMutatingApiClient(ctx);
   const { symbol: shipSymbol } = ship;
 
   const tradeSymbols = meta.tradeSymbols;

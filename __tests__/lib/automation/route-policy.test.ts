@@ -228,6 +228,88 @@ describe("decideRouteStep", () => {
     });
   });
 
+  // Honest-fuel: leg 0 may be a REFUEL_STOP at the ship's current waypoint
+  // (the "refuel-at-origin" synthetic leg produced by the planner when the
+  // ship starts on a fuel source with less than a full tank). This exercises
+  // exactly the same execution branches as an intermediate REFUEL_STOP the
+  // ship happens to have arrived at, but calling it out with a dedicated
+  // test documents the intended flow. See planner.test.ts "honest origin
+  // fuel" suite and .opencode/plans/honest-fuel-planner.md.
+  it("orbit → dock when leg 0 is REFUEL_STOP at the ship's own waypoint (origin refuel)", () => {
+    const decision = decideRouteStep({
+      shipWaypointSymbol: "X1-TEST-ORIGIN",
+      shipNavStatus: "IN_ORBIT",
+      shipFlightMode: "CRUISE",
+      shipFuelCurrent: 452,
+      shipFuelCapacity: 800,
+      destinationWaypoint: "X1-TEST-DEST",
+      routeState: {
+        destinationWaypoint: "X1-TEST-DEST",
+        legIndex: 0,
+        plannedAt: Date.now(),
+        fuelAtPlanTime: 452,
+        originWaypoint: "X1-TEST-ORIGIN",
+        legs: [
+          {
+            waypointSymbol: "X1-TEST-ORIGIN",
+            flightMode: "CRUISE",
+            legType: "REFUEL_STOP",
+            fuelCost: 0,
+          },
+          {
+            waypointSymbol: "X1-TEST-DEST",
+            flightMode: "CRUISE",
+            legType: "NAVIGATE",
+            fuelCost: 496,
+          },
+        ],
+      },
+    });
+
+    expect(decision).toEqual({
+      kind: "ENSURE_POSTURE",
+      targetWaypoint: "X1-TEST-ORIGIN",
+      desiredStatus: "DOCKED",
+    });
+  });
+
+  it("docked → refuel when leg 0 is REFUEL_STOP at origin and tank is not full", () => {
+    const decision = decideRouteStep({
+      shipWaypointSymbol: "X1-TEST-ORIGIN",
+      shipNavStatus: "DOCKED",
+      shipFlightMode: "CRUISE",
+      shipFuelCurrent: 452,
+      shipFuelCapacity: 800,
+      destinationWaypoint: "X1-TEST-DEST",
+      routeState: {
+        destinationWaypoint: "X1-TEST-DEST",
+        legIndex: 0,
+        plannedAt: Date.now(),
+        fuelAtPlanTime: 452,
+        originWaypoint: "X1-TEST-ORIGIN",
+        legs: [
+          {
+            waypointSymbol: "X1-TEST-ORIGIN",
+            flightMode: "CRUISE",
+            legType: "REFUEL_STOP",
+            fuelCost: 0,
+          },
+          {
+            waypointSymbol: "X1-TEST-DEST",
+            flightMode: "CRUISE",
+            legType: "NAVIGATE",
+            fuelCost: 496,
+          },
+        ],
+      },
+    });
+
+    expect(decision).toEqual({
+      kind: "REFUEL",
+      waypointSymbol: "X1-TEST-ORIGIN",
+    });
+  });
+
   it("replans a DRIFT route when ship has more fuel than at plan time", () => {
     const decision = decideRouteStep({
       shipWaypointSymbol: "X1-TEST-A",

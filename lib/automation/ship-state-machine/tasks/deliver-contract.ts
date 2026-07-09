@@ -9,9 +9,10 @@ import { decideDeliverContractStep } from "@/lib/automation/tasks/deliver-contra
 import type {
   DeliverContractMeta,
   FleetTask,
-  TickContext,
   TickResult,
 } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
+import { getMutatingApiClient } from "@/lib/automation/tick-context";
 
 import {
   clearTaskRouteStateIfPresent,
@@ -28,11 +29,11 @@ const tickShipLogger = createAutomationLogger("tickShip");
 export async function tickDeliverContract(params: {
   ship: Ship;
   task: FleetTask;
-  ctx: TickContext;
+  ctx: ExecuteContext;
 }): Promise<TickResult> {
   const { ship, task, ctx } = params;
   const meta = JSON.parse(task.metadata) as DeliverContractMeta;
-  const client = createApiClient(ctx.token);
+  const client = getMutatingApiClient(ctx);
   const { symbol: shipSymbol } = ship;
 
   const decision = decideDeliverContractStep({ ship, meta });

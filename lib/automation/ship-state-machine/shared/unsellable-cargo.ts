@@ -4,7 +4,7 @@ import { jettisonCargo } from "@/lib/actions/ships";
 import { getOutstandingNeeds } from "@/lib/automation/contract-state";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import { getBestNetSellMarketForCargo } from "@/lib/automation/market-intelligence";
-import type { TickContext } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
 
 import type { Ship } from "../types";
 
@@ -80,7 +80,7 @@ export type UnsellableCargoOutcome =
  */
 export async function handleUnsellableCargoStep(params: {
   ship: Ship;
-  ctx: TickContext;
+  ctx: ExecuteContext;
   taskId: number;
   taskLabel: "TRADE" | "SELL";
   shipSymbol: string;

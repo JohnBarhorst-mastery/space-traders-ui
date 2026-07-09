@@ -166,7 +166,7 @@ export function getBestNetSellMarketForCargo(params: {
   /** Waypoint symbols to exclude from consideration (e.g. the market that just rejected the sell). */
   excludeWaypointSymbols?: string[];
   /**
-   * Routing settings for the unified route planner. Feeds `driftPenaltySeconds`
+   * Routing settings for the unified route planner. Feeds `driftPenaltyMultiplier`
    * and `plausibleFuelCostMultiplier` into the outbound + return route plans.
    */
   routingSettings: RoutingSettings;
@@ -230,7 +230,7 @@ export function getBestNetSellMarketForCargo(params: {
       },
       destinationSymbol: waypoint.symbol,
       graph: systemGraph,
-      driftPenaltySeconds: routingSettings.driftPenaltySeconds,
+      driftPenaltyMultiplier: routingSettings.driftPenaltyMultiplier,
       plausibleFuelCostMultiplier:
         routingSettings.plausibleFuelCostMultiplier,
     });
@@ -253,7 +253,7 @@ export function getBestNetSellMarketForCargo(params: {
         },
         destinationSymbol: returnWaypoint.symbol,
         graph: systemGraph,
-        driftPenaltySeconds: routingSettings.driftPenaltySeconds,
+        driftPenaltyMultiplier: routingSettings.driftPenaltyMultiplier,
         plausibleFuelCostMultiplier:
           routingSettings.plausibleFuelCostMultiplier,
       });

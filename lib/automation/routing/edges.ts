@@ -2,6 +2,30 @@ import { calcDistance, calcFuelCost, calcTravelTime } from "@/lib/nav-estimates"
 
 import type { FlightMode, FuelSourceTier, Waypoint } from "./types";
 
+// ─── Origin-refuel overhead ──────────────────────────────────────────────────
+
+/**
+ * Planner-cost (seconds) for a synthetic "refuel where the ship already sits"
+ * leg. Emitted by `seedInitialFrontier` when the ship starts on a
+ * CONFIRMED/PLAUSIBLE fuel source with less than a full tank.
+ *
+ * Corresponds to three state-machine ticks needed to execute the refuel
+ * starting from IN_ORBIT:
+ *   Tick N:   ENSURE_POSTURE(DOCK) → /dock
+ *   Tick N+1: REFUEL              → /refuel
+ *   Tick N+3: ENSURE_POSTURE(IN_ORBIT) → /orbit
+ * (Tick N+2 is the in-tick replan, no wall time)
+ *
+ * `TICK_INTERVAL_MS = 5_000` in `lib/automation/automation-loop.ts`, so
+ * 3 × 5s = 15s. Documented here rather than referenced dynamically because
+ * it's an approximation, not a strict SLA — the planner just needs enough
+ * cost to prefer the non-refuel path when both reach the destination in the
+ * same total time.
+ *
+ * See `.opencode/plans/honest-fuel-planner.md`.
+ */
+export const REFUEL_OVERHEAD_SECONDS = 15;
+
 /**
  * A single directed edge in the Dijkstra graph.
  *
@@ -65,8 +89,16 @@ export function generateEdges(params: {
 // ─── Cost model ──────────────────────────────────────────────────────────────
 
 export interface EdgeCostContext {
-  /** Additive seconds added to every DRIFT edge. */
-  driftPenaltySeconds: number;
+  /**
+   * Multiplier applied to DRIFT edge `travelSeconds`. See
+   * `RoutingSettings.driftPenaltyMultiplier` for the full rationale; the
+   * short version is that multiplicative-not-additive keeps `engineSpeed`
+   * as a pure scalar over path cost (both DRIFT time and CRUISE detour
+   * time scale identically with `1/speed`), which lets us share
+   * precomputed shortest-paths across ship classes that differ only in
+   * speed.
+   */
+  driftPenaltyMultiplier: number;
   /**
    * Multiplier applied to travelSeconds when `to` is a PLAUSIBLE fuel source
    * and the leg is being counted as a refuel stop. Applied only when the
@@ -78,7 +110,7 @@ export interface EdgeCostContext {
 /**
  * Compute Dijkstra edge weight (in "planner-seconds").
  *
- * Weight is dominated by real travel time. DRIFT gets a big additive
+ * Weight is dominated by real travel time. DRIFT gets a multiplicative
  * penalty so it's the last resort. Arriving at a PLAUSIBLE fuel source
  * incurs a small multiplicative penalty to nudge the planner toward
  * CONFIRMED alternatives when they exist.
@@ -100,7 +132,7 @@ export function edgeCost(params: {
   let cost = edge.travelSeconds;
 
   if (edge.flightMode === "DRIFT") {
-    cost += ctx.driftPenaltySeconds;
+    cost *= ctx.driftPenaltyMultiplier;
   }
 
   if (willRefuelAtArrival && arrivalTier === "PLAUSIBLE") {

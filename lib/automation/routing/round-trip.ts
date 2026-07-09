@@ -15,26 +15,28 @@ import type {
  *
  * Three passes, each backed by `planRoute`:
  *  1. Approach: ship's current position → buy waypoint with real fuel.
- *  2. Outbound: buy → sell, hypothetically assuming a full tank at the buy
- *     market (this reflects the proactive-refuel behavior that happens
- *     before departing a marketplace).
- *  3. Return:   sell → buy, hypothetically starting from a full tank at the
- *     sell market. If the sell market can't refuel, the planner will find
- *     a refuel stop along the way (or DRIFT if truly stranded).
+ *  2. Outbound: buy → sell, starting from the actual fuel state on arrival
+ *     at the buy waypoint. The planner (via `seedInitialFrontier`) will
+ *     emit a leading REFUEL_STOP leg at the buy waypoint automatically when
+ *     buy sells fuel and the tank is under capacity.
+ *  3. Return:   sell → buy, same principle — start from real fuel arrived at
+ *     sell, let the planner insert an origin refuel if sell sells fuel.
  *
  * The assessment is `viable` when all three legs plan without a BLOCKED
  * result AND the total DRIFT-leg count is zero. Callers can also inspect
  * `usedDriftLegs` if they want to accept-with-drift for a bootstrap path.
  *
- * Note: this function does NOT rely on any assumption that buy or sell
- * markets sell fuel — the planner handles that via fuel-source classification.
+ * No fuel assumptions: every pass is fed the ship's actual fuel state. If
+ * refuelling at buy or sell unlocks a faster continuation, the planner
+ * chooses that path (paying `REFUEL_OVERHEAD_SECONDS` for the in-place
+ * refuel leg). See `.opencode/plans/honest-fuel-planner.md`.
  */
 export function evaluateRoundTrip(params: {
   ship: ShipRoutingProfile;
   buyWaypoint: string;
   sellWaypoint: string;
   graph: SystemGraph;
-  driftPenaltySeconds?: number;
+  driftPenaltyMultiplier?: number;
   plausibleFuelCostMultiplier?: number;
 }): RoundTripAssessment {
   const {
@@ -42,18 +44,13 @@ export function evaluateRoundTrip(params: {
     buyWaypoint,
     sellWaypoint,
     graph,
-    driftPenaltySeconds,
+    driftPenaltyMultiplier,
     plausibleFuelCostMultiplier,
   } = params;
 
-  const buyIsFuelSource =
-    (graph.fuelSources.get(buyWaypoint) ?? "UNKNOWN") !== "UNKNOWN";
-  const sellIsFuelSource =
-    (graph.fuelSources.get(sellWaypoint) ?? "UNKNOWN") !== "UNKNOWN";
-
   const commonOpts = {
     graph,
-    ...(driftPenaltySeconds !== undefined ? { driftPenaltySeconds } : {}),
+    ...(driftPenaltyMultiplier !== undefined ? { driftPenaltyMultiplier } : {}),
     ...(plausibleFuelCostMultiplier !== undefined
       ? { plausibleFuelCostMultiplier }
       : {}),
@@ -66,14 +63,13 @@ export function evaluateRoundTrip(params: {
     destinationSymbol: buyWaypoint,
   });
 
-  // Pass 2 — outbound: buy → sell, assuming full tank at buy market (which
-  // will happen via proactive refuel if buy sells fuel, or via a refuel-stop
-  // detour on the approach if it doesn't). If neither is possible the
-  // approach pass above will already have signaled BLOCKED.
+  // Pass 2 — outbound: buy → sell, honestly starting from the fuel we'd have
+  // on arrival at buy. If buy sells fuel and the tank is under capacity, the
+  // planner emits a leading REFUEL_STOP at buy automatically.
   const outboundStart: ShipRoutingProfile = {
     ...ship,
     originSymbol: buyWaypoint,
-    fuelCurrent: buyIsFuelSource ? ship.fuelCapacity : approachArrivalFuel(approach, ship),
+    fuelCurrent: approachArrivalFuel(approach, ship),
   };
   const outbound = planRoute({
     ...commonOpts,
@@ -81,12 +77,11 @@ export function evaluateRoundTrip(params: {
     destinationSymbol: sellWaypoint,
   });
 
-  // Pass 3 — return: sell → buy, hypothetical full tank at sell if it sells
-  // fuel, otherwise carry over from outbound arrival fuel.
+  // Pass 3 — return: sell → buy, same honest-fuel treatment.
   const returnStart: ShipRoutingProfile = {
     ...ship,
     originSymbol: sellWaypoint,
-    fuelCurrent: sellIsFuelSource ? ship.fuelCapacity : approachArrivalFuel(outbound, ship),
+    fuelCurrent: approachArrivalFuel(outbound, ship),
   };
   const ret = planRoute({
     ...commonOpts,

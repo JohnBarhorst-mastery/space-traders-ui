@@ -2,9 +2,9 @@ import "server-only";
 
 import type {
   FleetTask,
-  TickContext,
   TickResult,
 } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import {
   updateNextTickAt,
@@ -31,15 +31,16 @@ const tickShipLogger = createAutomationLogger("tickShip");
 // ─── Main export ───────────────────────────────────────────────────────────────
 
 /**
- * Execute one tick for a ship against its current task.
+ * Execute one tick for a ship against its current task. **Execute phase**.
  *
- * Performs at most one API action per call, then returns.
- * The automation loop calls this every tick for each automated ship.
+ * Performs at most one API action per call, then returns. Called from
+ * `tickShips` in the Execute phase; receives an `ExecuteContext` and passes it
+ * to task handlers, which are the only functions authorised to mutate via API.
  */
 export async function tickShip(
   ship: Ship,
   task: FleetTask,
-  ctx: TickContext
+  ctx: ExecuteContext
 ): Promise<TickResult> {
   if (ship.nav.status === "IN_TRANSIT") {
     updateNextTickAt(ship.symbol, calcNextTickAt(ship));

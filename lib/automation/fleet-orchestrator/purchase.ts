@@ -6,7 +6,6 @@ import {
 import { createAutomationLogger } from "@/lib/automation/logger";
 import { expandPurchasePriority, getEffectiveSettings } from "@/lib/settings";
 import { getNearestShipyard } from "@/lib/automation/market-intelligence";
-import { createApiClient } from "@/lib/api/client";
 import {
   assignFleetTask,
   assignTaskToShip,
@@ -376,11 +375,10 @@ export async function tryPurchaseNextShip({
     }
   }
 
-  const client = createApiClient(ctx.token);
-  const { data: agentData, error: agentErr } = await client.GET("/my/agent");
-  if (agentErr || !agentData) return;
-
-  const credits = agentData.data.credits;
+  // Credits come from the top-of-tick snapshot. Previously fetched inline via
+  // `client.GET("/my/agent")` — consolidated per the Snapshot → Plan → Execute
+  // refactor. Plan phases must not perform any API GETs beyond snapshot data.
+  const credits = ctx.snapshot.agent.credits;
 
   const shipyardPricingSnapshots = getLatestShipyardPricingSnapshotsForWaypoints(
     shipyardWaypoints.map((waypoint) => waypoint.symbol),

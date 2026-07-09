@@ -67,11 +67,11 @@ export interface RouteRequest {
   destinationSymbol: string;
   graph: SystemGraph;
   /**
-   * Additive time penalty (seconds) applied to DRIFT edges. Defaults to
-   * `settings.routing.driftPenaltySeconds` when the caller doesn't provide
-   * one; pure functions call sites can override for tests.
+   * Multiplier applied to DRIFT edge travel time. Defaults to
+   * `settings.routing.driftPenaltyMultiplier` when the caller doesn't
+   * provide one; pure functions call sites can override for tests.
    */
-  driftPenaltySeconds?: number;
+  driftPenaltyMultiplier?: number;
   /**
    * Multiplier applied to travel time on legs that refuel at a PLAUSIBLE
    * stop. Defaults to `settings.routing.plausibleFuelCostMultiplier`.

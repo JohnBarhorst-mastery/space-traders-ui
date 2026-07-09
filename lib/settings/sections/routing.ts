@@ -9,20 +9,29 @@
 
 export interface RoutingSettings {
   /**
-   * Additive time penalty (seconds) applied to DRIFT edges during Dijkstra
-   * search.
+   * Multiplier applied to DRIFT edge travel time during Dijkstra / A* search.
    *
    * DRIFT is the game's slowest travel mode and should be a genuine last
    * resort — never selected when a viable CRUISE/BURN chain (with refuel
-   * stops) exists. By adding a large fixed cost to every DRIFT edge, the
-   * planner will exhaust every fuel-stop chain before conceding to DRIFT.
+   * stops) exists. By multiplying every DRIFT edge's time by this factor,
+   * the planner will exhaust every fuel-stop chain before conceding to
+   * DRIFT.
    *
-   * Default: 3600 seconds (1 hour). Tune once we have deployment metrics —
-   * lower values allow DRIFT for short hops when refuel chains would be
-   * significantly slower; higher values force CRUISE/BURN even when it means
-   * long refuel detours.
+   * Multiplicative (not additive) so that `engineSpeed` remains a pure
+   * scalar over path cost. If DRIFT time and detour time both scale with
+   * `1/speed`, fast and slow ships prefer the same route structure — which
+   * is a precondition for sharing precomputed all-pairs shortest-paths
+   * across ship classes that differ only in engineSpeed. See
+   * `.opencode/plans/route-planner-refactor.md` stress-test attack #1.
+   *
+   * Default: 10. Tuned so a hop that would take 300s in CRUISE becomes an
+   * effective 3000s in DRIFT — dominates most CRUISE alternatives without
+   * making DRIFT so expensive that it's never chosen (a small hop where
+   * CRUISE would need a 5000s refuel detour still prefers DRIFT).
+   *
+   * Set to 1.0 to remove the DRIFT preference entirely (rarely useful).
    */
-  driftPenaltySeconds: number;
+  driftPenaltyMultiplier: number;
 
   /**
    * Multiplicative penalty on legs that refuel at a `PLAUSIBLE` fuel source
@@ -70,7 +79,7 @@ export interface RoutingSettings {
 }
 
 export const ROUTING_DEFAULTS: RoutingSettings = {
-  driftPenaltySeconds: 3600,
+  driftPenaltyMultiplier: 10,
   plausibleFuelCostMultiplier: 1.1,
   cacheMaxEntries: 512,
   maxReplanAttempts: 5,

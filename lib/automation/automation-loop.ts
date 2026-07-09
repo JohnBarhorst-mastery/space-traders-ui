@@ -10,12 +10,16 @@ import {
 
 import { FleetOrchestrator } from "@/lib/automation/fleet-orchestrator";
 import { createAutomationLogger } from "@/lib/automation/logger";
-import type { TickContext } from "@/lib/automation/types";
+import {
+  makePlanContext,
+  type TickSnapshot,
+} from "@/lib/automation/tick-context";
 import type { components } from "@/lib/api/types";
 import { createApiClient } from "@/lib/api/client";
 import { formatApiError } from "@/lib/api/error";
 import { getServerResetDate } from "@/lib/api/queries/server-status";
 import { getSettings } from "@/lib/settings";
+import { getShipRoleRow } from "@/lib/db/fleet";
 
 const globalForAutomationLoop = globalThis as unknown as {
   _automationLoopRunning: boolean | undefined;
@@ -69,14 +73,18 @@ function sleep(ms: number): Promise<void> {
  * Main automation loop. Runs forever until a stop is requested via
  * requestStop() from daemon-state.ts.
  *
- * Each tick:
+ * Each tick follows the strict `Snapshot → Plan → Execute` discipline
+ * documented in `.opencode/plans/phase-separated-tick-refactor.md`:
+ *
  *   1. Check stop flag — exit cleanly if set.
- *   2. Skip orchestrator tick if daemon is paused (ships sit idle).
- *   3. Read token from environment; throw if missing.
- *   4. Fetch server reset date (cached in globalThis; rarely hits the network).
- *   5. Fetch all ships with paginated GET /my/ships calls.
- *   6. Run FleetOrchestrator.tick(ships).
- *   7. Record tick complete and sleep TICK_INTERVAL_MS.
+ *   2. Skip orchestrator tick if daemon is paused.
+ *   3. Read token, resetDate, settings.
+ *   4. **Snapshot**: fetch `/my/ships` (all pages) + `/my/agent`, then record
+ *      which ships were busy at the top of the tick.
+ *   5. Build a `PlanContext` from the snapshot and hand it to the
+ *      `FleetOrchestrator`. The orchestrator internally transitions to
+ *      `ExecuteContext` when it enters the Execute phase.
+ *   6. Record tick complete and sleep TICK_INTERVAL_MS.
  *
  * On error: log, record error on DaemonState, sleep ERROR_BACKOFF_MS, then
  * retry. The loop never exits due to errors — only due to requestStop().
@@ -99,7 +107,7 @@ export async function runAutomationLoop(): Promise<void> {
       continue;
     }
 
-    // ── 3–7. Tick ─────────────────────────────────────────────────────────
+    // ── 3–6. Tick ─────────────────────────────────────────────────────────
     try {
       const token = process.env.SPACETRADERS_TOKEN;
       if (!token) {
@@ -114,7 +122,7 @@ export async function runAutomationLoop(): Promise<void> {
       // on the next iteration without restarting the server.
       const settings = getSettings();
 
-      // ── 2b. Global automation setting check ──────────────────────────────
+      // ── Global automation setting check ──────────────────────────────────
       // The daemon keeps running so it can resume quickly, but skips the
       // orchestrator tick when the user has disabled automation in Settings.
       if (!settings.daemon.automationEnabled) {
@@ -122,18 +130,12 @@ export async function runAutomationLoop(): Promise<void> {
         continue;
       }
 
-      const ctx: TickContext = {
-        token,
-        resetDate,
-        settings,
-        onContractStateChanged: bumpContractsStateVersion,
-      };
+      // ── Snapshot: fetch fresh state from the API ────────────────────────
+      const client = createApiClient(token);
 
       // Paginated ship fetch — collects all ships across pages.
-      const client = createApiClient(token);
       let page = 1;
       const allShips: components["schemas"]["Ship"][] = [];
-
       while (true) {
         const { data, error } = await client.GET("/my/ships", {
           params: { query: { page, limit: SHIPS_PAGE_LIMIT } },
@@ -153,7 +155,43 @@ export async function runAutomationLoop(): Promise<void> {
         continue;
       }
 
-      await new FleetOrchestrator(ctx).tick(ships);
+      // Fetch agent once per tick — consolidates the three inline /my/agent
+      // GETs that previously lived in purchase.ts, expansion-trigger.ts, and
+      // trader-assignment. Plan phases now read `ctx.snapshot.agent.credits`.
+      const { data: agentData, error: agentError } = await client.GET(
+        "/my/agent"
+      );
+      if (agentError) {
+        throw new Error(`GET /my/agent failed: ${formatApiError(agentError)}`);
+      }
+
+      // Record which ships were busy (had a currentTaskId) at the top of this
+      // tick. `assignIdleShips` uses this to enforce "top-of-tick idle"
+      // semantics — ships that become idle mid-tick don't get reassigned
+      // until the NEXT tick's fresh snapshot.
+      const topOfTickBusyShips = new Set<string>();
+      for (const ship of ships) {
+        if (getShipRoleRow(ship.symbol)?.currentTaskId != null) {
+          topOfTickBusyShips.add(ship.symbol);
+        }
+      }
+
+      const snapshot: TickSnapshot = {
+        ships,
+        agent: agentData.data,
+        topOfTickBusyShips,
+      };
+
+      // ── Plan + Execute: hand off to the orchestrator ────────────────────
+      const planCtx = makePlanContext({
+        token,
+        resetDate,
+        settings,
+        snapshot,
+        onContractStateChanged: bumpContractsStateVersion,
+      });
+
+      await new FleetOrchestrator(planCtx).tick(ships);
       recordTickComplete();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);

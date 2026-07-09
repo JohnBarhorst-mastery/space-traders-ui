@@ -6,9 +6,10 @@ import type {
   ConstructJumpGateStep,
   ConstructionPurchaseStop,
   FleetTask,
-  TickContext,
   TickResult,
 } from "@/lib/automation/types";
+import type { ExecuteContext } from "@/lib/automation/tick-context";
+import { getMutatingApiClient } from "@/lib/automation/tick-context";
 import { createAutomationLogger } from "@/lib/automation/logger";
 import { createApiClient } from "@/lib/api/client";
 import { getConstructionSite, supplyConstructionSite } from "@/lib/api/queries/construction";
@@ -167,12 +168,12 @@ export function planConstructionPurchases(params: {
 export async function tickConstructJumpGate(params: {
   ship: Ship;
   task: FleetTask;
-  ctx: TickContext;
+  ctx: ExecuteContext;
 }): Promise<TickResult> {
   const { ship, task, ctx } = params;
   const meta = JSON.parse(task.metadata) as ConstructJumpGateTaskMeta;
   const { symbol: shipSymbol } = ship;
-  const client = createApiClient(ctx.token);
+  const client = getMutatingApiClient(ctx);
   const resetDateStr = ctx.resetDate.toISOString().slice(0, 10);
 
   logger.info("CONSTRUCT_JUMP_GATE tick", {

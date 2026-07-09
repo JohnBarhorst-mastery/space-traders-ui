@@ -221,6 +221,17 @@ function createDb(): BetterSQLite3Database<typeof schema> {
     CREATE INDEX IF NOT EXISTS idx_contract_term_state_trade_symbol
       ON contract_term_state (trade_symbol);
 
+    CREATE TABLE IF NOT EXISTS contract_intents (
+      contract_id           TEXT    PRIMARY KEY,
+      action                TEXT    NOT NULL,
+      strategy              TEXT,
+      projected_net_profit  INTEGER,
+      projected_cost        INTEGER,
+      on_accepted_credits   INTEGER,
+      expires_at            INTEGER,
+      created_at            INTEGER NOT NULL
+    );
+
     DROP TABLE IF EXISTS fleet_teams;
     DROP TABLE IF EXISTS fleet_team_members;
   `);

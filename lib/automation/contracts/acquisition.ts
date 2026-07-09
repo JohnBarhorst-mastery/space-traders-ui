@@ -122,7 +122,7 @@ export function findCheapestAcquisitionInReach(
       },
       destinationSymbol,
       graph: systemGraph,
-      driftPenaltySeconds: routingSettings.driftPenaltySeconds,
+      driftPenaltyMultiplier: routingSettings.driftPenaltyMultiplier,
       plausibleFuelCostMultiplier:
         routingSettings.plausibleFuelCostMultiplier,
     });

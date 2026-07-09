@@ -189,7 +189,7 @@ export function rankTradeRoutes(params: {
   /** Set of active route keys to exclude (format: "buyWp|sellWp|symbol"). */
   activeRouteKeys: Set<string>;
   /**
-   * Routing settings for the unified planner. Feeds `driftPenaltySeconds`
+   * Routing settings for the unified planner. Feeds `driftPenaltyMultiplier`
    * and `plausibleFuelCostMultiplier` into `evaluateRoundTrip`.
    */
   routingSettings: RoutingSettings;
@@ -312,7 +312,7 @@ export function rankTradeRoutes(params: {
           buyWaypoint: buyWp.symbol,
           sellWaypoint: sellWp.symbol,
           graph: systemGraph,
-          driftPenaltySeconds: routingSettings.driftPenaltySeconds,
+            driftPenaltyMultiplier: routingSettings.driftPenaltyMultiplier,
           plausibleFuelCostMultiplier:
             routingSettings.plausibleFuelCostMultiplier,
         });
@@ -406,7 +406,7 @@ export function rankTradeRoutes(params: {
             buyWaypoint: buyWp.symbol,
             sellWaypoint: sellWp.symbol,
             graph: systemGraph,
-            driftPenaltySeconds: routingSettings.driftPenaltySeconds,
+          driftPenaltyMultiplier: routingSettings.driftPenaltyMultiplier,
             plausibleFuelCostMultiplier:
               routingSettings.plausibleFuelCostMultiplier,
           });
