@@ -5,8 +5,29 @@ interface SystemTabBarProps {
   systems: string[];
   /** The currently selected system, or null/"all" to show all. */
   activeSystem: string | null | undefined;
-  /** Base URL to append `?system=X1-AB12` to (e.g. "/markets"). */
+  /**
+   * Base URL to append `?system=X1-AB12` to.
+   *
+   * May include existing query params (e.g. "/markets?tab=comparisons").
+   * The `system` param is merged in safely — existing params are preserved.
+   *
+   * Examples:
+   *   "/markets"                    → "/markets?system=X1-AB12"
+   *   "/markets?tab=comparisons"    → "/markets?tab=comparisons&system=X1-AB12"
+   */
   basePath: string;
+}
+
+/** Build an href that merges `system` into the basePath's existing params. */
+function buildSystemHref(basePath: string, system?: string): string {
+  // Use a dummy origin so URL can parse relative paths
+  const url = new URL(basePath, "http://x");
+  if (system) {
+    url.searchParams.set("system", system);
+  } else {
+    url.searchParams.delete("system");
+  }
+  return url.pathname + (url.search || "");
 }
 
 /**
@@ -18,6 +39,7 @@ interface SystemTabBarProps {
  *
  * Usage:
  *   <SystemTabBar systems={["X1-AB12", "X1-CD34"]} activeSystem={system} basePath="/markets" />
+ *   <SystemTabBar systems={["X1-AB12"]} activeSystem={system} basePath="/markets?tab=comparisons" />
  */
 export default function SystemTabBar({
   systems,
@@ -39,7 +61,7 @@ export default function SystemTabBar({
     >
       {/* "All" tab */}
       <Link
-        href={basePath}
+        href={buildSystemHref(basePath)}
         role="tab"
         aria-selected={isAll}
         className={[
@@ -61,7 +83,7 @@ export default function SystemTabBar({
         return (
           <Link
             key={system}
-            href={`${basePath}?system=${encodeURIComponent(system)}`}
+            href={buildSystemHref(basePath, system)}
             role="tab"
             aria-selected={isActive}
             className={[
